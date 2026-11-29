@@ -1,282 +1,777 @@
-from flask import Blueprint, jsonify, request
+
+import hashlib
+import re
+import secrets
+
+from datetime import datetime, timezone, timedelta
+
+from flask import Blueprint, request, jsonify, current_app
 from flask_jwt_extended import jwt_required
-from datetime import datetime, timezone
-from ..security import current_user
+
 from ..extensions import db
-from ..models import User, Agent, TradingAccount, Entitlement, Command
+from ..models import (
+    TradingAccount,
+    Command,
+    AccountEvent,
+    AccountCredential,
+    AccountTelemetry,
+)
+from ..security import current_user, owner_account
+from ..licences.service import can_start_new_entries
 
-bp=Blueprint("admin",__name__,url_prefix="/api/admin")
 
-def admin_user():
-    u=current_user()
-    return u if u and u.role=="admin" else None
+bp = Blueprint("accounts", __name__, url_prefix="/api/accounts
 
-@bp.get("/overview")
+
+def live_trading_allowed():
+    return bool(current_app.config.get("ALLOW_LIVE_TRADING", False))
+
+
+def _fresh_broker_flat(account_id, now=None):
+    """True only when recent broker telemetry proves the account is flat."""
+    now = now or datetime.now(timezone.utc)
+    telemetry = AccountTelemetry.query.filter_by(account_id=account_id).first()
+    if telemetry is None or telemetry.updated_at is None:
+        return False
+    updated = telemetry.updated_at
+    if updated.tzinfo is None:
+        updated = updated.replace(tzinfo=timezone.utc)
+    age = now - updated
+    return bool(
+        timedelta(0) <= age <= timedelta(seconds=90)
+        and telemetry.connected_to_broker
+        and telemetry.open_positions_count == 0
+        and not telemetry.entries_enabled
+    )
+
+
+@bp.get("")
 @jwt_required()
-def overview():
-    if not admin_user(): return jsonify(error="forbidden"),403
-    return jsonify(users=User.query.count(),agents=Agent.query.count(),accounts=TradingAccount.query.count())
+def list_accounts():
+    user = current_user()
 
-@bp.post("/vip/assign")
+    rows = TradingAccount.query.filter_by(
+        owner_id=user.id
+    ).all()
+
+    from ..models import AccountTelemetry
+
+    telemetry = {}
+
+    if rows:
+        telemetry = {
+            t.account_id: t
+            for t in AccountTelemetry.query.filter(
+                AccountTelemetry.account_id.in_(
+                    [x.id for x in rows]
+                )
+            ).all()
+        }
+
+    return jsonify(
+        accounts=[
+            serialize(account, telemetry.get(account.id))
+            for account in rows
+        ]
+    )
+
+
+@bp.post("")
 @jwt_required()
-def assign_vip():
-    if not admin_user(): return jsonify(error="forbidden"),403
-    d=request.get_json(silent=True) or {}
-    email=str(d.get("email","")).strip().lower()
-    code=str(d.get("code","")).strip().upper()
-    if code not in {"BOSSMODE98","BOSSMODE99"} or not email:
-        return jsonify(error="valid_email_and_vip_code_required"),400
-    user=User.query.filter_by(email=email).first()
-    if not user: return jsonify(error="user_not_found"),404
-    from ..licences.vip_service import assign_vip
-    try: entitlement=assign_vip(user.id,code)
-    except ValueError as exc: return jsonify(error=str(exc)),409
-    from ..security.audit_service import record_audit
-    actor=admin_user()
-    record_audit("licence.vip.assigned",actor.id,"user",user.id,{"code":code},request.remote_addr)
-    db.session.commit()
-    return jsonify(ok=True,email=email,code=code,status="ASSIGNED"),201
+def create_account():
+    user = current_user()
+    data = request.get_json(silent=True) or {}
 
+    required = (
+        "label",
+        "login",
+        "server",
+        "mt5_password",
+    )
 
-@bp.get("/customers")
-@jwt_required()
-def customers():
-    if not admin_user(): return jsonify(error="forbidden"),403
-    rows=User.query.order_by(User.id.desc()).limit(500).all()
-    return jsonify(customers=[{"id":u.id,"email":u.email,"role":u.role,"email_verified":u.email_verified,"created_at":u.created_at.isoformat()} for u in rows])
+    if any(
+        not str(data.get(key, "")).strip()
+        for key in required
+    ):
+        return jsonify(
+            error="label_login_server_and_mt5_password_required"
+        ), 400
 
-@bp.get("/payments")
-@jwt_required()
-def payments():
-    if not admin_user(): return jsonify(error="forbidden"),403
-    from ..models import Payment
-    rows=Payment.query.order_by(Payment.id.desc()).limit(500).all()
-    return jsonify(payments=[{"id":p.id,"user_id":p.user_id,"tx_ref":p.tx_ref,"plan_code":p.plan_code,"amount":str(p.amount),"currency":p.currency,"status":p.status,"provider_id":p.provider_id,"created_at":p.created_at.isoformat()} for p in rows])
+    login = str(data["login"]).strip()
+    server = str(data["server"]).strip()
+    label = str(data["label"]).strip()
+    symbol = str(data.get("symbol", "AUTO")).strip()
+    broker = str(data.get("broker", "Exness")).strip()
 
-@bp.get("/accounts")
-@jwt_required()
-def accounts():
-    if not admin_user(): return jsonify(error="forbidden"),403
-    rows=TradingAccount.query.order_by(TradingAccount.id.desc()).limit(500).all()
-    return jsonify(accounts=[{"id":a.id,"owner_id":a.owner_id,"label":a.label,"login":a.login,"server":a.server,"mode":a.mode,"agent_id":a.agent_id,"desired_state":a.desired_state,"actual_state":a.actual_state} for a in rows])
+    if not login.isdigit() or len(login) > 40:
+        return jsonify(
+            error="mt5_login_must_be_numeric"
+        ), 400
 
-@bp.get("/agents")
-@jwt_required()
-def agents():
-    if not admin_user(): return jsonify(error="forbidden"),403
-    rows=Agent.query.order_by(Agent.id.desc()).all()
-    return jsonify(agents=[{"id":a.id,"agent_id":a.agent_id,"hostname":a.hostname,"status":a.status,"capacity":a.capacity,"resource_capacity":(a.metrics or {}).get("recommended_capacity"),"metrics":a.metrics or {},"assigned_accounts":TradingAccount.query.filter_by(agent_id=a.agent_id).count(),"last_seen":a.last_seen.isoformat() if a.last_seen else None} for a in rows])
+    if not re.fullmatch(
+        r"[A-Za-z0-9 ._-]{1,120}",
+        server
+    ):
+        return jsonify(
+            error="valid_mt5_server_required"
+        ), 400
 
-@bp.post("/payments/<int:payment_id>/refund")
-@jwt_required()
-def refund_payment(payment_id):
-    actor=admin_user()
-    if not actor: return jsonify(error="forbidden"),403
-    d=request.get_json(silent=True) or {}
-    try:
-        from ..payments.refund_service import initiate_provider_refund
-        row=initiate_provider_refund(payment_id,d.get("amount"),str(d.get("currency","USD")).upper(),str(d.get("comments","Customer refund")))
-        from ..security.audit_service import record_audit
-        record_audit("payment.refund.initiated",actor.id,"payment",payment_id,{"refund_id":row.id,"amount":str(row.amount),"currency":row.currency},request.remote_addr)
-        db.session.commit()
-        return jsonify(refund={"id":row.id,"provider_refund_id":row.provider_refund_id,"amount":str(row.amount),"currency":row.currency,"status":row.status}),202
-    except ValueError as e: return jsonify(error=str(e)),400
-    except Exception:
-        db.session.rollback()
-        return jsonify(error="refund_provider_failed"),502
+    if not re.fullmatch(
+        r"AUTO|[A-Za-z0-9._-]{1,40}",
+        symbol
+    ):
+        return jsonify(
+            error="valid_mt5_symbol_required"
+        ), 400
 
-@bp.get("/audit")
-@jwt_required()
-def audit_records():
-    if not admin_user(): return jsonify(error="forbidden"),403
-    from ..models import AuditLog
-    rows=AuditLog.query.order_by(AuditLog.id.desc()).limit(300).all()
-    return jsonify(events=[{"id":e.id,"actor_user_id":e.actor_user_id,"action":e.action,"target_type":e.target_type,"target_id":e.target_id,"details":e.details,"remote_addr":e.remote_addr,"created_at":e.created_at.isoformat()} for e in rows])
+    if not label or len(label) > 80:
+        return jsonify(
+            error="valid_account_label_required"
+        ), 400
 
+    if not broker or len(broker) > 80:
+        return jsonify(
+            error="valid_broker_required"
+        ), 400
 
-@bp.post("/vip/revoke")
-@jwt_required()
-def revoke_vip():
-    actor=admin_user()
-    if not actor: return jsonify(error="forbidden"),403
-    d=request.get_json(silent=True) or {}
-    try: user_id=int(d.get("user_id"))
-    except (TypeError,ValueError): return jsonify(error="valid_user_id_required"),400
-    code=str(d.get("code","" )).strip().upper()
-    if code not in {"BOSSMODE98","BOSSMODE99"}: return jsonify(error="valid_vip_code_required"),400
-    row=Entitlement.query.filter_by(user_id=user_id,code=code,status="ACTIVE").first()
-    if not row: row=Entitlement.query.filter_by(user_id=user_id,code=code,status="ASSIGNED").first()
-    if not row: return jsonify(error="vip_entitlement_not_found"),404
-    row.status="REVOKED"
-    from ..licences.service import active_entitlement
-    accounts=TradingAccount.query.filter_by(owner_id=user_id).all()
-    if active_entitlement(user_id) is None:
-        for account in accounts:account.desired_state="STOPPED"
-    from ..security.audit_service import record_audit
-    record_audit("licence.vip.revoked",actor.id,"user",user_id,{"code":code,"accounts_stopped":0 if active_entitlement(user_id) else len(accounts)},request.remote_addr)
-    db.session.commit()
-    return jsonify(ok=True,status="REVOKED"),200
+    mode = str(data.get("mode", "demo")).strip().lower()
 
+    if mode not in ("demo", "live"):
+        return jsonify(
+            error="mode_must_be_demo_or_live"
+        ), 400
 
-@bp.post("/agents/rotate-secret")
-@jwt_required()
-def rotate_agent_secret():
-    actor=admin_user()
-    if not actor: return jsonify(error="forbidden"),403
-    d=request.get_json(silent=True) or {}
-    agent_id=str(d.get("agent_id", "")).strip()[:80]
-    agent=Agent.query.filter_by(agent_id=agent_id).first()
-    if not agent: return jsonify(error="agent_not_found"),404
-    secret=__import__("secrets").token_urlsafe(48)
-    agent.secret_hash=__import__("hashlib").sha256(secret.encode()).hexdigest()
-    agent.status="ONLINE"
-    from ..security.audit_service import record_audit
-    record_audit("agent.secret.rotated",actor.id,"agent",agent_id,{},request.remote_addr)
-    db.session.commit()
-    return jsonify(agent_id=agent_id,agent_secret=secret,notice="Secret shown once. Update the Oracle agent AGENT_SECRET immediately."),200
+    if mode == "live" and not live_trading_allowed():
+        return jsonify(
+            error="live_trading_disabled_by_server"
+        ), 403
 
+    password = str(data.get("mt5_password", ""))
 
-@bp.post("/accounts/<int:account_id>/reassign")
-@jwt_required()
-def reassign_account(account_id):
-    actor=admin_user()
-    if not actor: return jsonify(error="forbidden"),403
-    account=TradingAccount.query.get(account_id)
-    if not account: return jsonify(error="account_not_found"),404
-    d=request.get_json(silent=True) or {}
-    agent_id=str(d.get("agent_id", "")).strip()[:80]
-    if agent_id:
-        agent=Agent.query.filter_by(agent_id=agent_id).first()
-        if not agent or not agent.secret_hash: return jsonify(error="enrolled_agent_required"),400
-        assigned=TradingAccount.query.filter_by(agent_id=agent_id).count()
-        configured=max(1,int(agent.capacity or 20));resource_cap=int((agent.metrics or {}).get("recommended_capacity",0) or 0)
-        effective=min(configured,resource_cap) if resource_cap>0 else configured
-        if account.agent_id!=agent_id and assigned>=effective: return jsonify(error="agent_capacity_reached",capacity=effective),409
-    else: agent_id=None
-    # Rotate EA token so the previous worker loses permission immediately.
-    token=__import__("secrets").token_urlsafe(32)
-    import hashlib
+    if (
+        not password
+        or len(password) > 512
+        or "\r" in password
+        or "\n" in password
+    ):
+        return jsonify(
+            error="valid_mt5_password_required"
+        ), 400
+
+    from ..security.credential_vault import (
+        seal_mt5_password
+    )
     from ..security.encryption import encrypt_secret
-    account.ea_token_hash=hashlib.sha256(token.encode()).hexdigest()
-    account.ea_token_ciphertext=encrypt_secret(token,f"ea-token:{account.id}")
-    account.ea_token_version=(account.ea_token_version or 0)+1
-    account.agent_id=agent_id
-    account.desired_state="STOPPED"
+
+    ea_token = secrets.token_urlsafe(32)
+
+    account = TradingAccount(
+        owner_id=user.id,
+        label=label,
+        login=login,
+        server=server,
+        broker=broker,
+        mode=mode,
+        symbol=symbol,
+        agent_id=None,
+        desired_state="STOPPED",
+        ea_token_hash=hashlib.sha256(
+            ea_token.encode()
+        ).hexdigest(),
+    )
+
+    db.session.add(account)
+    db.session.flush()
+
+    account.ea_token_ciphertext = encrypt_secret(
+        ea_token,
+        f"ea-token:{account.id}",
+    )
+
+    credential = AccountCredential(
+        account_id=account.id,
+        password_ciphertext=seal_mt5_password(
+            password,
+            account.id,
+        ),
+    )
+
+    db.session.add(credential)
+
     from ..security.audit_service import record_audit
-    record_audit("account.agent.reassigned",actor.id,"account",account.id,{"agent_id":agent_id},request.remote_addr)
+
+    record_audit(
+        "account.created",
+        user.id,
+        "account",
+        account.id,
+        {
+            "mode": mode,
+            "broker": broker,
+        },
+        request.remote_addr,
+    )
+
     db.session.commit()
-    return jsonify(ok=True,account_id=account.id,agent_id=agent_id,ea_token=token,
-      notice="Account reassigned and stopped. New EA token is shown once; it will be deployed to the new agent."),200
+
+    return jsonify(
+        account=serialize(account),
+        ea_token=ea_token,
+        ea_token_notice=(
+            "Copy this token into the EA input. "
+            "It is shown only once."
+        ),
+    ), 201
 
 
-@bp.post("/accounts/<int:account_id>/risk-unlock")
+@bp.post("/<int:account_id>/ea-token/regenerate")
 @jwt_required()
-def risk_unlock(account_id):
-    actor=admin_user()
-    if not actor: return jsonify(error="forbidden"),403
-    account=TradingAccount.query.get(account_id)
-    if not account: return jsonify(error="account_not_found"),404
-    # Unlock does not start trading; customer must issue START separately.
-    account.desired_state="STOPPED"
-    row=Command(account_id=account.id,command="RISK_RESET",payload={"admin_user_id":actor.id})
+@owner_account
+def regenerate_ea_token(account):
+    if account.agent_id:
+        from ..models import Agent
+        Agent.query.filter_by(agent_id=account.agent_id).with_for_update().first()
+    if account.agent_id and (
+        account.desired_state != "STOPPED"
+        or not _fresh_broker_flat(account.id)
+    ):
+        return jsonify(
+            error="stop_entries_and_wait_for_fresh_flat_telemetry_before_token_rotation",
+            existing_positions_remain_managed=True,
+        ), 409
+
+    ea_token = secrets.token_urlsafe(32)
+
+    from ..security.encryption import encrypt_secret
+
+    account.ea_token_hash = hashlib.sha256(
+        ea_token.encode()
+    ).hexdigest()
+
+    account.ea_token_ciphertext = encrypt_secret(
+        ea_token,
+        f"ea-token:{account.id}",
+    )
+
+    account.ea_token_version = (
+        account.ea_token_version or 0
+    ) + 1
+
+    account.desired_state = "STOPPED"
+
+    from ..security.audit_service import record_audit
+
+    record_audit(
+        "account.ea_token.rotated",
+        current_user().id,
+        "account",
+        account.id,
+        {},
+        request.remote_addr,
+    )
+
+    db.session.commit()
+
+    return jsonify(
+        ea_token=ea_token,
+        notice=(
+            "Old EA token is invalid. "
+            "Copy the new token into the EA input."
+        ),
+    ), 200
+
+
+@bp.get("/<int:account_id>/status")
+@jwt_required()
+@owner_account
+def status(account):
+    events = (
+        AccountEvent.query
+        .filter_by(account_id=account.id)
+        .order_by(AccountEvent.id.desc())
+        .limit(10)
+        .all()
+    )
+
+    return jsonify(
+        account=serialize(account),
+        events=[
+            {
+                "type": event.event_type,
+                "payload": event.payload,
+                "at": event.created_at.isoformat(),
+            }
+            for event in events
+        ],
+    )
+
+
+@bp.post("/<int:account_id>/commands")
+@jwt_required()
+@owner_account
+def command(account):
+    data = request.get_json(silent=True) or {}
+
+    name = str(
+        data.get("command", "")
+    ).strip().upper()
+
+    supported_commands = {
+        "START",
+        "STOP",
+        "CLOSE_ALL",
+        "SETTINGS",
+        "EMERGENCY_STOP",
+        "EMERGENCY_RESET",
+    }
+
+    if name not in supported_commands:
+        return jsonify(
+            error="unsupported_command"
+        ), 400
+
+    if account.is_deleted:
+        return jsonify(
+            error="account_is_being_removed"
+        ), 409
+
+    payload = data.get("payload") or {}
+
+    if not isinstance(payload, dict):
+        return jsonify(
+            error="command_payload_must_be_object"
+        ), 400
+
+    if name == "START":
+        if account.mode == "live" and not live_trading_allowed():
+            return jsonify(
+                error="live_trading_disabled_by_server"
+            ), 403
+
+        if not can_start_new_entries(account.owner_id):
+            return jsonify(
+                error="active_licence_or_subscription_required"
+            ), 403
+
+    if name == "EMERGENCY_RESET":
+        pending_close = Command.query.filter(
+            Command.account_id == account.id,
+            Command.command == "CLOSE_ALL",
+            Command.status.in_(("PENDING", "CLAIMED")),
+        ).first()
+
+        if pending_close:
+            return jsonify(
+                error="close_all_command_still_pending"
+            ), 409
+
+        # Resetting the emergency latch never starts trading.
+        account.desired_state = "STOPPED"
+
+    if name == "SETTINGS":
+        allowed = {
+            "max_positions",
+            "one_entry_per_m1_bar",
+        }
+
+        unsupported = set(payload.keys()) - allowed
+
+        if unsupported:
+            return jsonify(
+                error="unsupported_setting_for_current_ea",
+                keys=sorted(unsupported),
+                supported=sorted(allowed),
+            ), 400
+
+        current = {
+            "max_positions": 0,
+            "one_entry_per_m1_bar": False,
+        }
+
+        previous = account.risk_settings or {}
+
+        if isinstance(previous, dict):
+            if "max_positions" in previous:
+                current["max_positions"] = previous[
+                    "max_positions"
+                ]
+
+            if "one_entry_per_m1_bar" in previous:
+                current["one_entry_per_m1_bar"] = previous[
+                    "one_entry_per_m1_bar"
+                ]
+
+        if "max_positions" in payload:
+            value = payload["max_positions"]
+
+            if isinstance(value, bool):
+                return jsonify(
+                    error="integer_setting_required",
+                    key="max_positions",
+                ), 400
+
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                return jsonify(
+                    error="invalid_setting_value",
+                    key="max_positions",
+                ), 400
+
+            if (
+                not number.is_integer()
+                or number < 0
+                or number > 18
+            ):
+                return jsonify(
+                    error="setting_out_of_range",
+                    key="max_positions",
+                    min=0,
+                    max=18,
+                ), 400
+
+            current["max_positions"] = int(number)
+
+        if "one_entry_per_m1_bar" in payload:
+            value = payload["one_entry_per_m1_bar"]
+
+            if not isinstance(value, bool):
+                return jsonify(
+                    error="boolean_setting_required",
+                    key="one_entry_per_m1_bar",
+                ), 400
+
+            current["one_entry_per_m1_bar"] = value
+
+        account.risk_settings = current
+        payload = current
+
+    if name == "START":
+        account.desired_state = "RUNNING"
+
+    elif name in (
+        "STOP",
+        "CLOSE_ALL",
+        "EMERGENCY_STOP",
+        "EMERGENCY_RESET",
+    ):
+        account.desired_state = "STOPPED"
+
+    if name == "EMERGENCY_STOP":
+        payload = {
+            **payload,
+            "policy": "STOP_NEW_ENTRIES_MANAGE_EXISTING",
+        }
+
+    row = Command(
+        account_id=account.id,
+        command=name,
+        payload=payload,
+    )
+
     db.session.add(row)
+
     from ..security.audit_service import record_audit
-    record_audit("account.risk_lock.cleared",actor.id,"account",account.id,{},request.remote_addr)
+
+    record_audit(
+        "account.command.queued",
+        current_user().id,
+        "account",
+        account.id,
+        {
+            "command": name,
+        },
+        request.remote_addr,
+    )
+
     db.session.commit()
-    return jsonify(ok=True,command_id=row.id,status="PENDING",notice="Risk lock reset queued; account remains stopped until customer starts it."),202
+
+    return jsonify(
+        command_id=row.id,
+        status=row.status,
+        desired_state=account.desired_state,
+    ), 202
 
 
-@bp.get("/disputes")
+@bp.put("/<int:account_id>/credentials")
 @jwt_required()
-def disputes():
-    if not admin_user(): return jsonify(error="forbidden"),403
-    from ..models import PaymentDispute
-    rows=PaymentDispute.query.order_by(PaymentDispute.id.desc()).limit(300).all()
-    return jsonify(disputes=[{"id":r.id,"payment_id":r.payment_id,"provider_case_id":r.provider_case_id,"status":r.status,"details":r.details,"created_at":r.created_at.isoformat()} for r in rows])
+@owner_account
+def update_credentials(account):
+    data = request.get_json(silent=True) or {}
+    password = str(data.get("mt5_password", ""))
 
+    if (
+        not password
+        or len(password) > 512
+        or "\r" in password
+        or "\n" in password
+    ):
+        return jsonify(
+            error="valid_mt5_password_required"
+        ), 400
 
-@bp.get("/refunds")
-@jwt_required()
-def refunds():
-    if not admin_user(): return jsonify(error="forbidden"),403
-    from ..models import PaymentRefund
-    rows=PaymentRefund.query.order_by(PaymentRefund.id.desc()).limit(500).all()
-    return jsonify(refunds=[{"id":r.id,"payment_id":r.payment_id,"provider_refund_id":r.provider_refund_id,"amount":str(r.amount),"currency":r.currency,"status":r.status,"created_at":r.created_at.isoformat()} for r in rows])
+    from ..security.credential_vault import (
+        seal_mt5_password
+    )
 
+    row = AccountCredential.query.filter_by(
+        account_id=account.id
+    ).first()
 
-@bp.put("/agents/<string:agent_id>/capacity")
-@jwt_required()
-def set_agent_capacity(agent_id):
-    actor=admin_user()
-    if not actor:return jsonify(error="forbidden"),403
-    agent=Agent.query.filter_by(agent_id=agent_id).first()
-    if not agent:return jsonify(error="agent_not_found"),404
-    d=request.get_json(silent=True) or {}
-    try:capacity=int(d.get("capacity"))
-    except (TypeError,ValueError):return jsonify(error="capacity_must_be_integer"),400
-    if capacity<1 or capacity>1000:return jsonify(error="capacity_out_of_range",min=1,max=1000),400
-    agent.capacity=capacity
-    from ..security.audit_service import record_audit
-    record_audit("agent.capacity.updated",actor.id,"agent",agent_id,{"capacity":capacity},request.remote_addr)
-    db.session.commit()
-    return jsonify(agent_id=agent_id,capacity=capacity),200
-
-@bp.get("/subscriptions")
-@jwt_required()
-def subscriptions():
-    if not admin_user():return jsonify(error="forbidden"),403
-    from ..models import Subscription
-    rows=Subscription.query.order_by(Subscription.id.desc()).limit(500).all()
-    return jsonify(subscriptions=[{"id":r.id,"user_id":r.user_id,"payment_id":r.payment_id,"plan_code":r.plan_code,
-      "status":r.status,"starts_at":r.starts_at.isoformat(),"expires_at":r.expires_at.isoformat()} for r in rows])
-
-@bp.post("/subscriptions/<int:subscription_id>/extend")
-@jwt_required()
-def extend_subscription(subscription_id):
-    actor=admin_user()
-    if not actor:return jsonify(error="forbidden"),403
-    from ..models import Subscription,Entitlement
-    row=Subscription.query.get(subscription_id)
-    if not row:return jsonify(error="subscription_not_found"),404
-    d=request.get_json(silent=True) or {}
-    try:days=int(d.get("days"))
-    except (TypeError,ValueError):return jsonify(error="days_must_be_integer"),400
-    if days<1 or days>365:return jsonify(error="days_out_of_range"),400
-    now=datetime.now(timezone.utc);expiry=row.expires_at
-    if expiry.tzinfo is None:expiry=expiry.replace(tzinfo=timezone.utc)
-    start=max(now,expiry);new_expiry=start+__import__("datetime").timedelta(days=days)
-    row.starts_at=start;row.expires_at=new_expiry;row.status="ACTIVE"
-    entitlement=Entitlement.query.filter_by(user_id=row.user_id,code="BOSSMODE30D",status="ACTIVE").order_by(Entitlement.id.desc()).first()
-    if entitlement:entitlement.expires_at=new_expiry
-    else:db.session.add(Entitlement(user_id=row.user_id,code="BOSSMODE30D",status="ACTIVE",expires_at=new_expiry))
-    from ..security.audit_service import record_audit
-    record_audit("subscription.extended",actor.id,"subscription",row.id,{"days":days,"expires_at":new_expiry.isoformat()},request.remote_addr)
-    db.session.commit()
-    return jsonify(subscription_id=row.id,expires_at=new_expiry.isoformat()),200
-
-@bp.post("/subscriptions/<int:subscription_id>/revoke")
-@jwt_required()
-def revoke_subscription(subscription_id):
-    actor=admin_user()
-    if not actor:return jsonify(error="forbidden"),403
-    from ..models import Subscription,Entitlement
-    row=Subscription.query.get(subscription_id)
-    if not row:return jsonify(error="subscription_not_found"),404
-    row.status="REVOKED"
-    now=datetime.now(timezone.utc)
-    others=Subscription.query.filter(Subscription.user_id==row.user_id,Subscription.id!=row.id,Subscription.status=="ACTIVE",Subscription.expires_at>now).all()
-    paid=Entitlement.query.filter_by(user_id=row.user_id,code="BOSSMODE30D",status="ACTIVE").all()
-    if others:
-        latest=max(x.expires_at.replace(tzinfo=timezone.utc) if x.expires_at.tzinfo is None else x.expires_at for x in others)
-        for ent in paid:ent.expires_at=latest
+    if row is None:
+        row = AccountCredential(
+            account_id=account.id,
+            password_ciphertext=seal_mt5_password(
+                password,
+                account.id,
+            ),
+        )
     else:
-        for ent in paid:ent.status="REVOKED"
-    from ..licences.service import active_entitlement
-    has_other_entitlement=active_entitlement(row.user_id,now) is not None
-    accounts=TradingAccount.query.filter_by(owner_id=row.user_id).all()
-    if not has_other_entitlement:
-        for account in accounts:account.desired_state="STOPPED"
+        row.password_ciphertext = seal_mt5_password(
+            password,
+            account.id,
+        )
+        row.version += 1
+        row.revoked = False
+
+    account.desired_state = "STOPPED"
+
+    db.session.add(row)
+
     from ..security.audit_service import record_audit
-    record_audit("subscription.revoked",actor.id,"subscription",row.id,{"accounts_stopped":0 if has_other_entitlement else len(accounts)},request.remote_addr)
+
+    record_audit(
+        "account.credentials.updated",
+        current_user().id,
+        "account",
+        account.id,
+        {
+            "credential_version": row.version,
+        },
+        request.remote_addr,
+    )
+
     db.session.commit()
-    return jsonify(ok=True,subscription_id=row.id,accounts_stopped=0 if has_other_entitlement else len(accounts)),200
+
+    return jsonify(
+        ok=True,
+        credential_version=row.version,
+    )
+
+
+@bp.delete("/<int:account_id>/credentials")
+@jwt_required()
+@owner_account
+def revoke_credentials(account):
+    row = AccountCredential.query.filter_by(
+        account_id=account.id
+    ).first()
+
+    if row:
+        row.revoked = True
+        row.version += 1
+        account.desired_state = "STOPPED"
+
+        from ..security.audit_service import record_audit
+
+        record_audit(
+            "account.credentials.revoked",
+            current_user().id,
+            "account",
+            account.id,
+            {},
+            request.remote_addr,
+        )
+
+        db.session.commit()
+
+    return jsonify(
+        ok=True,
+        revoked=True,
+    )
+
+
+def serialize(account, telemetry=None):
+    actual = (
+        "REMOVED"
+        if account.is_deleted and account.agent_id is None
+        else account.actual_state
+    )
+
+    if (
+        account.last_seen
+        and not (
+            account.is_deleted
+            and account.agent_id is None
+        )
+    ):
+        seen = account.last_seen
+
+        if seen.tzinfo is None:
+            seen = seen.replace(tzinfo=timezone.utc)
+
+        if (
+            datetime.now(timezone.utc) - seen
+            > timedelta(seconds=90)
+        ):
+            actual = "STALE"
+
+    live = None
+
+    if telemetry:
+        live = {
+            "balance": str(telemetry.balance),
+            "equity": str(telemetry.equity),
+            "free_margin": str(telemetry.free_margin),
+            "floating_pnl": str(telemetry.floating_pnl),
+            "open_positions_count": telemetry.open_positions_count,
+            "active_symbol": telemetry.active_symbol,
+            "entries_enabled": telemetry.entries_enabled,
+            "connected_to_broker": telemetry.connected_to_broker,
+            "updated_at": telemetry.updated_at.isoformat(),
+        }
+
+    return {
+        "id": account.id,
+        "label": account.label,
+        "broker": account.broker,
+        "login": account.login,
+        "server": account.server,
+        "mode": account.mode,
+        "symbol": account.symbol,
+        "desired_state": account.desired_state,
+        "actual_state": actual,
+        "agent_id": account.agent_id,
+        "is_deleted": account.is_deleted,
+        "risk_settings": account.risk_settings or {},
+        "telemetry": live,
+        "last_seen": (
+            account.last_seen.isoformat()
+            if account.last_seen
+            else None
+        ),
+    }
+
+
+@bp.delete("/<int:account_id>")
+@jwt_required()
+def delete_account(account_id):
+    user = current_user()
+
+    account = TradingAccount.query.filter_by(
+        id=account_id,
+        owner_id=user.id,
+    ).with_for_update().first()
+
+    if not account:
+        return jsonify(
+            error="account_not_found"
+        ), 404
+
+    if account.is_deleted:
+        return jsonify(
+            ok=True,
+            removal_pending=bool(account.agent_id),
+            status=(
+                "REMOVING"
+                if account.agent_id
+                else "REMOVED"
+            ),
+        ), 200
+
+    if account.agent_id:
+        from ..models import Agent
+        Agent.query.filter_by(agent_id=account.agent_id).with_for_update().first()
+
+    telemetry = AccountTelemetry.query.filter_by(
+        account_id=account.id
+    ).first()
+
+    recent = False
+
+    if telemetry and telemetry.updated_at:
+        updated = telemetry.updated_at
+
+        if updated.tzinfo is None:
+            updated = updated.replace(tzinfo=timezone.utc)
+
+        age = datetime.now(timezone.utc) - updated
+        recent = timedelta(0) <= age <= timedelta(seconds=90)
+
+    can_detach = (
+        account.agent_id is None
+        or (
+            telemetry is not None
+            and recent
+            and telemetry.connected_to_broker
+            and telemetry.open_positions_count == 0
+            and not telemetry.entries_enabled
+        )
+    )
+
+    account.is_deleted = True
+    account.desired_state = "STOPPED"
+
+    if can_detach:
+        account.agent_id = None
+        account.actual_state = "REMOVED"
+
+        credential = AccountCredential.query.filter_by(
+            account_id=account.id
+        ).first()
+
+        if credential:
+            credential.revoked = True
+            credential.version += 1
+
+        account.ea_token_hash = hashlib.sha256(
+            secrets.token_urlsafe(32).encode()
+        ).hexdigest()
+
+        account.ea_token_ciphertext = None
+        account.ea_token_version += 1
+
+    from ..security.audit_service import record_audit
+
+    record_audit(
+        "account.removal.requested",
+        user.id,
+        "account",
+        account.id,
+        {
+            "detached": bool(can_detach),
+            "open_positions": (
+                telemetry.open_positions_count
+                if telemetry
+                else None
+            ),
+        },
+        request.remote_addr,
+    )
+
+    if can_detach:
+        record_audit(
+            "account.removal.completed",
+            user.id,
+            "account",
+            account.id,
+            {},
+            request.remote_addr,
+        )
+
+    db.session.commit()
+
+    return jsonify(
+        ok=True,
+        removal_pending=bool(account.agent_id),
+        status=(
+            "REMOVING"
+            if account.agent_id
+            else "REMOVED"
+        ),
+        open_positions=(
+            telemetry.open_positions_count
+            if telemetry
+            else None
+        ),
+    ), 202
