@@ -36,7 +36,7 @@ def _validate_code(code):
 
 
 def _lock_user_vip(user_id):
-    """Serialize VIP operations for this customer in PostgreSQL."""
+    """Lock VIP operations for one customer in PostgreSQL."""
 
     db.session.execute(
         text("""
@@ -118,6 +118,10 @@ def activate_assigned_vip(user_id, code):
             row.expires_at = None
 
             db.session.commit()
+
+            # Transient flag used by the activation route.
+            row._just_activated = True
+
             return row
 
         existing = (
@@ -133,6 +137,7 @@ def activate_assigned_vip(user_id, code):
 
         if existing:
             db.session.commit()
+            existing._just_activated = False
             return existing
 
         raise ValueError("vip_code_not_assigned_to_user")
