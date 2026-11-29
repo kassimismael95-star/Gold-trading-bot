@@ -1,41 +1,26 @@
 
-"""Strict validation helpers for API request data."""
+"""Shared ownership and role authorization policies."""
 
 
-def required_string(value, name, max_length=255):
-    """Require a non-empty string within the configured length."""
-    if not isinstance(value, str):
-        raise ValueError(f"invalid_{name}")
+def owns_account(user, account):
+    """Return True only when the account belongs to the authenticated user."""
+    if user is None or account is None:
+        return False
 
-    value = value.strip()
+    user_id = getattr(user, "id", None)
+    owner_id = getattr(account, "owner_id", None)
 
-    if not value or len(value) > max_length:
-        raise ValueError(f"invalid_{name}")
-
-    return value
+    return user_id is not None and owner_id is not None and user_id == owner_id
 
 
-def positive_int(value, name):
-    """Accept only a positive integer; reject booleans and decimals."""
-    if isinstance(value, bool):
-        raise ValueError(f"invalid_{name}")
-
-    if isinstance(value, int):
-        number = value
-    elif isinstance(value, str) and value.strip().isdigit():
-        number = int(value.strip())
-    else:
-        raise ValueError(f"invalid_{name}")
-
-    if number <= 0:
-        raise ValueError(f"invalid_{name}")
-
-    return number
+def is_admin(user):
+    """Check the explicitly assigned administrator role."""
+    return bool(
+        user is not None
+        and str(getattr(user, "role", "")).strip().lower() == "admin"
+    )
 
 
-def json_object(value, name="payload", max_items=100):
-    """Require a bounded dictionary suitable for a JSON request payload."""
-    if not isinstance(value, dict) or len(value) > max_items:
-        raise ValueError(f"invalid_{name}")
-
-    return value
+def require_owner_or_admin(user, account):
+    """Allow access only to the account owner or an administrator."""
+    return is_admin(user) or owns_account(user, account)
