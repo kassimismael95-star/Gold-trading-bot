@@ -1,3 +1,4 @@
+
 "use strict";
 
 let token = localStorage.getItem("gold_token") || "";
@@ -43,7 +44,7 @@ async function api(path, opts = {}) {
         sessionStorage.removeItem("gold_refresh_token");
       }
     } catch {
-      // The original response is returned if refresh fails.
+      // Return the original response if refresh fails.
     }
   }
 
@@ -429,64 +430,70 @@ function escapeHtml(value) {
   })[character]);
 }
 
-function renderPlans(availablePlans) {
-  const box = el("plans");
-  if (!box) return;
-
-  if (!Array.isArray(availablePlans) || availablePlans.length === 0) {
-    box.textContent = "No subscription plans are currently available.";
-    return;
-  }
-
-  box.innerHTML = availablePlans.map(plan => {
-    const code = String(plan.plan_code || plan.code || "");
-    const amount = plan.amount;
-    const currency = String(plan.currency || "USD");
-    const duration = plan.duration_days;
-
-    return `
-      <div class="plan">
-        <b>${escapeHtml(amount)} ${escapeHtml(currency)}</b>
-        <p>${escapeHtml(duration)} days</p>
-        <p class="muted">${escapeHtml(code)}</p>
-        <button type="button" class="subscribe-plan"
-          data-plan-code="${escapeHtml(code)}">Continue to payment</button>
-      </div>
-    `;
-  }).join("");
-
-  box.querySelectorAll(".subscribe-plan").forEach(button => {
-    button.addEventListener("click", () => {
-      const code = button.dataset.planCode || "";
-      if (code) buy(code);
-    });
-  });
-}
-
 async function plans() {
-  const box = el("plans");
-  if (!box) return;
+  try {
+    const response = await fetch("/api/plans");
+    const result = await response.json();
+    const box = el("plans");
 
-  // The backend supplies the configured plans in the response to
-  // BOSSMODE30D activation. There is no separate /api/plans endpoint.
-  box.textContent = "Enter BOSSMODE30D and activate it to view subscription plans.";
+    if (!box) return;
+
+    if (!response.ok || !Array.isArray(result.plans)) {
+      box.textContent = "Plans are currently unavailable.";
+      return;
+    }
+
+    box.innerHTML = result.plans.map(plan => {
+      const code = String(plan.code || "");
+      const safeCode = code.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+      const currency = escapeHtml(plan.currency || "USD");
+
+      return `
+        <article class="plan">
+          <b>${currency} ${escapeHtml(plan.amount)}</b>
+          <p>${escapeHtml(plan.duration_days)} days access</p>
+          <button type="button" onclick="buy('${safeCode}')">
+            Continue to payment
+          </button>
+        </article>
+      `;
+    }).join("");
+  } catch {
+    if (el("plans")) {
+      el("plans").textContent = "Could not load plans.";
+    }
+  }
 }
 
 async function buy(code) {
-  const response = await api("/api/payments/flutterwave/initialize", {
-    method: "POST",
-    body: JSON.stringify({
-      plan_code: code,
-      currency: "USD"
-    })
-  });
+  if (!code) {
+    alert("Select a valid subscription plan.");
+    return;
+  }
 
-  const result = await response.json();
+  try {
+    const response = await api("/api/payments/flutterwave/initialize", {
+      method: "POST",
+      body: JSON.stringify({
+        plan_code: code,
+        currency: "USD"
+      })
+    });
 
-  if (response.ok && result.checkout_url) {
-    location.href = result.checkout_url;
-  } else {
-    alert(result.error || "Could not initialize payment.");
+    const result = await response.json().catch(() => ({}));
+
+    if (
+      response.ok &&
+      typeof result.checkout_url === "string" &&
+      result.checkout_url.startsWith("https://")
+    ) {
+      location.assign(result.checkout_url);
+      return;
+    }
+
+    alert(result.error || "Payment checkout could not be started. Please try again.");
+  } catch {
+    alert("Could not contact the payment service. Check your connection and try again.");
   }
 }
 
@@ -496,15 +503,11 @@ async function activateLicence() {
 
   if (!code) {
     if (state) state.textContent = "Enter a licence code.";
+    el("licenseCode")?.focus();
     return;
   }
 
-  if (!token) {
-    if (state) state.textContent = "Sign in before activating a licence.";
-    return;
-  }
-
-  if (state) state.textContent = "Checking licence...";
+  if (state) state.textContent = "Checking licence…";
 
   try {
     const response = await api("/api/licences/activate", {
@@ -512,51 +515,86 @@ async function activateLicence() {
       body: JSON.stringify({ code })
     });
 
-    const result = await response.json();
+    const result = await response.json().catch(() => ({}));
 
-    if (!response.ok) {
+    if (response.ok && result.requires_plan_selection === true) {
       if (state) {
-        state.textContent = result.error || "Licence activation failed.";
+        state.textContent =
+          "Paid access selected. Choose a subscription plan below; access activates after Flutterwave verifies payment.";
       }
+
+      await plans();
+
+      const planBox = el("plans");
+      if (planBox) {
+        planBox.scrollIntoView({
+          behavior: "smooth",
+          block: "center"
+        });
+      }
+
       return;
     }
 
-    if (
-      result.status === "PLAN_SELECTION_REQUIRED" ||
-      result.requires_plan_selection === true
-    ) {
+    if (!response.ok || result.active === false) {
       if (state) {
-        state.textContent = "BOSSMODE30D accepted. Select a subscription plan to continue.";
+        state.textContent =
+          result.message || result.error || "Licence activation failed.";
       }
-
-      renderPlans(result.plans || []);
-
-      const box = el("plans");
-      if (box) {
-        box.scrollIntoView({ behavior: "smooth", block: "center" });
-      }
-      return;
-    }
-
-    if (result.active === true) {
-      if (state) {
-        state.textContent = `Licence active: ${result.code || code}` +
-          (result.expires_at ? ` · expires ${result.expires_at}` : "");
-      }
-      await loadLicence();
-      await loadSubscriptionStatus();
       return;
     }
 
     if (state) {
-      state.textContent = result.error || "The licence was not activated.";
+      state.textContent =
+        `Licence active: ${result.code || code}` +
+        `${result.expires_at ? " · expires " + result.expires_at : ""}`;
     }
-  } catch (error) {
-    console.error("Licence activation failed:", error);
+
+    await loadLicence();
+    await loadSubscriptionStatus();
+  } catch {
     if (state) {
-      state.textContent = "Could not contact the server. Please try again.";
+      state.textContent =
+        "Could not contact the licence service. Check your connection and try again.";
     }
   }
+}
+
+function useDifferentLicence() {
+  const field = el("licenseCode");
+
+  if (field) {
+    field.value = "";
+    field.focus();
+  }
+
+  const state = el("licenceState");
+  if (state) {
+    state.textContent = "Enter another licence or access code.";
+  }
+
+  const panel = field?.closest("section");
+  panel?.scrollIntoView({
+    behavior: "smooth",
+    block: "center"
+  });
+}
+
+function ensureLicenceReturnControl() {
+  const state = el("licenceState");
+  const panel = state?.closest("section");
+  const actions = panel?.querySelector(".actions");
+
+  if (!actions || el("differentLicenceButton")) return;
+
+  const button = document.createElement("button");
+  button.id = "differentLicenceButton";
+  button.type = "button";
+  button.className = "secondary";
+  button.textContent = "Use different licence";
+  button.addEventListener("click", useDifferentLicence);
+
+  actions.appendChild(button);
 }
 
 async function loadLicence() {
@@ -723,7 +761,7 @@ async function logout() {
       });
     }
   } catch {
-    // Clear local session even if the API is unavailable.
+    // Clear the local session even if the API is unavailable.
   }
 
   token = "";
@@ -736,7 +774,9 @@ async function logout() {
     el("accounts").innerHTML = "<p class='muted'>Signed out.</p>";
   }
 
-  if (el("adminPanel")) el("adminPanel").hidden = true;
+  if (el("adminPanel")) {
+    el("adminPanel").hidden = true;
+  }
 }
 
 async function loadTradeHistory() {
@@ -886,6 +926,8 @@ async function updateCredential(id) {
 
 async function initializeApp() {
   ensureAccountModeControl();
+  ensureLicenceReturnControl();
+
   await check();
   await plans();
 
