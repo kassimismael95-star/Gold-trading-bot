@@ -1,4 +1,3 @@
-
 """Authenticated Oracle agent assignment and credential delivery."""
 
 import hashlib
@@ -187,8 +186,7 @@ def assigned_accounts():
     if agent_id != request.headers.get("X-Agent-ID", ""):
         return jsonify(error="agent_identity_mismatch"), 403
 
-    # Serialize capacity calculations for this agent. The row lock remains
-    # held until assignments and cleanup changes are committed below.
+    # Serialize capacity calculations for this agent.
     agent = (
         Agent.query
         .filter_by(agent_id=agent_id, status="ONLINE")
@@ -201,6 +199,19 @@ def assigned_accounts():
 
     now = utcnow()
 
+    # Mark agents with stale heartbeats offline.
+    # Never automatically detach or transfer their accounts.
+    stale_cutoff = now - timedelta(seconds=90)
+
+    stale_agents = Agent.query.filter(
+        Agent.status == "ONLINE",
+        Agent.last_seen.isnot(None),
+        Agent.last_seen < stale_cutoff,
+    ).all()
+
+    for stale_agent in stale_agents:
+        stale_agent.status = "OFFLINE"
+
     assigned_rows = TradingAccount.query.filter_by(
         agent_id=agent_id
     ).all()
@@ -208,8 +219,8 @@ def assigned_accounts():
     rows = []
     cleanup_ids = []
 
-    # Keep deleted accounts assigned until fresh broker telemetry confirms
-    # that the account is connected and has zero open positions.
+    # Keep deleted accounts assigned until fresh broker telemetry
+    # confirms that the account is connected and has zero positions.
     for account in assigned_rows:
         if account.is_deleted:
             telemetry = AccountTelemetry.query.filter_by(
@@ -271,10 +282,8 @@ def assigned_accounts():
                 None,
             )
 
-        # Do not commit here: keep the Agent row lock until capacity
-        # calculation and new account assignment are complete.
-
     configured_capacity = max(1, int(agent.capacity or 20))
+
     resource_capacity = int(
         (agent.metrics or {}).get("recommended_capacity", 0) or 0
     )
@@ -309,6 +318,7 @@ def assigned_accounts():
             db.session.flush()
 
     db.session.commit()
+
     rows.extend(pending)
     assigned_count = len(rows)
 
@@ -322,6 +332,36 @@ def assigned_accounts():
         telemetry = AccountTelemetry.query.filter_by(
             account_id=account.id
         ).first()
+
+        telemetry_updated = None
+
+        if telemetry and telemetry.updated_at:
+            telemetry_updated = telemetry.updated_at
+
+            if telemetry_updated.tzinfo is None:
+                telemetry_updated = telemetry_updated.replace(
+                    tzinfo=timezone.utc
+                )
+
+        telemetry_age = (
+            (now - telemetry_updated).total_seconds()
+            if telemetry_updated
+            else None
+        )
+
+        telemetry_recent = bool(
+            telemetry_age is not None
+            and 0 <= telemetry_age <= 90
+        )
+
+        broker_connected = bool(
+            telemetry
+            and telemetry.connected_to_broker
+        )
+
+        safe_telemetry = bool(
+            telemetry_recent and broker_connected
+        )
 
         accounts.append({
             "id": account.id,
@@ -344,46 +384,16 @@ def assigned_accounts():
                     False,
                 )
             ),
-            # None means telemetry is unavailable. The scheduler must not
-            # interpret missing telemetry as proof that the account is flat.
             "open_positions_count": (
                 telemetry.open_positions_count
-                if (
-                    telemetry is not None
-                    and telemetry.updated_at is not None
-                    and 0 <= (now - (
-                        telemetry.updated_at.replace(tzinfo=timezone.utc)
-                        if telemetry.updated_at.tzinfo is None
-                        else telemetry.updated_at
-                    )).total_seconds() <= 90
-                    and telemetry.connected_to_broker
-                )
+                if safe_telemetry
                 else None
             ),
-            "telemetry_recent": bool(
-                telemetry is not None
-                and telemetry.updated_at is not None
-                and 0 <= (now - (
-                    telemetry.updated_at.replace(tzinfo=timezone.utc)
-                    if telemetry.updated_at.tzinfo is None
-                    else telemetry.updated_at
-                )).total_seconds() <= 90
-            ),
-            "broker_connected": bool(
-                telemetry is not None and telemetry.connected_to_broker
-            ),
+            "telemetry_recent": telemetry_recent,
+            "broker_connected": broker_connected,
             "entries_enabled": (
                 bool(telemetry.entries_enabled)
-                if (
-                    telemetry is not None
-                    and telemetry.updated_at is not None
-                    and 0 <= (now - (
-                        telemetry.updated_at.replace(tzinfo=timezone.utc)
-                        if telemetry.updated_at.tzinfo is None
-                        else telemetry.updated_at
-                    )).total_seconds() <= 90
-                    and telemetry.connected_to_broker
-                )
+                if safe_telemetry
                 else None
             ),
             "credential_ready": bool(
