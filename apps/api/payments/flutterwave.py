@@ -113,6 +113,35 @@ def _get_redirect_url():
     return redirect_url
 
 
+def _get_payment_options():
+    """Return optional Flutterwave checkout methods configured by the merchant.
+
+    Leave FLW_PAYMENT_OPTIONS unset to let Flutterwave show the payment
+    methods enabled for the merchant account and transaction country/currency.
+    This application must not advertise or force methods the merchant cannot
+    actually accept.
+    """
+
+    raw = str(
+        current_app.config.get("FLW_PAYMENT_OPTIONS") or ""
+    ).strip()
+
+    if not raw:
+        return None
+
+    # Flutterwave expects a comma-separated list. Reject malformed values
+    # instead of forwarding arbitrary configuration to the provider.
+    options = [item.strip().lower() for item in raw.split(",") if item.strip()]
+    if not options or any(
+        not item.replace("_", "").replace("-", "").isalnum()
+        for item in options
+    ):
+        raise RuntimeError("invalid_flutterwave_payment_options")
+
+    # Preserve order while removing duplicates.
+    return ",".join(dict.fromkeys(options))
+
+
 def initialize_payment(user, plan_code, currency="USD"):
     """
     Create a pending payment and request a Flutterwave checkout link.
@@ -163,6 +192,10 @@ def initialize_payment(user, plan_code, currency="USD"):
             "description": f"{plan_code} subscription",
         },
     }
+
+    payment_options = _get_payment_options()
+    if payment_options:
+        payload["payment_options"] = payment_options
 
     try:
         response = requests.post(
