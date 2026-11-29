@@ -307,6 +307,8 @@ def write_config(
     password=None,
     expert_path=None,
     parameters_path=None,
+    allow_live_trading=False,
+    mode="demo",
 ):
     """Write the temporary MT5 login/startup configuration.
 
@@ -327,6 +329,19 @@ def write_config(
     if not password or len(password) > 512:
         raise ValueError("mt5_password_required")
 
+    mode = _safe_text(mode, "account_mode").strip().lower()
+    if mode not in ("demo", "live"):
+        raise ValueError("invalid_account_mode")
+
+    if not isinstance(allow_live_trading, bool):
+        raise ValueError("allow_live_trading_must_be_boolean")
+
+    # The terminal-wide permission is a second safety gate.
+    # It is enabled only for explicitly authorized live accounts.
+    terminal_live_allowed = (
+        mode == "live" and allow_live_trading is True
+    )
+
     lines = [
         "[Common]",
         f"Login={login}",
@@ -334,7 +349,7 @@ def write_config(
         f"Server={server}",
         "",
         "[Experts]",
-        "AllowLiveTrading=1",
+        "AllowLiveTrading=" + ("1" if terminal_live_allowed else "0"),
         "AllowDllImport=0",
         "",
         "[StartUp]",
