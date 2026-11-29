@@ -161,7 +161,9 @@ def heartbeat():
         if key in integer_keys and int(number) != number:
             return jsonify(error="invalid_agent_metric", key=key), 400
 
-        if key == "recommended_capacity" and not 1 <= number <= 1000:
+        # Zero is a valid safety signal: the host currently has no safe
+        # capacity for another MT5 terminal. Never coerce it to one.
+        if key == "recommended_capacity" and not 0 <= number <= 1000:
             return jsonify(error="invalid_agent_metric", key=key), 400
 
         safe[key] = int(number) if key in integer_keys else number
@@ -279,9 +281,15 @@ def assigned_accounts():
         (agent.metrics or {}).get("recommended_capacity", 0) or 0
     )
 
+    # A missing capacity metric means this agent has not reported a
+    # resource estimate yet, so retain the configured fallback. An explicit
+    # zero means the host is full or unsafe and must receive no new accounts.
+    has_resource_capacity = (
+        "recommended_capacity" in (agent.metrics or {})
+    )
     effective_capacity = (
         min(configured_capacity, resource_capacity)
-        if resource_capacity > 0
+        if has_resource_capacity
         else configured_capacity
     )
 
