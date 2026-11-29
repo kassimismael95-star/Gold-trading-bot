@@ -9,8 +9,7 @@ from .service import PAID_CODE
 
 
 def sync_paid_entitlement(user_id, expires_at):
-    """
-    Create or update the paid entitlement after verified payment.
+    """Create or update the paid entitlement after verified payment.
 
     The caller controls the database transaction and commits it
     together with the payment and subscription records.
@@ -24,8 +23,17 @@ def sync_paid_entitlement(user_id, expires_at):
 
     if expires_at.tzinfo is None:
         expires_at = expires_at.replace(tzinfo=timezone.utc)
+    else:
+        expires_at = expires_at.astimezone(timezone.utc)
 
-    entitlement = (
+    if expires_at <= datetime.now(timezone.utc):
+        raise ValueError("subscription_expiry_must_be_future")
+
+    if not PAID_CODE:
+        raise RuntimeError("paid_entitlement_code_not_configured")
+
+    # Lock all matching paid entitlements for this customer.
+    entitlements = (
         Entitlement.query
         .filter_by(
             user_id=user_id,
@@ -33,19 +41,30 @@ def sync_paid_entitlement(user_id, expires_at):
         )
         .order_by(Entitlement.id.desc())
         .with_for_update()
-        .first()
+        .all()
     )
 
-    if entitlement is None:
+    if entitlements:
+        # Reuse the newest record rather than creating duplicates.
+        entitlement = entitlements[0]
+
+        entitlement.status = "ACTIVE"
+        entitlement.expires_at = expires_at
+
+        # Preserve older records as history, but do not leave
+        # duplicate active paid entitlements.
+        for older in entitlements[1:]:
+            if older.status == "ACTIVE":
+                older.status = "EXPIRED"
+
+    else:
         entitlement = Entitlement(
             user_id=user_id,
             code=PAID_CODE,
             status="ACTIVE",
             expires_at=expires_at,
         )
+
         db.session.add(entitlement)
-    else:
-        entitlement.status = "ACTIVE"
-        entitlement.expires_at = expires_at
 
     return entitlement
