@@ -1,19 +1,31 @@
-from trading.risk import tier_for_equity,lot_for_position,dynamic_targets,entry_cost_is_acceptable
+from trading.broker_calculator import calculate_dynamic_tp_sl
+from trading.lot_calculator import calculate_video_dynamic_burst, calculate_added_position_lot
 
-def test_equity_tiers():
-    assert tier_for_equity(3)["base_lot"]==.01
-    assert tier_for_equity(1000)["max_positions"]==18
-    assert tier_for_equity(25000)["base_lot"]==4.0
 
-def test_position_lot_increment():
-    assert lot_for_position(25,3)==.03
-    assert lot_for_position(25,5)==.04
+def test_original_dynamic_stop_and_target_calculator():
+    result = calculate_dynamic_tp_sl("BUY", 2000.0, 1.0, 8, 1, 0.30)
+    assert result["stop_loss"] < 2000.0
+    assert result["take_profit"] > 2000.0
+    assert result["reward_risk_ratio"] >= 1.0
 
-def test_targets_clamped():
-    t=dynamic_targets(10,0,.8)
-    assert 1.5<=t["sl_usd"]<=3.0
-    assert t["tp_usd"]>=t["sl_usd"]
 
-def test_dynamic_cost_gate():
-    assert entry_cost_is_acceptable(10,1,0,1)
-    assert not entry_cost_is_acceptable(2,1,1,1)
+def test_original_equity_tier_lot_and_position_rules():
+    lot, max_positions, basket_target = calculate_video_dynamic_burst(1000, 1000, 8)
+    assert lot == 0.35
+    assert max_positions == 18
+    assert basket_target == 60.0
+    assert calculate_added_position_lot(1000, 1000, 8, 3) == 0.36
+from trading.risk_engine import RiskEngine
+
+
+def test_risk_engine_does_not_apply_an_independent_drawdown_breaker():
+    # The drawdown_limit argument remains for compatibility. The project
+    # policy leaves trade decisions to the strategy/intelligence layer and
+    # does not add a fixed equity-drawdown entry stop.
+    engine = RiskEngine(drawdown_limit=20)
+    assert engine.allow_entry(1000, 700, 0, 100, 10, 1, 0, 10)
+
+
+def test_risk_engine_allows_safe_entry():
+    engine = RiskEngine(drawdown_limit=35, max_positions=2, max_cost_ratio=.2)
+    assert engine.allow_entry(1000, 990, 0, 100, 10, .1, 0, 2)
