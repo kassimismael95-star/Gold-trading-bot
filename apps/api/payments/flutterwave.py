@@ -1,12 +1,9 @@
 
-"""Flutterwave checkout, verification and subscription activation."""
-
 import json
 import uuid
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import requests
 from flask import current_app
@@ -19,21 +16,15 @@ FLUTTERWAVE_API = "https://api.flutterwave.com/v3"
 
 
 def load_plans():
-    """Load and validate subscription plans."""
+    """Load and validate subscription plans from the repository config."""
 
-    # Project structure: apps/api/payments/flutterwave.py
-    # parents[3] resolves to the repository root.
+    # flutterwave.py is inside apps/api/payments/; parents[3] is the
+    # repository root containing config/subscription_plans.json.
     project_root = Path(__file__).resolve().parents[3]
-    config_path = (
-        project_root
-        / "config"
-        / "subscription_plans.json"
-    )
+    config_path = project_root / "config" / "subscription_plans.json"
 
     if not config_path.is_file():
-        raise RuntimeError(
-            "subscription_plan_configuration_not_found"
-        )
+        raise RuntimeError("subscription_plan_configuration_not_found")
 
     try:
         with config_path.open("r", encoding="utf-8") as file:
@@ -44,55 +35,38 @@ def load_plans():
         ) from exc
 
     if not isinstance(configured, dict):
-        raise RuntimeError(
-            "subscription_plan_configuration_invalid"
-        )
+        raise RuntimeError("subscription_plan_configuration_invalid")
 
     plans = {}
 
     for code, details in configured.items():
-        if not isinstance(details, dict):
+        try:
+            amount = Decimal(str(details["amount"]))
+            currency = str(details["currency"]).upper().strip()
+            duration_days = int(details["duration_days"])
+        except (KeyError, TypeError, ValueError, InvalidOperation):
             raise RuntimeError(
                 f"invalid_subscription_plan:{code}"
             )
-
-        try:
-            amount = Decimal(str(details["amount"]))
-            currency = str(
-                details["currency"]
-            ).upper().strip()
-            duration_days = int(details["duration_days"])
-        except (
-            KeyError,
-            TypeError,
-            ValueError,
-            InvalidOperation,
-        ) as exc:
-            raise RuntimeError(
-                f"invalid_subscription_plan:{code}"
-            ) from exc
 
         if (
             not amount.is_finite()
             or amount <= 0
             or duration_days <= 0
             or len(currency) != 3
-            or not currency.isalpha()
         ):
             raise RuntimeError(
                 f"invalid_subscription_plan:{code}"
             )
 
-        plans[str(code).strip()] = {
+        plans[str(code)] = {
             "amount": amount,
             "currency": currency,
             "duration_days": duration_days,
         }
 
     if not plans:
-        raise RuntimeError(
-            "no_subscription_plans_configured"
-        )
+        raise RuntimeError("no_subscription_plans_configured")
 
     return plans
 
@@ -101,10 +75,6 @@ def get_plan(plan_code):
     """Return a configured subscription plan."""
 
     plan_code = str(plan_code or "").strip()
-
-    if not plan_code:
-        raise ValueError("invalid_plan")
-
     plans = load_plans()
 
     if plan_code not in plans:
@@ -114,7 +84,7 @@ def get_plan(plan_code):
 
 
 def _get_secret_key():
-    """Read the Flutterwave secret from server configuration."""
+    """Read the Flutterwave secret key from Flask configuration."""
 
     secret = str(
         current_app.config.get("FLW_SECRET_KEY") or ""
@@ -135,18 +105,7 @@ def _get_redirect_url():
         current_app.config.get("FLW_REDIRECT_URL") or ""
     ).strip()
 
-    try:
-        parsed = urlsplit(redirect_url)
-        valid = (
-            parsed.scheme == "https"
-            and bool(parsed.hostname)
-            and not parsed.username
-            and not parsed.password
-        )
-    except ValueError:
-        valid = False
-
-    if not valid:
+    if not redirect_url.startswith("https://"):
         raise RuntimeError(
             "Flutterwave HTTPS redirect URL is not configured"
         )
@@ -158,15 +117,9 @@ def initialize_payment(user, plan_code, currency="USD"):
     """
     Create a pending payment and request a Flutterwave checkout link.
 
-    Checkout creation never activates a subscription.
-    Activation requires independent server-side verification.
+    A payment is not considered successful here.
+    Successful payment activation happens only after server verification.
     """
-
-    if user is None or not getattr(user, "id", None):
-        raise ValueError("authenticated_user_required")
-
-    if not getattr(user, "email", None):
-        raise ValueError("customer_email_required")
 
     plan_code = str(plan_code or "").strip()
     plan = get_plan(plan_code)
@@ -194,12 +147,8 @@ def initialize_payment(user, plan_code, currency="USD"):
         status="PENDING",
     )
 
-    try:
-        db.session.add(row)
-        db.session.commit()
-    except Exception:
-        db.session.rollback()
-        raise
+    db.session.add(row)
+    db.session.commit()
 
     payload = {
         "tx_ref": tx_ref,
@@ -235,31 +184,13 @@ def initialize_payment(user, plan_code, currency="USD"):
                 "invalid_flutterwave_initialization_response"
             )
 
-        data = body.get("data")
-
-        if not isinstance(data, dict):
-            raise RuntimeError(
-                "invalid_flutterwave_initialization_response"
-            )
-
+        data = body.get("data") or {}
         checkout_url = data.get("link")
-
-        try:
-            parsed_checkout = urlsplit(
-                str(checkout_url or "")
-            )
-            valid_checkout = (
-                parsed_checkout.scheme == "https"
-                and bool(parsed_checkout.hostname)
-                and not parsed_checkout.username
-                and not parsed_checkout.password
-            )
-        except ValueError:
-            valid_checkout = False
 
         if (
             body.get("status") != "success"
-            or not valid_checkout
+            or not isinstance(checkout_url, str)
+            or not checkout_url.startswith("https://")
         ):
             raise RuntimeError(
                 "flutterwave_initialization_failed"
@@ -287,8 +218,7 @@ def verify_and_activate(tx_ref, transaction_id):
     """
     Verify a Flutterwave transaction and activate its subscription.
 
-    Browser redirects and webhook payloads are never treated as
-    independent proof of payment.
+    Never trusts browser redirect parameters as proof of payment.
     """
 
     tx_ref = str(tx_ref or "").strip()
@@ -300,9 +230,7 @@ def verify_and_activate(tx_ref, transaction_id):
         )
 
     if not transaction_id.isdigit():
-        raise ValueError(
-            "invalid_provider_transaction_id"
-        )
+        raise ValueError("invalid_provider_transaction_id")
 
     try:
         row = (
@@ -315,76 +243,86 @@ def verify_and_activate(tx_ref, transaction_id):
         if row is None:
             raise ValueError("unknown_transaction")
 
-        # A previously activated payment must match the same
-        # Flutterwave transaction ID.
+        # Idempotency: a previously verified transaction must match.
         if row.status == "SUCCESS":
             if str(row.provider_id or "") != transaction_id:
                 raise ValueError(
                     "payment_already_verified_with_different_transaction"
                 )
 
-            already_activated = True
-            subscription_expiry = None
-
-        else:
-            already_activated = False
-
-            if row.status != "PENDING":
-                raise ValueError("payment_not_pending")
-
-            plan = get_plan(row.plan_code)
-
-            if row.currency != plan["currency"]:
-                raise ValueError(
-                    "payment_currency_does_not_match_plan"
-                )
-
-            if Decimal(str(row.amount)) != plan["amount"]:
-                raise ValueError(
-                    "payment_amount_does_not_match_plan"
-                )
-
-            # Independently verify transaction with Flutterwave.
-            from .transaction_verifier import verify_transaction
-
-            verify_transaction(transaction_id, row)
-
-            now = datetime.now(timezone.utc)
-
-            from ..subscriptions.renewal_service import renewal_start
-            from ..subscriptions.subscription_service import create_for_payment
-            from ..licences.subscription_sync import sync_paid_entitlement
-
-            start = renewal_start(row.user_id, now)
-
-            subscription_expiry = start + timedelta(
-                days=plan["duration_days"]
-            )
-
-            row.status = "SUCCESS"
-            row.provider_id = transaction_id
-
-            sync_paid_entitlement(
-                row.user_id,
-                subscription_expiry,
-            )
-
-            create_for_payment(
-                row,
-                start,
-                subscription_expiry,
-            )
-
-            # Payment, subscription and entitlement changes are
-            # committed together.
             db.session.commit()
+
+            # This service must itself prevent duplicate wallet credits.
+            from .wallet_service import post_verified_payment
+
+            post_verified_payment(row, transaction_id)
+
+            return row
+
+        if row.status != "PENDING":
+            raise ValueError("payment_not_pending")
+
+        # Serialize all entitlement renewals for this customer. This prevents
+        # two different successful payments from calculating the same renewal
+        # start and overwriting one another's paid time.
+        from ..licences.service import lock_user_entitlements
+        lock_user_entitlements(row.user_id)
+
+        plan = get_plan(row.plan_code)
+
+        if row.currency != plan["currency"]:
+            raise ValueError(
+                "payment_currency_does_not_match_plan"
+            )
+
+        if Decimal(str(row.amount)) != plan["amount"]:
+            raise ValueError(
+                "payment_amount_does_not_match_plan"
+            )
+
+        # Ask Flutterwave directly to verify the transaction.
+        from .transaction_verifier import verify_transaction
+
+        verify_transaction(transaction_id, row)
+
+        # Calculate the renewal start without removing remaining paid time.
+        now = datetime.now(timezone.utc)
+
+        from ..subscriptions.renewal_service import renewal_start
+        from ..subscriptions.subscription_service import create_for_payment
+        from ..licences.subscription_sync import sync_paid_entitlement
+
+        start = renewal_start(row.user_id, now)
+
+        subscription_expiry = start + timedelta(
+            days=plan["duration_days"]
+        )
+
+        # Record the verified provider transaction.
+        row.status = "SUCCESS"
+        row.provider_id = transaction_id
+
+        # Synchronize the paid licence and subscription history.
+        sync_paid_entitlement(
+            row.user_id,
+            subscription_expiry,
+        )
+
+        create_for_payment(
+            row,
+            start,
+            subscription_expiry,
+        )
+
+        # Save payment and subscription changes together.
+        db.session.commit()
 
     except Exception:
         db.session.rollback()
         raise
 
-    # Wallet posting happens after payment activation.
-    # The wallet service must enforce database-backed idempotency.
+    # Wallet crediting occurs after the payment transaction is committed.
+    # The wallet service must enforce idempotency using the provider ID.
     from .wallet_service import post_verified_payment
 
     post_verified_payment(
@@ -392,24 +330,22 @@ def verify_and_activate(tx_ref, transaction_id):
         transaction_id,
     )
 
-    # Notify only on the first successful activation.
-    # Notification failure must not reverse payment activation.
-    if not already_activated:
-        from .payment_notifications import notify_payment
+    # Notify the customer after successful activation.
+    from .payment_notifications import notify_payment
 
-        try:
-            notify_payment(
-                row.user_id,
-                "SUCCESS",
-                row.tx_ref,
-                row.plan_code,
-                subscription_expiry,
-            )
-        except Exception:
-            current_app.logger.exception(
-                "Payment succeeded but notification failed. "
-                "Reference: %s",
-                row.tx_ref,
-            )
+    try:
+        notify_payment(
+            row.user_id,
+            "SUCCESS",
+            row.tx_ref,
+            row.plan_code,
+            subscription_expiry,
+        )
+    except Exception:
+        current_app.logger.exception(
+            "Payment succeeded but notification failed. "
+            "Reference: %s",
+            row.tx_ref,
+        )
 
     return row
