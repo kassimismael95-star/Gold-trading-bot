@@ -18,9 +18,9 @@ from .service import (
 )
 
 
-# Dedicated PostgreSQL advisory-lock key for trial activation.
-TRIAL_LOCK_NAMESPACE = 731942
-TRIAL_LOCK_KEY = 1
+# Must match the VIP service namespace.
+# This serializes trial and VIP operations for each customer.
+ENTITLEMENT_LOCK_NAMESPACE = 731943
 
 
 def _utc(value):
@@ -33,33 +33,51 @@ def _utc(value):
     return value.astimezone(timezone.utc)
 
 
+def _validate_user_id(user_id):
+    if isinstance(user_id, bool):
+        raise ValueError("invalid_user_id")
+
+    try:
+        user_id = int(user_id)
+    except (TypeError, ValueError):
+        raise ValueError("invalid_user_id")
+
+    if user_id <= 0 or user_id > 2147483647:
+        raise ValueError("invalid_user_id")
+
+    return user_id
+
+
 def activate_trial(user_id, now=None):
-    """Activate a trial if the user satisfies trial eligibility rules.
+    """Activate a trial if the customer satisfies eligibility rules.
 
     Returns:
         (entitlement, error, eligible_at)
     """
 
-    if not user_id:
+    try:
+        user_id = _validate_user_id(user_id)
+    except ValueError:
         return None, "user_id_required", None
 
     now = _utc(now or datetime.now(timezone.utc))
 
     try:
-        # Serialize trial activation requests for this customer.
-        # The transaction-level lock releases automatically at commit
-        # or rollback.
+        # Serialize trial and VIP operations for this customer.
         db.session.execute(
-            text(
-                "SELECT pg_advisory_xact_lock(:namespace, :lock_key)"
-            ),
+            text("""
+                SELECT pg_advisory_xact_lock(
+                    CAST(:namespace AS INTEGER),
+                    CAST(:user_id AS INTEGER)
+                )
+            """),
             {
-                "namespace": TRIAL_LOCK_NAMESPACE,
-                "lock_key": int(user_id),
+                "namespace": ENTITLEMENT_LOCK_NAMESPACE,
+                "user_id": user_id,
             },
         )
 
-        # Existing permanent or paid access makes a trial unnecessary.
+        # Do not issue a trial when paid or VIP access is valid.
         if (
             has_valid_vip_entitlement(user_id, now)
             or has_valid_paid_entitlement(user_id, now)
@@ -78,10 +96,12 @@ def activate_trial(user_id, now=None):
             .all()
         )
 
+        # Maximum of two trial activations, including expired trials.
         if len(trials) >= MAX_TRIALS:
             db.session.rollback()
             return None, "trial_limit_reached", None
 
+        # Enforce the cooldown after the previous trial expires.
         if trials:
             expiry = _utc(trials[-1].expires_at)
 
