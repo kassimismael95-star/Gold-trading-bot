@@ -1,4 +1,3 @@
-
 """Reconcile assigned accounts into isolated MT5 terminal workers."""
 
 import json
@@ -89,43 +88,47 @@ class AccountScheduler:
             except (TypeError, ValueError):
                 open_positions = -1
 
-            # A live EA may still open another position between a flat
-            # heartbeat and process shutdown. Require the customer to STOP
-            # entries first; the EA continues managing existing positions.
+            # Require customer STOP before changing a running terminal.
+            # The EA must continue managing existing positions.
             if needs_restart and (
                 account.get("desired_state") != "STOPPED"
                 or account.get("entries_enabled") is not False
             ):
                 log.warning(
-                    "deferred account reconfiguration until customer STOP is confirmed account_id=%s",
+                    "deferred account reconfiguration until customer STOP "
+                    "is confirmed account_id=%s",
                     account_id,
                 )
                 continue
 
-            # Do not terminate an EA while it may be managing open positions.
-            # Missing telemetry is treated as unknown, never as a flat account.
+            # Unknown position status is never treated as a flat account.
             if needs_restart and open_positions != 0:
-                # Keep the PREVIOUS config snapshot. If we store the new
-                # config here, the next refresh would think the old terminal
-                # already has it and silently skip the deferred restart.
                 log.warning(
-                    "deferred account reconfiguration account_id=%s open_positions=%s",
+                    "deferred account reconfiguration account_id=%s "
+                    "open_positions=%s",
                     account_id,
                     open_positions,
                 )
                 continue
 
             if not account.get("credential_ready"):
-                # Never provision a new terminal using revoked credentials.
-                # Keep an existing terminal alive unless recent telemetry
-                # confirms that there are no open positions.
+                # Never launch a terminal using unavailable or revoked credentials.
+                # Keep a running terminal alive unless fresh telemetry confirms
+                # that the broker account is connected and completely flat.
                 if running and open_positions == 0:
                     self.terminals.stop(account_id)
                     self.accounts.pop(account_id, None)
+
                 elif running:
-                    self.accounts[account_id] = account
+                    # IMPORTANT: retain the previous applied configuration.
+                    # Saving the newer API snapshot here could hide a pending
+                    # credential/token/configuration change when credentials
+                    # become available again.
+                    pass
+
                 else:
                     self.accounts.pop(account_id, None)
+
                 continue
 
             if running and not changed:
@@ -151,7 +154,8 @@ class AccountScheduler:
 
             if not self.ea_source:
                 raise RuntimeError(
-                    "EA_SOURCE_DIR is required; refusing to launch without the managed EA"
+                    "EA_SOURCE_DIR is required; refusing to launch "
+                    "without the managed EA"
                 )
 
             from ea_installer import install_ea
@@ -166,7 +170,8 @@ class AccountScheduler:
 
             if not source.is_file() or not metaeditor:
                 raise RuntimeError(
-                    "EA source or METAEDITOR_COMMAND missing; refusing to start uncompiled EA"
+                    "EA source or METAEDITOR_COMMAND missing; "
+                    "refusing to start uncompiled EA"
                 )
 
             compiled = expert_dir / "GoldScalperEA.ex5"
@@ -180,7 +185,8 @@ class AccountScheduler:
 
             if not result.get("success") or not compiled.is_file():
                 raise RuntimeError(
-                    "MetaEditor compilation failed; inspect private compile.log"
+                    "MetaEditor compilation failed; "
+                    "inspect private compile.log"
                 )
 
             parameters = write_ea_set(
@@ -209,8 +215,7 @@ class AccountScheduler:
             )
 
             try:
-                # A changed running terminal is restarted only after the
-                # assignment API confirms zero open positions.
+                # Restart only after fresh telemetry confirms zero positions.
                 if needs_restart:
                     self.terminals.stop(account_id)
 
@@ -235,14 +240,13 @@ class AccountScheduler:
                     Path(config).unlink(missing_ok=True)
                 except OSError:
                     log.warning(
-                        "could not remove transient terminal config account_id=%s",
+                        "could not remove transient terminal config "
+                        "account_id=%s",
                         account_id,
                     )
 
-        # The assignment endpoint retains deleted accounts until recent
-        # telemetry confirms that the broker account is flat and connected.
-        # Therefore, a successfully returned list may safely release accounts
-        # that are no longer assigned.
+        # The API retains deleted accounts until fresh telemetry confirms
+        # the broker account is flat and connected.
         for account_id in list(self.accounts):
             if account_id not in active_ids:
                 self.terminals.stop(account_id)
