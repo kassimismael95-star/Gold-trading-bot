@@ -31,8 +31,11 @@ def record_event(event_key, event_type, payload):
     Returns:
         (event_record, created)
 
-    Duplicate deliveries return the existing record.
-    Changed payloads under the same event key are rejected.
+    The event key and event type identify the logical event.
+    The first payload hash is retained for auditing.
+
+    A repeated delivery with changed non-identity payload fields
+    does not prevent an unprocessed event from being retried.
     """
 
     event_key = str(event_key or "").strip()
@@ -56,24 +59,27 @@ def record_event(event_key, event_type, payload):
     digest = payload_digest(payload)
 
     def get_existing():
-        existing = PaymentWebhookEvent.query.filter_by(
-            event_key=event_key
-        ).first()
+        existing = (
+            PaymentWebhookEvent.query
+            .filter_by(event_key=event_key)
+            .first()
+        )
 
         if existing is None:
             return None
 
         if existing.event_type != event_type:
-            raise ValueError("webhook_event_type_mismatch")
+            raise ValueError(
+                "webhook_event_type_mismatch"
+            )
 
-        if existing.payload_hash != digest:
-            raise ValueError("webhook_payload_mismatch")
-
+        # Preserve the original hash. A changed payload hash is
+        # not sufficient reason to reject a legitimate retry.
         return existing
 
     existing = get_existing()
 
-    if existing:
+    if existing is not None:
         return existing, False
 
     event = PaymentWebhookEvent(
@@ -84,27 +90,27 @@ def record_event(event_key, event_type, payload):
     )
 
     try:
-        # A savepoint protects other pending session work if a
-        # simultaneous request inserts the same unique event key.
+        # Use a savepoint so a duplicate insert does not destroy
+        # other pending database work in the session.
         with db.session.begin_nested():
             db.session.add(event)
             db.session.flush()
 
-        # Persist the event before payment processing begins.
-        db.session.commit()
-
-        return event, True
-
     except IntegrityError:
-        # The savepoint has been rolled back. Check whether another
-        # webhook request inserted the same event.
+        # Another request may have inserted this unique event key.
         existing = get_existing()
 
-        if existing:
+        if existing is not None:
             return existing, False
 
         raise
 
+    try:
+        # Persist the event before processing its payment or refund.
+        db.session.commit()
+
     except Exception:
         db.session.rollback()
         raise
+
+    return event, True
