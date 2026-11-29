@@ -1,14 +1,29 @@
 
 """VIP entitlement assignment and customer activation."""
 
+from sqlalchemy import text
+
 from ..extensions import db
 from ..models import Entitlement
 from .service import VIP_CODES
 
 
+VIP_LOCK_NAMESPACE = 731943
+
+
 def _validate_user(user_id):
-    if not user_id:
+    if isinstance(user_id, bool) or not user_id:
         raise ValueError("user_id_required")
+
+    try:
+        user_id = int(user_id)
+    except (TypeError, ValueError):
+        raise ValueError("invalid_user_id")
+
+    if user_id <= 0 or user_id > 2147483647:
+        raise ValueError("invalid_user_id")
+
+    return user_id
 
 
 def _validate_code(code):
@@ -20,21 +35,38 @@ def _validate_code(code):
     return code
 
 
-def assign_vip(user_id, code):
-    """Allow an authorized administrator to assign a VIP code."""
+def _lock_user_vip(user_id):
+    """Serialize VIP operations for this customer in PostgreSQL."""
 
-    _validate_user(user_id)
+    db.session.execute(
+        text("""
+            SELECT pg_advisory_xact_lock(
+                CAST(:namespace AS INTEGER),
+                CAST(:user_id AS INTEGER)
+            )
+        """),
+        {
+            "namespace": VIP_LOCK_NAMESPACE,
+            "user_id": user_id,
+        },
+    )
+
+
+def assign_vip(user_id, code):
+    """Assign a VIP code to a customer by an authorized administrator."""
+
+    user_id = _validate_user(user_id)
     code = _validate_code(code)
 
     try:
+        _lock_user_vip(user_id)
+
         existing = (
             Entitlement.query
             .filter(
                 Entitlement.user_id == user_id,
                 Entitlement.code == code,
-                Entitlement.status.in_(
-                    ["ACTIVE", "ASSIGNED"]
-                ),
+                Entitlement.status.in_(["ACTIVE", "ASSIGNED"]),
             )
             .first()
         )
@@ -64,10 +96,12 @@ def assign_vip(user_id, code):
 def activate_assigned_vip(user_id, code):
     """Activate a VIP licence previously assigned to this customer."""
 
-    _validate_user(user_id)
+    user_id = _validate_user(user_id)
     code = _validate_code(code)
 
     try:
+        _lock_user_vip(user_id)
+
         row = (
             Entitlement.query
             .filter_by(
@@ -75,7 +109,7 @@ def activate_assigned_vip(user_id, code):
                 code=code,
                 status="ASSIGNED",
             )
-            .with_for_update()
+            .order_by(Entitlement.id.desc())
             .first()
         )
 
@@ -93,15 +127,15 @@ def activate_assigned_vip(user_id, code):
                 code=code,
                 status="ACTIVE",
             )
+            .order_by(Entitlement.id.desc())
             .first()
         )
 
         if existing:
+            db.session.commit()
             return existing
 
-        raise ValueError(
-            "vip_code_not_assigned_to_user"
-        )
+        raise ValueError("vip_code_not_assigned_to_user")
 
     except Exception:
         db.session.rollback()
