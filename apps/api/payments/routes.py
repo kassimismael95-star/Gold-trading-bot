@@ -1,7 +1,7 @@
 
 import hmac
 
-from flask import Blueprint, request, jsonify, current_app
+from flask import Blueprint, request, jsonify, current_app, redirect
 from flask_jwt_extended import jwt_required
 
 from ..security import current_user
@@ -38,6 +38,41 @@ def initialize():
         return jsonify(
             error="payment_initialization_failed"
         ), 502
+
+
+@bp.get("/flutterwave/return")
+def flutterwave_return():
+    """Verify the provider transaction before returning the customer to the app.
+
+    Flutterwave redirects the browser with transaction_id, tx_ref and status.
+    The status query parameter is informational only; verify_and_activate()
+    independently checks the transaction with Flutterwave before activation.
+    """
+    tx_ref = str(request.args.get("tx_ref", "")).strip()
+    transaction_id = str(request.args.get("transaction_id", "")).strip()
+
+    if not tx_ref or not transaction_id:
+        return redirect("/?payment=verification_failed", code=303)
+
+    try:
+        payment = verify_and_activate(tx_ref, transaction_id)
+        if payment.status != "SUCCESS":
+            return redirect("/?payment=pending", code=303)
+        return redirect("/?payment=success", code=303)
+
+    except ValueError:
+        current_app.logger.warning(
+            "Flutterwave return verification rejected. Reference: %s",
+            tx_ref,
+        )
+        return redirect("/?payment=verification_failed", code=303)
+
+    except Exception:
+        current_app.logger.exception(
+            "Flutterwave return verification failed. Reference: %s",
+            tx_ref,
+        )
+        return redirect("/?payment=verification_failed", code=303)
 
 
 @bp.post("/flutterwave/webhook")
