@@ -14,16 +14,35 @@ from ..models import (
     Command,
     AccountEvent,
     AccountCredential,
+    AccountTelemetry,
 )
 from ..security import current_user, owner_account
 from ..licences.service import can_start_new_entries
 
 
-bp = Blueprint("accounts", __name__, url_prefix="/api/accounts")
+bp = Blueprint("accounts", __name__, url_prefix="/api/accounts
 
 
 def live_trading_allowed():
     return bool(current_app.config.get("ALLOW_LIVE_TRADING", False))
+
+
+def _fresh_broker_flat(account_id, now=None):
+    """True only when recent broker telemetry proves the account is flat."""
+    now = now or datetime.now(timezone.utc)
+    telemetry = AccountTelemetry.query.filter_by(account_id=account_id).first()
+    if telemetry is None or telemetry.updated_at is None:
+        return False
+    updated = telemetry.updated_at
+    if updated.tzinfo is None:
+        updated = updated.replace(tzinfo=timezone.utc)
+    age = now - updated
+    return bool(
+        timedelta(0) <= age <= timedelta(seconds=90)
+        and telemetry.connected_to_broker
+        and telemetry.open_positions_count == 0
+        and not telemetry.entries_enabled
+    )
 
 
 @bp.get("")
@@ -209,6 +228,18 @@ def create_account():
 @jwt_required()
 @owner_account
 def regenerate_ea_token(account):
+    if account.agent_id:
+        from ..models import Agent
+        Agent.query.filter_by(agent_id=account.agent_id).with_for_update().first()
+    if account.agent_id and (
+        account.desired_state != "STOPPED"
+        or not _fresh_broker_flat(account.id)
+    ):
+        return jsonify(
+            error="stop_entries_and_wait_for_fresh_flat_telemetry_before_token_rotation",
+            existing_positions_remain_managed=True,
+        ), 409
+
     ea_token = secrets.token_urlsafe(32)
 
     from ..security.encryption import encrypt_secret
@@ -630,7 +661,7 @@ def delete_account(account_id):
     account = TradingAccount.query.filter_by(
         id=account_id,
         owner_id=user.id,
-    ).first()
+    ).with_for_update().first()
 
     if not account:
         return jsonify(
@@ -648,7 +679,9 @@ def delete_account(account_id):
             ),
         ), 200
 
-    from ..models import AccountTelemetry
+    if account.agent_id:
+        from ..models import Agent
+        Agent.query.filter_by(agent_id=account.agent_id).with_for_update().first()
 
     telemetry = AccountTelemetry.query.filter_by(
         account_id=account.id
@@ -662,10 +695,8 @@ def delete_account(account_id):
         if updated.tzinfo is None:
             updated = updated.replace(tzinfo=timezone.utc)
 
-        recent = (
-            datetime.now(timezone.utc) - updated
-            <= timedelta(seconds=90)
-        )
+        age = datetime.now(timezone.utc) - updated
+        recent = timedelta(0) <= age <= timedelta(seconds=90)
 
     can_detach = (
         account.agent_id is None
@@ -674,6 +705,7 @@ def delete_account(account_id):
             and recent
             and telemetry.connected_to_broker
             and telemetry.open_positions_count == 0
+            and not telemetry.entries_enabled
         )
     )
 
