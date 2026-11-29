@@ -46,8 +46,6 @@ PLANS = [
 
 
 def _utc(value):
-    """Normalize a datetime to timezone-aware UTC."""
-
     if value is None:
         return None
 
@@ -58,8 +56,6 @@ def _utc(value):
 
 
 def _valid_active_entitlements(user_id, now):
-    """Return all currently valid active entitlements."""
-
     rows = (
         Entitlement.query
         .filter_by(
@@ -71,15 +67,12 @@ def _valid_active_entitlements(user_id, now):
     )
 
     return [
-        row
-        for row in rows
+        row for row in rows
         if row.expires_at is None or _utc(row.expires_at) > now
     ]
 
 
 def _active_paid_subscription(user_id, now):
-    """Return the newest unexpired paid subscription."""
-
     subscriptions = (
         Subscription.query
         .filter_by(
@@ -136,7 +129,7 @@ def activate():
 
     active_rows = _valid_active_entitlements(user.id, now)
 
-    # VIP activation requires an administrator assignment.
+    # VIP: customer must have an administrator-assigned licence.
     if code in VIP_CODES:
         from .activation_service import activate_vip_for_user
 
@@ -144,15 +137,23 @@ def activate():
             row = activate_vip_for_user(user.id, code)
 
         except ValueError as exc:
-            return jsonify(error=str(exc)), 403
+            error = str(exc)
 
+            if error == "vip_code_not_assigned_to_user":
+                return jsonify(error=error), 403
+
+            return jsonify(error=error), 409
+
+        # The service returns an existing ACTIVE row when already active.
+        # A newly assigned row has just transitioned to ACTIVE.
+        # Check the response before activation to distinguish the cases.
         return _active_response(
             row.code,
             row.expires_at,
-            already_active=row.status == "ACTIVE",
+            already_active=not getattr(row, "_just_activated", False),
         )
 
-    # Trial activation.
+    # Trial: the trial service enforces limits and cooldown.
     if code == TRIAL_CODE:
         if active_rows:
             existing = active_rows[0]
@@ -187,7 +188,7 @@ def activate():
             expires_at=_expiry_response(row.expires_at),
         ), 201
 
-    # Paid subscription activation is performed only by verified payment.
+    # Paid activation is exclusively handled by verified payment.
     if code == PAID_CODE:
         paid_subscription = _active_paid_subscription(
             user.id,
@@ -258,8 +259,6 @@ def status():
         now,
     )
 
-    # Select the strongest valid entitlement rather than allowing
-    # a newer trial record to hide an active VIP licence.
     vip = next(
         (row for row in active_rows if row.code in VIP_CODES),
         None,
