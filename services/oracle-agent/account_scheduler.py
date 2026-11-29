@@ -212,6 +212,11 @@ class AccountScheduler:
                 secret["password"],
                 expert_rel,
                 parameters,
+                allow_live_trading=account.get(
+                    "live_trading_allowed",
+                    False,
+                ),
+                mode=account.get("mode", "demo"),
             )
 
             try:
