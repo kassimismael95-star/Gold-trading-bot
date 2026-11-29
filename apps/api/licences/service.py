@@ -1,4 +1,3 @@
-
 """Central licence and entitlement authorization rules."""
 
 from datetime import datetime, timezone
@@ -28,15 +27,11 @@ def _utc(value):
     return value.astimezone(timezone.utc)
 
 
-def active_entitlement(user_id, now=None):
-    """Return the newest currently valid active entitlement.
-
-    An entitlement without an expiry is treated as permanent.
-    Expired and revoked entitlements are never returned.
-    """
+def _valid_entitlements(user_id, now=None):
+    """Return all currently valid active entitlements."""
 
     if not user_id:
-        return None
+        return []
 
     now = _utc(now or datetime.now(timezone.utc))
 
@@ -50,53 +45,57 @@ def active_entitlement(user_id, now=None):
         .all()
     )
 
+    valid = []
+
     for row in rows:
         expiry = _utc(row.expires_at)
 
         if expiry is None or expiry > now:
-            return row
+            valid.append(row)
 
-    return None
+    return valid
+
+
+def active_entitlement(user_id, now=None):
+    """Return the newest currently valid active entitlement."""
+
+    entitlements = _valid_entitlements(user_id, now)
+
+    return entitlements[0] if entitlements else None
 
 
 def has_valid_vip_entitlement(user_id, now=None):
-    """Check whether the user has a valid permanent VIP licence."""
+    """Check for any valid VIP entitlement."""
 
-    entitlement = active_entitlement(user_id, now)
-
-    return bool(
-        entitlement
-        and entitlement.code in VIP_CODES
+    return any(
+        row.code in VIP_CODES
+        for row in _valid_entitlements(user_id, now)
     )
 
 
 def has_valid_trial_entitlement(user_id, now=None):
-    """Check whether the user has a valid trial entitlement."""
+    """Check for any valid trial entitlement."""
 
-    entitlement = active_entitlement(user_id, now)
-
-    return bool(
-        entitlement
-        and entitlement.code == TRIAL_CODE
+    return any(
+        row.code == TRIAL_CODE
+        for row in _valid_entitlements(user_id, now)
     )
 
 
 def has_valid_paid_entitlement(user_id, now=None):
-    """Check whether the user has a valid paid entitlement."""
+    """Check for any valid paid entitlement."""
 
-    entitlement = active_entitlement(user_id, now)
-
-    return bool(
-        entitlement
-        and entitlement.code == PAID_CODE
+    return any(
+        row.code == PAID_CODE
+        for row in _valid_entitlements(user_id, now)
     )
 
 
 def can_start_new_entries(user_id, now=None):
-    """Determine whether the user may start new trades.
+    """Check whether the customer may start new trades.
 
-    This checks entitlement authorization only. It does not manage
-    existing positions or interfere with post-entry trade supervision.
+    This controls new entries only. Existing open positions must
+    continue to receive post-entry management after licence expiry.
     """
 
-    return active_entitlement(user_id, now) is not None
+    return bool(_valid_entitlements(user_id, now))
