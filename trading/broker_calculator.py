@@ -1,12 +1,11 @@
-
 """
-Gold Scalper AI - Original Dynamic TP/SL Calculator
+Gold Scalper AI - Broker Calculation Utilities.
 
-Calculates the initial stop-loss and take-profit for each position.
-
-The Master Live Market Controller will manage and adjust these
-levels independently after the broker confirms the position.
+Preserves the original dynamic TP/SL strategy and provides
+broker volume normalization and monetary-distance calculations.
 """
+
+from decimal import Decimal, InvalidOperation, ROUND_DOWN
 
 BASE_STOP_LOSS_USD = 2.00
 BASE_TAKE_PROFIT_USD = 2.20
@@ -16,6 +15,76 @@ MAX_STOP_LOSS_USD = 3.00
 
 MIN_TAKE_PROFIT_USD = 1.80
 MAX_TAKE_PROFIT_USD = 3.50
+
+
+def _decimal(value, name):
+    try:
+        result = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValueError(f"Invalid {name}")
+
+    if not result.is_finite():
+        raise ValueError(f"Invalid {name}")
+
+    return result
+
+
+def normalize_volume(volume, minimum, maximum, step):
+    """
+    Normalize trading volume downward to the broker's volume step.
+    Never rounds volume upward.
+    """
+    volume = _decimal(volume, "volume")
+    minimum = _decimal(minimum, "minimum volume")
+    maximum = _decimal(maximum, "maximum volume")
+    step = _decimal(step, "volume step")
+
+    if minimum <= 0 or maximum < minimum or step <= 0:
+        raise ValueError("Invalid broker volume specifications")
+
+    if volume < minimum:
+        return Decimal("0")
+
+    volume = min(volume, maximum)
+
+    steps = (
+        (volume - minimum) / step
+    ).to_integral_value(rounding=ROUND_DOWN)
+
+    normalized = minimum + steps * step
+
+    if normalized < minimum or normalized > maximum:
+        return Decimal("0")
+
+    return normalized.normalize()
+
+
+def price_distance_to_money(
+    price_distance,
+    tick_size,
+    tick_value,
+    volume
+):
+    """
+    Convert a price distance into account-currency money.
+
+    Formula:
+        distance / tick_size * tick_value * volume
+    """
+    distance = _decimal(price_distance, "price distance")
+    tick_size = _decimal(tick_size, "tick size")
+    tick_value = _decimal(tick_value, "tick value")
+    volume = _decimal(volume, "volume")
+
+    if tick_size <= 0:
+        raise ValueError("Tick size must be positive")
+
+    if tick_value < 0 or volume < 0 or distance < 0:
+        raise ValueError("Invalid monetary calculation inputs")
+
+    ticks = distance / tick_size
+
+    return (ticks * tick_value * volume).normalize()
 
 
 def calculate_dynamic_tp_sl(
@@ -29,24 +98,24 @@ def calculate_dynamic_tp_sl(
     """
     Original Gold Scalper AI dynamic TP/SL formula.
 
-    Returns a dictionary containing:
-        stop_loss
-        take_profit
-        stop_loss_distance
-        take_profit_distance
-        reward_risk_ratio
+    The original strategy calculations and boundaries are preserved.
     """
-
     entry_price = float(entry_price)
     current_spread_pips = float(current_spread_pips)
     confidence_score = float(confidence_score)
     position_number = int(position_number)
     recent_price_movement = float(recent_price_movement)
 
-    # Original spread conversion
+    if position_number < 1:
+        raise ValueError("Position number must be at least 1")
+
+    if direction.upper() not in {"BUY", "SELL"}:
+        raise ValueError(
+            f"Unsupported trading direction: {direction}"
+        )
+
     spread_usd = current_spread_pips * 0.10
 
-    # Original market movement multiplier
     if recent_price_movement > 0.50:
         movement_multiplier = 1.30
     elif recent_price_movement > 0.25:
@@ -56,7 +125,6 @@ def calculate_dynamic_tp_sl(
     else:
         movement_multiplier = 1.00
 
-    # Original confidence multiplier
     if confidence_score >= 8:
         confidence_multiplier = 1.15
     elif confidence_score >= 6:
@@ -66,24 +134,20 @@ def calculate_dynamic_tp_sl(
     else:
         confidence_multiplier = 1.00
 
-    # Original position-number adjustment
     position_adjustment = (position_number - 1) * 0.08
 
-    # Original stop-loss calculation
     stop_loss_distance = (
         BASE_STOP_LOSS_USD
         + spread_usd * 0.50
         + position_adjustment
     ) * movement_multiplier
 
-    # Original take-profit calculation
     take_profit_distance = (
         BASE_TAKE_PROFIT_USD
         + spread_usd * 0.30
         + position_adjustment
     ) * movement_multiplier * confidence_multiplier
 
-    # Original distance boundaries
     stop_loss_distance = max(
         MIN_STOP_LOSS_USD,
         min(MAX_STOP_LOSS_USD, stop_loss_distance)
@@ -94,27 +158,18 @@ def calculate_dynamic_tp_sl(
         min(MAX_TAKE_PROFIT_USD, take_profit_distance)
     )
 
-    # Original TP must be at least as far as SL
     take_profit_distance = max(
         take_profit_distance,
         stop_loss_distance
     )
 
-    # Calculate price levels independently by direction
     if direction.upper() == "BUY":
         stop_loss = entry_price - stop_loss_distance
         take_profit = entry_price + take_profit_distance
-
-    elif direction.upper() == "SELL":
+    else:
         stop_loss = entry_price + stop_loss_distance
         take_profit = entry_price - take_profit_distance
 
-    else:
-        raise ValueError(
-            f"Unsupported trading direction: {direction}"
-        )
-
-    # Preserve original dictionary interface
     return {
         "stop_loss": round(stop_loss, 2),
         "take_profit": round(take_profit, 2),
