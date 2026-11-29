@@ -67,7 +67,8 @@ def _valid_active_entitlements(user_id, now):
     )
 
     return [
-        row for row in rows
+        row
+        for row in rows
         if row.expires_at is None or _utc(row.expires_at) > now
     ]
 
@@ -129,7 +130,7 @@ def activate():
 
     active_rows = _valid_active_entitlements(user.id, now)
 
-    # VIP: customer must have an administrator-assigned licence.
+    # VIP activation: an administrator must assign the code first.
     if code in VIP_CODES:
         from .activation_service import activate_vip_for_user
 
@@ -144,16 +145,13 @@ def activate():
 
             return jsonify(error=error), 409
 
-        # The service returns an existing ACTIVE row when already active.
-        # A newly assigned row has just transitioned to ACTIVE.
-        # Check the response before activation to distinguish the cases.
         return _active_response(
             row.code,
             row.expires_at,
             already_active=not getattr(row, "_just_activated", False),
         )
 
-    # Trial: the trial service enforces limits and cooldown.
+    # Trial activation.
     if code == TRIAL_CODE:
         if active_rows:
             existing = active_rows[0]
@@ -188,7 +186,7 @@ def activate():
             expires_at=_expiry_response(row.expires_at),
         ), 201
 
-    # Paid activation is exclusively handled by verified payment.
+    # Paid licence: only verified payment activates it.
     if code == PAID_CODE:
         paid_subscription = _active_paid_subscription(
             user.id,
@@ -259,6 +257,7 @@ def status():
         now,
     )
 
+    # VIP takes priority over paid and trial entitlements.
     vip = next(
         (row for row in active_rows if row.code in VIP_CODES),
         None,
