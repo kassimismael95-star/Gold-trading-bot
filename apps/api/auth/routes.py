@@ -24,6 +24,7 @@ _limiter = RateLimiter(limit=8, window=300)
 OTP_TTL = timedelta(minutes=10)
 RESET_TTL = timedelta(minutes=30)
 MAX_ATTEMPTS = 5
+
 MIN_PASSWORD_LENGTH = 4
 MAX_PASSWORD_LENGTH = 512
 
@@ -37,8 +38,6 @@ def _issue(user, purpose):
         consumed_at=None,
     ).update({"consumed_at": now})
 
-    # Email verification retains its existing six-digit code.
-    # Password reset uses the requested four-digit code.
     if purpose == "RESET":
         code = f"{secrets.randbelow(10000):04d}"
     else:
@@ -80,26 +79,16 @@ def _send(user, purpose, code):
     send_email(user.email, subject, body)
 
 
-def _valid_password(password):
-    return (
-        MIN_PASSWORD_LENGTH <= len(password) <= MAX_PASSWORD_LENGTH
-    )
-
-
-def _challenge_is_valid(row, now):
-    if row is None:
+def _valid_challenge(row, now):
+    if row is None or row.consumed_at is not None:
         return False
 
-    expiry = row.expires_at
+    expires = row.expires_at
 
-    if expiry.tzinfo is None:
-        expiry = expiry.replace(tzinfo=timezone.utc)
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=timezone.utc)
 
-    return (
-        now < expiry
-        and row.attempts < MAX_ATTEMPTS
-        and row.consumed_at is None
-    )
+    return now < expires and row.attempts < MAX_ATTEMPTS
 
 
 @bp.post("/register")
@@ -117,7 +106,7 @@ def register():
     if (
         "@" not in email
         or len(email) > 254
-        or not _valid_password(password)
+        or not MIN_PASSWORD_LENGTH <= len(password) <= MAX_PASSWORD_LENGTH
     ):
         return jsonify(
             error="valid_email_and_password_min_4_chars_required"
@@ -136,8 +125,7 @@ def register():
     import os
 
     smtp_configured = bool(
-        os.getenv("SMTP_HOST")
-        and os.getenv("EMAIL_FROM")
+        os.getenv("SMTP_HOST") and os.getenv("EMAIL_FROM")
     )
 
     if (
@@ -151,10 +139,7 @@ def register():
 
         return jsonify(
             **create_user_tokens(user),
-            user={
-                "id": user.id,
-                "email": user.email,
-            },
+            user={"id": user.id, "email": user.email},
         ), 201
 
     code = _issue(user, "VERIFY")
@@ -166,10 +151,8 @@ def register():
             "Verification email delivery failed for user_id=%s",
             user.id,
         )
-
         return jsonify(
-            error="verification_email_delivery_failed",
-            user_id=user.id,
+            error="verification_email_delivery_failed"
         ), 503
 
     return jsonify(message="verification_code_sent"), 201
@@ -210,7 +193,7 @@ def verify_email():
 
     now = datetime.now(timezone.utc)
 
-    if not _challenge_is_valid(row, now):
+    if not _valid_challenge(row, now):
         return jsonify(error="invalid_or_expired_code"), 400
 
     row.attempts += 1
@@ -228,10 +211,7 @@ def verify_email():
 
     return jsonify(
         **create_user_tokens(user),
-        user={
-            "id": user.id,
-            "email": user.email,
-        },
+        user={"id": user.id, "email": user.email},
     ), 200
 
 
@@ -260,10 +240,7 @@ def resend_verification():
 
     recent = (
         EmailChallenge.query
-        .filter_by(
-            user_id=user.id,
-            purpose="VERIFY",
-        )
+        .filter_by(user_id=user.id, purpose="VERIFY")
         .order_by(EmailChallenge.id.desc())
         .first()
     )
@@ -286,7 +263,9 @@ def resend_verification():
             "Verification resend failed for user_id=%s",
             user.id,
         )
-        return jsonify(error="verification_email_delivery_failed"), 503
+        return jsonify(
+            error="verification_email_delivery_failed"
+        ), 503
 
     return jsonify(message="verification_code_sent"), 200
 
@@ -322,7 +301,10 @@ def login():
 
     from .session_service import create_user_tokens
 
-    return jsonify(**create_user_tokens(user))
+    return jsonify(
+        **create_user_tokens(user),
+        user={"id": user.id, "email": user.email},
+    )
 
 
 @bp.post("/password-reset/request")
@@ -338,7 +320,6 @@ def password_reset_request():
 
     user = User.query.filter_by(email=email).first()
 
-    # Avoid revealing whether an email address has an account.
     if user:
         code = _issue(user, "RESET")
 
@@ -373,7 +354,7 @@ def password_reset_confirm():
     if not _limiter.allow(key):
         return jsonify(error="rate_limited"), 429
 
-    if not _valid_password(password):
+    if not MIN_PASSWORD_LENGTH <= len(password) <= MAX_PASSWORD_LENGTH:
         return jsonify(
             error="password_length_must_be_4_to_512_chars"
         ), 400
@@ -383,23 +364,21 @@ def password_reset_confirm():
 
     user = User.query.filter_by(email=email).first()
 
-    row = None
-
-    if user:
-        row = (
-            EmailChallenge.query
-            .filter_by(
-                user_id=user.id,
-                purpose="RESET",
-                consumed_at=None,
-            )
-            .order_by(EmailChallenge.id.desc())
-            .first()
+    row = (
+        EmailChallenge.query
+        .filter_by(
+            user_id=user.id,
+            purpose="RESET",
+            consumed_at=None,
         )
+        .order_by(EmailChallenge.id.desc())
+        .first()
+        if user else None
+    )
 
     now = datetime.now(timezone.utc)
 
-    if not _challenge_is_valid(row, now):
+    if not _valid_challenge(row, now):
         return jsonify(error="invalid_or_expired_code"), 400
 
     row.attempts += 1
@@ -409,7 +388,6 @@ def password_reset_confirm():
         return jsonify(error="invalid_or_expired_code"), 400
 
     row.consumed_at = now
-
     user.set_password(password)
     user.session_version = (user.session_version or 0) + 1
 
@@ -422,7 +400,6 @@ def password_reset_confirm():
 @jwt_required(refresh=True)
 def refresh_access_token():
     identity = str(get_jwt_identity())
-
     user = User.query.get(int(identity))
 
     if not user:
@@ -447,8 +424,7 @@ def logout():
         jti=claims["jti"],
         user_id=user_id,
         expires_at=datetime.fromtimestamp(
-            claims["exp"],
-            timezone.utc,
+            claims["exp"], timezone.utc
         ),
     )
 
@@ -470,8 +446,7 @@ def logout():
                         jti=refresh_claims["jti"],
                         user_id=user_id,
                         expires_at=datetime.fromtimestamp(
-                            refresh_claims["exp"],
-                            timezone.utc,
+                            refresh_claims["exp"], timezone.utc
                         ),
                     )
                 )
@@ -496,8 +471,7 @@ def logout_refresh():
             jti=claims["jti"],
             user_id=user_id,
             expires_at=datetime.fromtimestamp(
-                claims["exp"],
-                timezone.utc,
+                claims["exp"], timezone.utc
             ),
         )
     )
