@@ -34,8 +34,6 @@ def _is_sensitive(key):
 
 
 def _safe_config(value, depth=0):
-    """Recursively remove credentials from persisted account metadata."""
-
     if depth > 12:
         raise ValueError("account_configuration_too_deep")
 
@@ -47,10 +45,7 @@ def _safe_config(value, depth=0):
         }
 
     if isinstance(value, (list, tuple)):
-        return [
-            _safe_config(item, depth + 1)
-            for item in value
-        ]
+        return [_safe_config(item, depth + 1) for item in value]
 
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
@@ -58,13 +53,8 @@ def _safe_config(value, depth=0):
     raise ValueError("account_configuration_contains_unsupported_value")
 
 
-def provision(workspace, account_id, config):
-    """Create an isolated account directory and safely persist its metadata.
-
-    Broker passwords, EA tokens and other credentials must be retrieved
-    through the authenticated credential endpoint, not stored in account.json.
-    """
-
+def provision(workspace, account_id, config=None):
+    """Create an isolated account workspace and save safe metadata."""
     if isinstance(account_id, bool):
         raise ValueError("invalid_account_id")
 
@@ -72,6 +62,9 @@ def provision(workspace, account_id, config):
 
     if not account_id.isdigit() or int(account_id) <= 0:
         raise ValueError("invalid_account_id")
+
+    if config is None:
+        config = {}
 
     if not isinstance(config, dict):
         raise ValueError("account_configuration_must_be_an_object")
@@ -82,7 +75,6 @@ def provision(workspace, account_id, config):
 
     path = root / account_id
 
-    # Refuse symlinks and paths that resolve outside the workspace.
     if path.is_symlink():
         raise ValueError("account_workspace_must_not_be_a_symlink")
 
@@ -95,10 +87,8 @@ def provision(workspace, account_id, config):
     os.chmod(resolved_path, 0o700)
 
     safe = _safe_config(config)
-
     destination = resolved_path / "account.json"
 
-    # Write to a private temporary file and atomically replace the snapshot.
     descriptor, temporary_path = tempfile.mkstemp(
         prefix=".account-",
         suffix=".tmp",
@@ -108,11 +98,7 @@ def provision(workspace, account_id, config):
     try:
         os.fchmod(descriptor, 0o600)
 
-        with os.fdopen(
-            descriptor,
-            "w",
-            encoding="utf-8",
-        ) as handle:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             json.dump(
                 safe,
                 handle,
