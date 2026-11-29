@@ -22,6 +22,14 @@ def test_trial_first_and_second_after_cooldown():
     assert c.post("/api/licences/activate",headers=h,json={"code":"BOSSMODE01D"}).status_code==201
     assert c.post("/api/licences/activate",headers=h,json={"code":"BOSSMODE01D"}).status_code==409
 
-def test_vip_code_cannot_be_self_activated():
-    app,c,h=client_and_user("vip@example.com")
-    assert c.post("/api/licences/activate",headers=h,json={"code":"BOSSMODE98"}).status_code==403
+def test_vip_activation_requires_admin_assignment():
+    app, client, headers = client_and_user("vip-assigned@example.com")
+    response = client.post(
+        "/api/licences/activate",
+        headers=headers,
+        json={"code": "BOSSMODE98"},
+    )
+    assert response.status_code == 403
+    with app.app_context():
+        user = User.query.filter_by(email="vip-assigned@example.com").first()
+        assert Entitlement.query.filter_by(user_id=user.id, code="BOSSMODE98").count() == 0
