@@ -76,20 +76,38 @@ class AccountScheduler:
             needs_restart = running and changed
 
             raw_positions = account.get("open_positions_count")
+            telemetry_safe = bool(
+                account.get("telemetry_recent")
+                and account.get("broker_connected")
+                and raw_positions is not None
+            )
 
             try:
-                open_positions = (
-                    int(raw_positions)
-                    if raw_positions is not None
-                    else -1
-                )
+                open_positions = int(raw_positions) if telemetry_safe else -1
+                if open_positions < 0:
+                    open_positions = -1
             except (TypeError, ValueError):
                 open_positions = -1
+
+            # A live EA may still open another position between a flat
+            # heartbeat and process shutdown. Require the customer to STOP
+            # entries first; the EA continues managing existing positions.
+            if needs_restart and (
+                account.get("desired_state") != "STOPPED"
+                or account.get("entries_enabled") is not False
+            ):
+                log.warning(
+                    "deferred account reconfiguration until customer STOP is confirmed account_id=%s",
+                    account_id,
+                )
+                continue
 
             # Do not terminate an EA while it may be managing open positions.
             # Missing telemetry is treated as unknown, never as a flat account.
             if needs_restart and open_positions != 0:
-                self.accounts[account_id] = account
+                # Keep the PREVIOUS config snapshot. If we store the new
+                # config here, the next refresh would think the old terminal
+                # already has it and silently skip the deferred restart.
                 log.warning(
                     "deferred account reconfiguration account_id=%s open_positions=%s",
                     account_id,
