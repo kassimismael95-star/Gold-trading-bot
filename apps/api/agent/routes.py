@@ -16,7 +16,6 @@ from ..models import (
     TradingAccount,
     AccountCredential,
     AccountTelemetry,
-    AuditLog,
 )
 
 bp = Blueprint("agent_control", __name__, url_prefix="/api/agent")
@@ -260,19 +259,16 @@ def assigned_accounts():
         rows.append(account)
 
     if cleanup_ids:
-        # Write audit rows through the model already present in this project.
-        # The former audit_service import does not exist in the source archive;
-        # importing it here caused cleanup to fail after an account became flat.
+        from ..security.audit_service import record_audit
+
         for removed_id in cleanup_ids:
-            db.session.add(
-                AuditLog(
-                    actor_user_id=None,
-                    action="account.removal.completed",
-                    target_type="account",
-                    target_id=str(removed_id),
-                    details={"agent_id": agent_id},
-                    remote_addr=None,
-                )
+            record_audit(
+                "account.removal.completed",
+                None,
+                "account",
+                removed_id,
+                {"agent_id": agent_id},
+                None,
             )
 
         # Do not commit here: keep the Agent row lock until capacity
