@@ -1,4 +1,3 @@
-
 "use strict";
 
 let token = localStorage.getItem("gold_token") || "";
@@ -430,29 +429,47 @@ function escapeHtml(value) {
   })[character]);
 }
 
-async function plans() {
-  try {
-    const response = await fetch("/api/plans");
-    const result = await response.json();
-    const box = el("plans");
+function renderPlans(availablePlans) {
+  const box = el("plans");
+  if (!box) return;
 
-    if (!box) return;
-
-    if (!response.ok || !Array.isArray(result.plans)) {
-      box.textContent = "Plans are currently unavailable.";
-      return;
-    }
-
-    box.innerHTML = result.plans.map(plan => `
-      <div class="plan">
-        <b>$${escapeHtml(plan.amount)} USD</b>
-        <p>${escapeHtml(plan.duration_days)} days</p>
-        <button onclick="buy('${escapeHtml(plan.code)}')">Subscribe</button>
-      </div>
-    `).join("");
-  } catch {
-    if (el("plans")) el("plans").textContent = "Could not load plans.";
+  if (!Array.isArray(availablePlans) || availablePlans.length === 0) {
+    box.textContent = "No subscription plans are currently available.";
+    return;
   }
+
+  box.innerHTML = availablePlans.map(plan => {
+    const code = String(plan.plan_code || plan.code || "");
+    const amount = plan.amount;
+    const currency = String(plan.currency || "USD");
+    const duration = plan.duration_days;
+
+    return `
+      <div class="plan">
+        <b>${escapeHtml(amount)} ${escapeHtml(currency)}</b>
+        <p>${escapeHtml(duration)} days</p>
+        <p class="muted">${escapeHtml(code)}</p>
+        <button type="button" class="subscribe-plan"
+          data-plan-code="${escapeHtml(code)}">Continue to payment</button>
+      </div>
+    `;
+  }).join("");
+
+  box.querySelectorAll(".subscribe-plan").forEach(button => {
+    button.addEventListener("click", () => {
+      const code = button.dataset.planCode || "";
+      if (code) buy(code);
+    });
+  });
+}
+
+async function plans() {
+  const box = el("plans");
+  if (!box) return;
+
+  // The backend supplies the configured plans in the response to
+  // BOSSMODE30D activation. There is no separate /api/plans endpoint.
+  box.textContent = "Enter BOSSMODE30D and activate it to view subscription plans.";
 }
 
 async function buy(code) {
@@ -474,26 +491,71 @@ async function buy(code) {
 }
 
 async function activateLicence() {
-  const code = el("licenseCode")?.value.trim() || "";
+  const code = el("licenseCode")?.value.trim().toUpperCase() || "";
+  const state = el("licenceState");
 
   if (!code) {
-    if (el("licenceState")) {
-      el("licenceState").textContent = "Enter a licence code.";
-    }
+    if (state) state.textContent = "Enter a licence code.";
     return;
   }
 
-  const response = await api("/api/licences/activate", {
-    method: "POST",
-    body: JSON.stringify({ code })
-  });
+  if (!token) {
+    if (state) state.textContent = "Sign in before activating a licence.";
+    return;
+  }
 
-  const result = await response.json();
+  if (state) state.textContent = "Checking licence...";
 
-  if (el("licenceState")) {
-    el("licenceState").textContent = response.ok
-      ? `Licence active: ${result.code || code}${result.expires_at ? " · expires " + result.expires_at : ""}`
-      : (result.error || "Activation failed.");
+  try {
+    const response = await api("/api/licences/activate", {
+      method: "POST",
+      body: JSON.stringify({ code })
+    });
+
+    const result = await response.json();
+
+    if (!response.ok) {
+      if (state) {
+        state.textContent = result.error || "Licence activation failed.";
+      }
+      return;
+    }
+
+    if (
+      result.status === "PLAN_SELECTION_REQUIRED" ||
+      result.requires_plan_selection === true
+    ) {
+      if (state) {
+        state.textContent = "BOSSMODE30D accepted. Select a subscription plan to continue.";
+      }
+
+      renderPlans(result.plans || []);
+
+      const box = el("plans");
+      if (box) {
+        box.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      return;
+    }
+
+    if (result.active === true) {
+      if (state) {
+        state.textContent = `Licence active: ${result.code || code}` +
+          (result.expires_at ? ` · expires ${result.expires_at}` : "");
+      }
+      await loadLicence();
+      await loadSubscriptionStatus();
+      return;
+    }
+
+    if (state) {
+      state.textContent = result.error || "The licence was not activated.";
+    }
+  } catch (error) {
+    console.error("Licence activation failed:", error);
+    if (state) {
+      state.textContent = "Could not contact the server. Please try again.";
+    }
   }
 }
 
