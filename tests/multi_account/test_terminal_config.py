@@ -54,21 +54,24 @@ def test_terminal_config_rejects_credential_and_symbol_injection():
    except ValueError: pass
    else: raise AssertionError("config injection must be rejected")
 
-def test_account_risk_settings_are_written_to_ea_parameters():
+def test_only_supported_account_risk_settings_are_written_to_ea_parameters():
  with tempfile.TemporaryDirectory() as root:
-  settings={"max_positions":6,"news_filter_enabled":True,"news_minutes_before":20,"session_filter_enabled":True,"session_start_hour":8,"session_end_hour":18}
+  settings={"max_positions":6,"one_entry_per_m1_bar":True}
   path=module.write_ea_set(root,"https://api.example.test","agent-1",42,"one-time-token","XAUUSDm",risk_settings=settings)
   text=Path(path).read_text()
   assert "InpMaxPositionsOverride=6" in text
-  assert "InpNewsFilterEnabled=true" in text
-  assert "InpNewsMinutesBefore=20" in text
-  assert "InpSessionFilterEnabled=true" in text
-  assert "InpSessionStartHour=8" in text
-  assert "InpSessionEndHour=18" in text
+  assert "InpOneEntryPerM1Bar=true" in text
+  unsupported={"news_filter_enabled":True,"news_minutes_before":20}
+  try:
+   module.write_ea_set(root,"https://api.example.test","agent-1",42,"one-time-token","XAUUSDm",risk_settings=unsupported)
+  except ValueError:
+   pass
+  else:
+   raise AssertionError("unsupported EA settings must be rejected")
 
 def test_live_trading_flag_requires_explicit_agent_configuration():
  with tempfile.TemporaryDirectory() as root:
   demo=Path(module.write_ea_set(root,"https://api.example.test","agent-1",42,"demo-token"))
   assert "InpAllowLiveTrading=false" in demo.read_text()
-  live=Path(module.write_ea_set(root,"https://api.example.test","agent-1",42,"live-token",allow_live_trading=True))
+  live=Path(module.write_ea_set(root,"https://api.example.test","agent-1",42,"live-token",allow_live_trading=True,mode="live"))
   assert "InpAllowLiveTrading=true" in live.read_text()
