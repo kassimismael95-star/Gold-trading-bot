@@ -1,5 +1,10 @@
 
-"""Best-effort customer payment notifications; notification failure never rolls back payment."""
+"""Best-effort customer payment notifications.
+
+Notification failures must never roll back or interrupt payment
+or refund processing.
+"""
+
 from flask import current_app
 
 from ..models import User
@@ -12,23 +17,30 @@ def notify_payment(
     plan_code=None,
     expires_at=None,
 ):
-    sender = current_app.extensions.get("payment_notifier")
-
-    if callable(sender):
-        return sender(
-            user_id=user_id,
-            status=status,
-            reference=reference,
-            plan_code=plan_code,
-            expires_at=expires_at,
-        )
-
-    user = User.query.get(user_id)
-
-    if not user:
-        return False
-
     try:
+        sender = current_app.extensions.get("payment_notifier")
+
+        # Use the configured notification provider when available.
+        if callable(sender):
+            return sender(
+                user_id=user_id,
+                status=status,
+                reference=reference,
+                plan_code=plan_code,
+                expires_at=expires_at,
+            )
+
+        user = User.query.get(user_id)
+
+        if not user or not user.email:
+            current_app.logger.warning(
+                "Payment notification skipped: user or email missing "
+                "user_id=%s reference=%s",
+                user_id,
+                reference,
+            )
+            return False
+
         from ..auth.email_service import send_email
 
         subject = (
@@ -65,9 +77,10 @@ def notify_payment(
 
     except Exception:
         current_app.logger.exception(
-            "payment notification delivery failed "
-            "user_id=%s reference=%s",
+            "Payment notification delivery failed "
+            "user_id=%s reference=%s status=%s",
             user_id,
             reference,
+            status,
         )
         return False
