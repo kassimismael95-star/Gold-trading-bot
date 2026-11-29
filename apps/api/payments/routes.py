@@ -11,54 +11,10 @@ from .flutterwave import initialize_payment, verify_and_activate
 bp = Blueprint("payments", __name__, url_prefix="/api/payments")
 
 
-def _verify_webhook_signature():
-    supplied = request.headers.get("verif-hash", "")
-    expected = str(
-        current_app.config.get("FLW_WEBHOOK_HASH") or ""
-    )
-
-    return bool(
-        expected
-        and supplied
-        and hmac.compare_digest(supplied, expected)
-    )
-
-
-def _get_event(event_key, event_type, payload):
-    """Create or retrieve a persistent webhook event."""
-
-    from .payment_idempotency import record_event
-
-    event, created = record_event(
-        event_key=event_key,
-        event_type=event_type,
-        payload=payload,
-    )
-
-    # Lock the event so simultaneous provider retries cannot
-    # process the same event at the same time.
-    from ..models import PaymentWebhookEvent
-
-    locked = (
-        PaymentWebhookEvent.query
-        .filter_by(id=event.id)
-        .with_for_update()
-        .first()
-    )
-
-    if locked is None:
-        raise RuntimeError("webhook_event_not_found")
-
-    return locked, created
-
-
 @bp.post("/flutterwave/initialize")
 @jwt_required()
 def initialize():
     data = request.get_json(silent=True) or {}
-
-    if not isinstance(data, dict):
-        return jsonify(error="invalid_payment_request"), 400
 
     try:
         payment, checkout_url = initialize_payment(
@@ -86,12 +42,19 @@ def initialize():
 
 @bp.post("/flutterwave/webhook")
 def webhook():
-    if not _verify_webhook_signature():
+    supplied = request.headers.get("verif-hash", "")
+    expected = current_app.config.get(
+        "FLW_WEBHOOK_HASH", ""
+    )
+
+    if not expected or not hmac.compare_digest(
+        supplied, expected
+    ):
         return jsonify(
             error="invalid_webhook_signature"
         ), 401
 
-    payload = request.get_json(silent=True)
+    payload = request.get_json(silent=True) or {}
 
     if not isinstance(payload, dict):
         return jsonify(
@@ -107,73 +70,65 @@ def webhook():
 
     if (
         payload.get("event") != "charge.completed"
-        or str(data.get("status", "")).lower() != "successful"
+        or data.get("status") != "successful"
     ):
-        return jsonify(ok=True, ignored=True), 200
-
-    tx_ref = str(data.get("tx_ref") or "").strip()
-    transaction_id = str(data.get("id") or "").strip()
-
-    if not tx_ref or not transaction_id:
-        return jsonify(
-            error="payment_identifiers_required"
-        ), 400
+        return jsonify(ok=True, ignored=True)
 
     try:
-        from ..extensions import db
-
         from .webhook_service import accept_completed_event
 
         event, created = accept_completed_event(payload)
 
-        event = _get_event(
-            event.event_key,
-            event.event_type,
-            payload,
-        )[0]
-
+        # Duplicate provider deliveries must not repeat
+        # payment activation.
         if event.processed:
             return jsonify(
                 ok=True,
                 duplicate=True,
-            ), 200
+            )
 
-        # This function must still verify the transaction directly
-        # with Flutterwave before activating the subscription.
         verify_and_activate(
-            tx_ref,
-            transaction_id,
+            str(data.get("tx_ref", "")),
+            str(data.get("id", "")),
         )
 
         event.processed = True
-        db.session.commit()
 
-        return jsonify(ok=True), 200
-
-    except Exception:
         from ..extensions import db
 
-        db.session.rollback()
+        db.session.commit()
 
+        return jsonify(ok=True)
+
+    except Exception:
         current_app.logger.exception(
             "Payment webhook verification failed"
         )
 
-        # The event remains unprocessed so a provider retry
-        # can attempt verification again.
+        from ..extensions import db
+
+        db.session.rollback()
+
         return jsonify(
-            error="payment_webhook_processing_failed"
-        ), 500
+            error="verification_failed"
+        ), 400
 
 
 @bp.post("/flutterwave/refund-webhook")
 def refund_webhook():
-    if not _verify_webhook_signature():
+    supplied = request.headers.get("verif-hash", "")
+    expected = current_app.config.get(
+        "FLW_WEBHOOK_HASH", ""
+    )
+
+    if not expected or not hmac.compare_digest(
+        supplied, expected
+    ):
         return jsonify(
             error="invalid_webhook_signature"
         ), 401
 
-    payload = request.get_json(silent=True)
+    payload = request.get_json(silent=True) or {}
 
     if not isinstance(payload, dict):
         return jsonify(
@@ -190,133 +145,93 @@ def refund_webhook():
     refund_id = str(
         data.get("id")
         or data.get("refund_id")
-        or data.get("flw_ref")
         or ""
-    ).strip()
+    )
 
-    provider_status = str(
+    status = str(
         data.get("status") or ""
-    ).strip().lower()
+    ).lower()
 
-    if not refund_id or not provider_status:
+    if not refund_id or not status:
         return jsonify(
             error="refund_id_and_status_required"
         ), 400
 
-    completed_statuses = {
-        "completed-bank-transfer",
-        "completed-momo",
-        "completed-mpgs",
-        "completed-offline",
-        "completed-preauth",
-        "succeeded",
-        "success",
-        "successful",
-        "refunded",
-    }
-
-    failed_statuses = {
-        "failed",
-        "error",
-        "cancelled",
-    }
-
     try:
-        from ..extensions import db
         from ..models import PaymentRefund, Payment
+        from ..extensions import db
 
-        # Include status in the event key. A later COMPLETED event
-        # must not be mistaken for an earlier PROCESSING event.
-        event_type = str(
-            payload.get("event") or "refund.updated"
-        ).strip()[:80]
+        refund = PaymentRefund.query.filter_by(
+            provider_refund_id=refund_id
+        ).with_for_update().first()
 
-        event_key = (
-            f"flutterwave:refund:{refund_id}:"
-            f"{provider_status}"
-        )
-
-        event, _ = _get_event(
-            event_key,
-            event_type,
-            payload,
-        )
-
-        if event.processed:
-            return jsonify(
-                ok=True,
-                duplicate=True,
-            ), 200
-
-        refund = (
-            PaymentRefund.query
-            .filter_by(provider_refund_id=refund_id)
-            .with_for_update()
-            .first()
-        )
-
-        if refund is None:
-            # Keep this event unprocessed. If the refund record
-            # is created later, a provider retry can reconcile it.
+        if not refund:
             return jsonify(
                 ok=True,
                 ignored=True,
-                reason="refund_record_not_found",
             ), 200
 
-        current_status = str(refund.status).upper()
+        was_completed = str(refund.status).upper() in {"COMPLETED", "REFUNDED", "SUCCESS"}
 
-        if provider_status in completed_statuses:
-            # Provider-confirmed completion is authoritative.
+        completed_statuses = {
+            "completed-bank-transfer",
+            "completed-momo",
+            "completed-mpgs",
+            "completed-offline",
+            "completed-preauth",
+            "succeeded",
+            "success",
+            "successful",
+            "refunded",
+        }
+
+        if was_completed:
+            # Provider webhook ordering must never downgrade a confirmed
+            # completed refund back to PROCESSING or FAILED.
             refund.status = "COMPLETED"
 
-        elif current_status == "COMPLETED":
-            # Never downgrade a completed refund because of an
-            # older or delayed provider event.
-            pass
+        elif status in completed_statuses:
+            refund.status = "COMPLETED"
 
-        elif current_status == "FAILED":
-            # Do not downgrade a terminal failure to PROCESSING.
-            pass
-
-        elif provider_status in failed_statuses:
+        elif status in {
+            "failed",
+            "error",
+            "cancelled",
+        }:
             refund.status = "FAILED"
 
         else:
             refund.status = "PROCESSING"
 
-        # Save provider status before doing wallet or subscription
-        # accounting. A failure afterwards must not undo completion.
         db.session.commit()
 
         if refund.status == "COMPLETED":
-            payment = (
-                Payment.query
-                .filter_by(id=refund.payment_id)
-                .first()
+            from .wallet_service import (
+                post_completed_refund,
             )
-
-            if payment is None:
-                raise RuntimeError(
-                    "refund_payment_not_found"
-                )
-
-            # This helper is supplied by the replacement
-            # refund_service.py. Wallet posting is idempotent,
-            # and notification failures are handled separately.
             from .refund_service import (
-                _finish_completed_refund,
+                apply_completed_refund_policy,
+            )
+            from .payment_notifications import (
+                notify_payment,
             )
 
-            _finish_completed_refund(
-                refund,
-                payment,
+            post_completed_refund(refund)
+
+            payment = Payment.query.get(
+                refund.payment_id
             )
 
-        # Mark the webhook processed only after all required
-        # internal accounting has completed.
-        event.processed = True
-        db.session.commit()
+            if payment:
+                fully_refunded = apply_completed_refund_policy(payment)
+
+                if not was_completed:
+                    notify_payment(
+                        payment.user_id,
+                        "REFUNDED" if fully_refunded else "REFUND_COMPLETED",
+                        payment.tx_ref,
+                        payment.plan_code,
+                    )
 
         return jsonify(
             ok=True,
@@ -324,16 +239,14 @@ def refund_webhook():
         ), 200
 
     except Exception:
-        from ..extensions import db
-
-        db.session.rollback()
-
         current_app.logger.exception(
             "Refund webhook processing failed"
         )
 
-        # Return an error so Flutterwave can retry.
-        # The provider-confirmed refund status remains committed.
+        from ..extensions import db
+
+        db.session.rollback()
+
         return jsonify(
             error="refund_webhook_processing_failed"
         ), 500
@@ -341,12 +254,19 @@ def refund_webhook():
 
 @bp.post("/flutterwave/dispute-webhook")
 def dispute_webhook():
-    if not _verify_webhook_signature():
+    supplied = request.headers.get("verif-hash", "")
+    expected = current_app.config.get(
+        "FLW_WEBHOOK_HASH", ""
+    )
+
+    if not expected or not hmac.compare_digest(
+        supplied, expected
+    ):
         return jsonify(
             error="invalid_webhook_signature"
         ), 401
 
-    payload = request.get_json(silent=True)
+    payload = request.get_json(silent=True) or {}
 
     if not isinstance(payload, dict):
         return jsonify(
@@ -364,17 +284,15 @@ def dispute_webhook():
         data.get("case_id")
         or data.get("id")
         or ""
-    ).strip()
+    )
 
     transaction_id = str(
         data.get("transaction_id")
         or data.get("flw_id")
         or ""
-    ).strip()
+    )
 
-    tx_ref = str(
-        data.get("tx_ref") or ""
-    ).strip()
+    tx_ref = str(data.get("tx_ref") or "")
 
     status = str(
         data.get("status")
@@ -390,31 +308,8 @@ def dispute_webhook():
         ), 400
 
     try:
+        from ..models import Payment, PaymentDispute
         from ..extensions import db
-        from ..models import (
-            Payment,
-            PaymentDispute,
-        )
-
-        event_type = str(
-            payload.get("event") or "dispute.updated"
-        ).strip()[:80]
-
-        event_key = (
-            f"flutterwave:dispute:{case_id}:{status}"
-        )
-
-        event, _ = _get_event(
-            event_key,
-            event_type,
-            payload,
-        )
-
-        if event.processed:
-            return jsonify(
-                ok=True,
-                duplicate=True,
-            ), 200
 
         payment = None
 
@@ -432,15 +327,11 @@ def dispute_webhook():
             return jsonify(
                 ok=True,
                 ignored=True,
-                reason="payment_not_found",
             ), 200
 
-        dispute = (
-            PaymentDispute.query
-            .filter_by(provider_case_id=case_id)
-            .with_for_update()
-            .first()
-        )
+        dispute = PaymentDispute.query.filter_by(
+            provider_case_id=case_id
+        ).first()
 
         details = {
             "reason": str(
@@ -464,15 +355,12 @@ def dispute_webhook():
                 status=status,
                 details=details,
             )
-            db.session.add(dispute)
 
         else:
             dispute.status = status
             dispute.details = details
 
-        db.session.flush()
-
-        event.processed = True
+        db.session.add(dispute)
         db.session.commit()
 
         return jsonify(
@@ -482,13 +370,13 @@ def dispute_webhook():
         ), 200
 
     except Exception:
-        from ..extensions import db
-
-        db.session.rollback()
-
         current_app.logger.exception(
             "Dispute webhook processing failed"
         )
+
+        from ..extensions import db
+
+        db.session.rollback()
 
         return jsonify(
             error="dispute_webhook_processing_failed"
