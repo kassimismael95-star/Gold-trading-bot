@@ -32,7 +32,7 @@ def accept_completed_event(payload):
     if not provider_event_id:
         raise ValueError("webhook_event_key_missing")
 
-    event_key = f"flutterwave:{provider_event_id}"
+    event_key = f"flutterwave:{event_type}:{provider_event_id}"
 
     event, created = record_event(
         event_key=event_key,
