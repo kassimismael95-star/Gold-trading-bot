@@ -1,3 +1,4 @@
+
 """Central licence and entitlement authorization rules."""
 
 from datetime import datetime, timezone
@@ -28,7 +29,7 @@ def _utc(value):
 
 
 def _valid_entitlements(user_id, now=None):
-    """Return all currently valid active entitlements."""
+    """Return every currently valid ACTIVE entitlement."""
 
     if not user_id:
         return []
@@ -45,19 +46,15 @@ def _valid_entitlements(user_id, now=None):
         .all()
     )
 
-    valid = []
-
-    for row in rows:
-        expiry = _utc(row.expires_at)
-
-        if expiry is None or expiry > now:
-            valid.append(row)
-
-    return valid
+    return [
+        row
+        for row in rows
+        if row.expires_at is None or _utc(row.expires_at) > now
+    ]
 
 
 def active_entitlement(user_id, now=None):
-    """Return the newest currently valid active entitlement."""
+    """Return the newest currently valid ACTIVE entitlement."""
 
     entitlements = _valid_entitlements(user_id, now)
 
@@ -65,7 +62,7 @@ def active_entitlement(user_id, now=None):
 
 
 def has_valid_vip_entitlement(user_id, now=None):
-    """Check for any valid VIP entitlement."""
+    """Check whether the customer has valid VIP access."""
 
     return any(
         row.code in VIP_CODES
@@ -74,7 +71,7 @@ def has_valid_vip_entitlement(user_id, now=None):
 
 
 def has_valid_trial_entitlement(user_id, now=None):
-    """Check for any valid trial entitlement."""
+    """Check whether the customer has valid trial access."""
 
     return any(
         row.code == TRIAL_CODE
@@ -83,7 +80,7 @@ def has_valid_trial_entitlement(user_id, now=None):
 
 
 def has_valid_paid_entitlement(user_id, now=None):
-    """Check for any valid paid entitlement."""
+    """Check whether the customer has valid paid access."""
 
     return any(
         row.code == PAID_CODE
@@ -92,10 +89,10 @@ def has_valid_paid_entitlement(user_id, now=None):
 
 
 def can_start_new_entries(user_id, now=None):
-    """Check whether the customer may start new trades.
+    """Authorize new trade entries only.
 
-    This controls new entries only. Existing open positions must
-    continue to receive post-entry management after licence expiry.
+    Licence expiry or revocation must never disable management
+    of positions that are already open.
     """
 
     return bool(_valid_entitlements(user_id, now))
