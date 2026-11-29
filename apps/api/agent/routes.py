@@ -187,10 +187,14 @@ def assigned_accounts():
     if agent_id != request.headers.get("X-Agent-ID", ""):
         return jsonify(error="agent_identity_mismatch"), 403
 
-    agent = Agent.query.filter_by(
-        agent_id=agent_id,
-        status="ONLINE",
-    ).first()
+    # Serialize capacity calculations for this agent. The row lock remains
+    # held until assignments and cleanup changes are committed below.
+    agent = (
+        Agent.query
+        .filter_by(agent_id=agent_id, status="ONLINE")
+        .with_for_update()
+        .first()
+    )
 
     if not agent:
         return jsonify(error="agent_not_registered"), 409
@@ -231,6 +235,7 @@ def assigned_accounts():
                 and recent
                 and telemetry.connected_to_broker
                 and telemetry.open_positions_count == 0
+                and not telemetry.entries_enabled
             ):
                 account.agent_id = None
                 account.actual_state = "REMOVED"
@@ -266,7 +271,8 @@ def assigned_accounts():
                 None,
             )
 
-        db.session.commit()
+        # Do not commit here: keep the Agent row lock until capacity
+        # calculation and new account assignment are complete.
 
     configured_capacity = max(1, int(agent.capacity or 20))
     resource_capacity = int(
@@ -300,8 +306,9 @@ def assigned_accounts():
             account.agent_id = agent_id
 
         if pending:
-            db.session.commit()
+            db.session.flush()
 
+    db.session.commit()
     rows.extend(pending)
     assigned_count = len(rows)
 
@@ -341,7 +348,42 @@ def assigned_accounts():
             # interpret missing telemetry as proof that the account is flat.
             "open_positions_count": (
                 telemetry.open_positions_count
-                if telemetry is not None
+                if (
+                    telemetry is not None
+                    and telemetry.updated_at is not None
+                    and 0 <= (now - (
+                        telemetry.updated_at.replace(tzinfo=timezone.utc)
+                        if telemetry.updated_at.tzinfo is None
+                        else telemetry.updated_at
+                    )).total_seconds() <= 90
+                    and telemetry.connected_to_broker
+                )
+                else None
+            ),
+            "telemetry_recent": bool(
+                telemetry is not None
+                and telemetry.updated_at is not None
+                and 0 <= (now - (
+                    telemetry.updated_at.replace(tzinfo=timezone.utc)
+                    if telemetry.updated_at.tzinfo is None
+                    else telemetry.updated_at
+                )).total_seconds() <= 90
+            ),
+            "broker_connected": bool(
+                telemetry is not None and telemetry.connected_to_broker
+            ),
+            "entries_enabled": (
+                bool(telemetry.entries_enabled)
+                if (
+                    telemetry is not None
+                    and telemetry.updated_at is not None
+                    and 0 <= (now - (
+                        telemetry.updated_at.replace(tzinfo=timezone.utc)
+                        if telemetry.updated_at.tzinfo is None
+                        else telemetry.updated_at
+                    )).total_seconds() <= 90
+                    and telemetry.connected_to_broker
+                )
                 else None
             ),
             "credential_ready": bool(
