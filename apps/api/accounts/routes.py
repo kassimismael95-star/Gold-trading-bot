@@ -20,8 +20,7 @@ from ..security import current_user, owner_account
 from ..licences.service import can_start_new_entries
 
 
-bp = Blueprint("accounts", __name__, url_prefix="/api/accounts
-
+bp = Blueprint("accounts", __name__, url_prefix="/api/accounts")
 
 def live_trading_allowed():
     return bool(current_app.config.get("ALLOW_LIVE_TRADING", False))
