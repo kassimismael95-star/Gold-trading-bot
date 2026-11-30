@@ -114,8 +114,6 @@ private:
 
       string key = StateKey(name,accountId,identifier);
 
-      double previous = 0.0;
-
       if(
          GlobalVariableCheck(key) &&
          GlobalVariableGet(key)==(double)closedBar
@@ -192,6 +190,9 @@ private:
 
    int VolumePrecision(double step)
    {
+      if(!MathIsValidNumber(step) || step<=0.0)
+         return 2;
+
       int digits=0;
 
       while(
@@ -233,6 +234,9 @@ private:
       double maximum
    )
    {
+      if(!MathIsValidNumber(value))
+         return minimum;
+
       return MathMax(
          minimum,
          MathMin(maximum,value)
@@ -329,7 +333,13 @@ private:
          SYMBOL_DIGITS
       );
 
-      if(candidate<=0.0 || point<=0.0)
+      if(
+         !MathIsValidNumber(candidate) ||
+         candidate<=0.0 ||
+         point<=0.0 ||
+         digits<0 ||
+         digits>8
+      )
          return false;
 
       candidate=NormalizeDouble(candidate,digits);
@@ -506,7 +516,8 @@ private:
       if(
          accountId<=0 ||
          identifier==0 ||
-         currentPrice<=0.0
+         currentPrice<=0.0 ||
+         !MathIsValidNumber(currentPrice)
       )
          return false;
 
@@ -610,8 +621,10 @@ private:
          else if(state.trendM15<0)
             score-=7.0;
 
-         score+=(state.bullishPressure-
-                 state.bearishPressure)*10.0;
+         score+=(
+            state.bullishPressure-
+            state.bearishPressure
+         )*0.10;
       }
       else
       {
@@ -625,12 +638,17 @@ private:
          else if(state.trendM15>0)
             score-=7.0;
 
-         score+=(state.bearishPressure-
-                 state.bullishPressure)*10.0;
+         score+=(
+            state.bearishPressure-
+            state.bullishPressure
+         )*0.10;
       }
 
-      // Movement significance and market structure.
-      score+=(state.movementWeight-0.5)*12.0;
+      // movementWeight is a 0-100 score.
+      // Center it at 50 and use a controlled contribution.
+      score+=(state.movementWeight-50.0)*0.12;
+
+      // Structure score is also a 0-100 score.
       score+=(state.structureScore-50.0)*0.10;
 
       // Reversal risk reduces position health.
@@ -793,8 +811,6 @@ private:
    // VOLUME HELPERS
    // =========================================================
 
-   int VolumePrecision(double step);
-
    double PartialVolume(
       string symbol,
       double currentVolume
@@ -818,7 +834,9 @@ private:
       if(
          minimum<=0.0 ||
          step<=0.0 ||
-         maximum<minimum
+         maximum<minimum ||
+         currentVolume<=0.0 ||
+         !MathIsValidNumber(currentVolume)
       )
          return 0.0;
 
@@ -862,6 +880,7 @@ private:
       SMarketState &state
    )
    {
+      // PositionClosePartial is intended for hedging accounts.
       if(
          AccountInfoInteger(ACCOUNT_MARGIN_MODE)!=
          ACCOUNT_MARGIN_MODE_RETAIL_HEDGING
@@ -1001,7 +1020,7 @@ private:
          SYMBOL_DIGITS
       );
 
-      if(point<=0.0)
+      if(point<=0.0 || digits<0 || digits>8)
          return;
 
       double extension=initialRisk*0.50;
@@ -1266,7 +1285,7 @@ private:
          SYMBOL_DIGITS
       );
 
-      if(point<=0.0)
+      if(point<=0.0 || digits<0 || digits>8)
          return;
 
       double candidate=trailing.ImprovedStop(
@@ -1746,7 +1765,7 @@ private:
          SYMBOL_DIGITS
       );
 
-      if(point<=0.0)
+      if(point<=0.0 || digits<0 || digits>8)
          return;
 
       double distance=PositionTrailingDistance(
@@ -1792,9 +1811,9 @@ private:
       long accountId
    )
    {
+      // Magic number zero is valid in MT5.
       if(
          symbol=="" ||
-         magic<=0 ||
          accountId<=0
       )
          return;
@@ -1828,6 +1847,8 @@ private:
 
       int used=0;
 
+      // Snapshot tickets first. Management operations can change
+      // the live position collection while the loop is running.
       for(int i=total-1;i>=0;i--)
       {
          ulong ticket=PositionGetTicket(i);
@@ -1848,6 +1869,7 @@ private:
 
       ArrayResize(tickets,used);
 
+      // Each broker-confirmed position is managed independently.
       for(int j=0;j<used;j++)
       {
          ManageOne(
