@@ -2,9 +2,24 @@
 #ifndef GOLD_ADAPTIVE_MANAGER
 #define GOLD_ADAPTIVE_MANAGER
 
+// ============================================================
+// GOLD SCALPER AI - ADAPTIVE PERFORMANCE TRACKER
+// ============================================================
+// Records historical trading outcomes for performance
+// monitoring and future controlled research.
+//
+// IMPORTANT:
+// - Does not change the original entry strategy.
+// - Does not change confidence calculations.
+// - Does not change original lot sizing.
+// - Does not block, delay or filter entries.
+// - Does not independently manage open positions.
+// ============================================================
+
 class CAdaptiveManager
 {
 private:
+
    long accountId;
 
    int winStreak;
@@ -32,16 +47,71 @@ private:
       totalLosingProfit = 0.0;
    }
 
+   bool ValidNumber(double value)
+   {
+      return MathIsValidNumber(value);
+   }
+
+   int ReadCounter(string suffix)
+   {
+      string key = Key(suffix);
+
+      if(!GlobalVariableCheck(key))
+         return 0;
+
+      double value = GlobalVariableGet(key);
+
+      if(
+         !ValidNumber(value) ||
+         value < 0.0 ||
+         value > 2147483647.0
+      )
+      {
+         return 0;
+      }
+
+      return (int)value;
+   }
+
+   double ReadProfit(string suffix)
+   {
+      string key = Key(suffix);
+
+      if(!GlobalVariableCheck(key))
+         return 0.0;
+
+      double value = GlobalVariableGet(key);
+
+      if(!ValidNumber(value) || value < 0.0)
+         return 0.0;
+
+      return value;
+   }
+
    void Persist()
    {
       if(accountId <= 0)
          return;
 
-      GlobalVariableSet(Key("wins"), (double)winStreak);
-      GlobalVariableSet(Key("losses"), (double)lossStreak);
+      GlobalVariableSet(
+         Key("wins"),
+         (double)winStreak
+      );
 
-      GlobalVariableSet(Key("total_wins"), (double)totalWins);
-      GlobalVariableSet(Key("total_losses"), (double)totalLosses);
+      GlobalVariableSet(
+         Key("losses"),
+         (double)lossStreak
+      );
+
+      GlobalVariableSet(
+         Key("total_wins"),
+         (double)totalWins
+      );
+
+      GlobalVariableSet(
+         Key("total_losses"),
+         (double)totalLosses
+      );
 
       GlobalVariableSet(
          Key("winning_profit"),
@@ -52,6 +122,9 @@ private:
          Key("losing_profit"),
          totalLosingProfit
       );
+
+      // Request persistence of terminal global variables.
+      GlobalVariablesFlush();
    }
 
 public:
@@ -62,6 +135,7 @@ public:
       ResetStatistics();
    }
 
+   // Initialize and recover account-specific statistics.
    void Init(long id)
    {
       accountId = id;
@@ -71,33 +145,23 @@ public:
       if(accountId <= 0)
          return;
 
-      if(GlobalVariableCheck(Key("wins")))
-         winStreak = (int)GlobalVariableGet(Key("wins"));
+      winStreak = ReadCounter("wins");
+      lossStreak = ReadCounter("losses");
 
-      if(GlobalVariableCheck(Key("losses")))
-         lossStreak = (int)GlobalVariableGet(Key("losses"));
+      totalWins = ReadCounter("total_wins");
+      totalLosses = ReadCounter("total_losses");
 
-      if(GlobalVariableCheck(Key("total_wins")))
-         totalWins = (int)GlobalVariableGet(Key("total_wins"));
+      totalWinningProfit =
+         ReadProfit("winning_profit");
 
-      if(GlobalVariableCheck(Key("total_losses")))
-         totalLosses = (int)GlobalVariableGet(Key("total_losses"));
-
-      if(GlobalVariableCheck(Key("winning_profit")))
-      {
-         totalWinningProfit =
-            GlobalVariableGet(Key("winning_profit"));
-      }
-
-      if(GlobalVariableCheck(Key("losing_profit")))
-      {
-         totalLosingProfit =
-            GlobalVariableGet(Key("losing_profit"));
-      }
+      totalLosingProfit =
+         ReadProfit("losing_profit");
    }
 
    // Records each closing deal once.
-   // Learning never changes entry decisions or lot sizing.
+   //
+   // Learning remains observational and never changes
+   // original entries, confidence or lot sizing.
    void RecordOutcome(
       long id,
       ulong dealId,
@@ -107,7 +171,7 @@ public:
       if(id != accountId || accountId <= 0)
          return;
 
-      if(dealId == 0 || !MathIsValidNumber(pnl))
+      if(dealId == 0 || !ValidNumber(pnl))
          return;
 
       string marker =
@@ -120,22 +184,31 @@ public:
          return;
 
       // Claim this deal before updating statistics.
+      // This provides at-most-once processing across restarts.
       GlobalVariableSet(marker, 1.0);
 
       if(pnl > 0.0)
       {
-         winStreak++;
+         if(winStreak < 2147483647)
+            winStreak++;
+
          lossStreak = 0;
 
-         totalWins++;
+         if(totalWins < 2147483647)
+            totalWins++;
+
          totalWinningProfit += pnl;
       }
       else if(pnl < 0.0)
       {
-         lossStreak++;
+         if(lossStreak < 2147483647)
+            lossStreak++;
+
          winStreak = 0;
 
-         totalLosses++;
+         if(totalLosses < 2147483647)
+            totalLosses++;
+
          totalLosingProfit += MathAbs(pnl);
       }
 
@@ -186,7 +259,8 @@ public:
 
    double NetRecordedProfit()
    {
-      return totalWinningProfit - totalLosingProfit;
+      return totalWinningProfit -
+             totalLosingProfit;
    }
 
    double WinRate()
