@@ -3,7 +3,10 @@
 #define GOLD_MARKET_ANALYZER
 
 // Post-entry market intelligence only.
-// This module does not generate, filter, delay, or modify entry signals.
+// This module NEVER generates, filters, delays, or modifies entry signals.
+//
+// All analysis uses completed candles for stable market assessment.
+// Live bid/ask is used only for spread measurement.
 
 enum ENUM_GOLD_MARKET_PHASE
 {
@@ -60,34 +63,84 @@ private:
 
    double Clamp(double value, double minimum, double maximum)
    {
+      if(!MathIsValidNumber(value))
+         return minimum;
+
       return MathMax(minimum, MathMin(maximum, value));
+   }
+
+   bool ValidNumber(double value)
+   {
+      return MathIsValidNumber(value) &&
+             value < DBL_MAX &&
+             value > -DBL_MAX;
    }
 
    bool ValidPrice(double value)
    {
-      return MathIsValidNumber(value) &&
-             value > 0.0 &&
-             value < DBL_MAX;
+      return ValidNumber(value) && value > 0.0;
    }
 
-   double AverageRange(MqlRates &rates[], int start, int count)
+   bool ValidCandle(MqlRates &candle)
+   {
+      if(!ValidPrice(candle.open) ||
+         !ValidPrice(candle.high) ||
+         !ValidPrice(candle.low) ||
+         !ValidPrice(candle.close))
+      {
+         return false;
+      }
+
+      if(candle.high < candle.low)
+         return false;
+
+      if(candle.high < candle.open ||
+         candle.high < candle.close)
+      {
+         return false;
+      }
+
+      if(candle.low > candle.open ||
+         candle.low > candle.close)
+      {
+         return false;
+      }
+
+      return true;
+   }
+
+   double AverageRange(
+      MqlRates &rates[],
+      int start,
+      int count
+   )
    {
       int available = ArraySize(rates);
 
-      if(count <= 0 || start < 0 || start + count > available)
+      if(count <= 0 ||
+         start < 0 ||
+         start + count > available)
+      {
          return 0.0;
+      }
 
       double total = 0.0;
 
       for(int i = start; i < start + count; i++)
       {
+         if(!ValidCandle(rates[i]))
+            return 0.0;
+
          double range = rates[i].high - rates[i].low;
 
-         if(range < 0.0 || !MathIsValidNumber(range))
+         if(!ValidNumber(range) || range < 0.0)
             return 0.0;
 
          total += range;
       }
+
+      if(!ValidNumber(total))
+         return 0.0;
 
       return total / (double)count;
    }
@@ -132,70 +185,114 @@ private:
       state.phase = GOLD_PHASE_UNKNOWN;
    }
 
-   double ATRFromRates(MqlRates &rates[], int period)
+   double ATRFromRates(
+      MqlRates &rates[],
+      int period
+   )
    {
-      if(period < 2 || ArraySize(rates) < period + 1)
+      if(period < 2 ||
+         ArraySize(rates) < period + 1)
+      {
          return 0.0;
+      }
 
       double total = 0.0;
 
       for(int i = 0; i < period; i++)
       {
-         if(!ValidPrice(rates[i].high) ||
-            !ValidPrice(rates[i].low) ||
+         if(!ValidCandle(rates[i]) ||
             !ValidPrice(rates[i + 1].close))
          {
             return 0.0;
          }
 
-         double tr = MathMax(
-            rates[i].high - rates[i].low,
+         double highLow =
+            rates[i].high - rates[i].low;
+
+         double highPreviousClose =
+            MathAbs(rates[i].high - rates[i + 1].close);
+
+         double lowPreviousClose =
+            MathAbs(rates[i].low - rates[i + 1].close);
+
+         double trueRange = MathMax(
+            highLow,
             MathMax(
-               MathAbs(rates[i].high - rates[i + 1].close),
-               MathAbs(rates[i].low - rates[i + 1].close)
+               highPreviousClose,
+               lowPreviousClose
             )
          );
 
-         if(tr < 0.0 || !MathIsValidNumber(tr))
+         if(!ValidNumber(trueRange) ||
+            trueRange <= 0.0)
+         {
             return 0.0;
+         }
 
-         total += tr;
+         total += trueRange;
       }
+
+      if(!ValidNumber(total))
+         return 0.0;
 
       return total / (double)period;
    }
 
-   double StructurePressure(MqlRates &rates[], bool bullish)
+   double StructurePressure(
+      MqlRates &rates[],
+      bool bullish
+   )
    {
       if(ArraySize(rates) < 6)
          return 0.0;
 
-      int directional = 0;
-      int higherOrLowerCloses = 0;
+      int directionalCandles = 0;
+      int progressiveCloses = 0;
+      int strongCandles = 0;
 
       for(int i = 0; i < 5; i++)
       {
-         bool candleDirection = bullish
+         if(!ValidCandle(rates[i]) ||
+            !ValidPrice(rates[i + 1].close))
+         {
+            return 0.0;
+         }
+
+         bool directional = bullish
             ? rates[i].close > rates[i].open
             : rates[i].close < rates[i].open;
 
-         if(candleDirection)
-            directional++;
+         if(directional)
+            directionalCandles++;
 
-         bool closeProgress = bullish
+         bool progressive = bullish
             ? rates[i].close > rates[i + 1].close
             : rates[i].close < rates[i + 1].close;
 
-         if(closeProgress)
-            higherOrLowerCloses++;
+         if(progressive)
+            progressiveCloses++;
+
+         double range =
+            rates[i].high - rates[i].low;
+
+         if(range > 0.0)
+         {
+            double body =
+               MathAbs(rates[i].close - rates[i].open);
+
+            double bodyRatio = body / range;
+
+            if(directional && bodyRatio >= 0.60)
+               strongCandles++;
+         }
       }
 
-      return Clamp(
-         (double)directional * 10.0 +
-         (double)higherOrLowerCloses * 10.0,
-         0.0,
-         100.0
-      );
+      double score =
+         directionalCandles * 10.0 +
+         progressiveCloses * 8.0 +
+         strongCandles * 2.0;
+
+      return Clamp(score, 0.0, 100.0);
    }
 
    double CalculateBreakoutStrength(
@@ -206,17 +303,30 @@ private:
    {
       direction = 0;
 
-      if(ArraySize(rates) < 12 || atr <= 0.0)
+      if(ArraySize(rates) < 12 ||
+         !ValidNumber(atr) ||
+         atr <= 0.0)
+      {
          return 0.0;
+      }
+
+      // Compare the latest completed candle against
+      // the preceding ten completed candles.
 
       double priorHigh = rates[1].high;
       double priorLow = rates[1].low;
 
       for(int i = 2; i < 11; i++)
       {
+         if(!ValidCandle(rates[i]))
+            return 0.0;
+
          priorHigh = MathMax(priorHigh, rates[i].high);
          priorLow = MathMin(priorLow, rates[i].low);
       }
+
+      if(!ValidCandle(rates[0]))
+         return 0.0;
 
       double latestClose = rates[0].close;
       double excess = 0.0;
@@ -231,6 +341,10 @@ private:
          direction = -1;
          excess = priorLow - latestClose;
       }
+      else
+      {
+         return 0.0;
+      }
 
       if(excess <= 0.0)
       {
@@ -238,7 +352,40 @@ private:
          return 0.0;
       }
 
-      return Clamp((excess / atr) * 65.0, 0.0, 100.0);
+      double candleRange =
+         rates[0].high - rates[0].low;
+
+      double body =
+         MathAbs(rates[0].close - rates[0].open);
+
+      if(candleRange <= 0.0)
+      {
+         direction = 0;
+         return 0.0;
+      }
+
+      double bodyRatio = body / candleRange;
+
+      double directionalBody = direction == 1
+         ? rates[0].close - rates[0].open
+         : rates[0].open - rates[0].close;
+
+      // A candle closing outside the previous range
+      // in the breakout direction is stronger evidence
+      // than a candle with a large opposing body.
+
+      double bodyQuality = directionalBody > 0.0
+         ? Clamp(bodyRatio, 0.0, 1.0)
+         : 0.0;
+
+      double distanceScore =
+         Clamp((excess / atr) * 65.0, 0.0, 100.0);
+
+      double strength =
+         distanceScore * 0.70 +
+         bodyQuality * 30.0;
+
+      return Clamp(strength, 0.0, 100.0);
    }
 
    double CalculateSpreadScore(
@@ -253,23 +400,36 @@ private:
 
       MqlTick tick;
 
-      if(!SymbolInfoTick(symbol, tick) ||
-         tick.ask <= 0.0 ||
-         tick.bid <= 0.0 ||
+      if(!SymbolInfoTick(symbol, tick))
+         return 0.0;
+
+      if(!ValidPrice(tick.ask) ||
+         !ValidPrice(tick.bid) ||
          tick.ask < tick.bid)
       {
          return 0.0;
       }
 
-      double point = SymbolInfoDouble(symbol, SYMBOL_POINT);
+      double point =
+         SymbolInfoDouble(symbol, SYMBOL_POINT);
 
-      if(point <= 0.0)
+      if(!ValidNumber(point) || point <= 0.0)
          return 0.0;
 
-      spreadPoints = (tick.ask - tick.bid) / point;
+      double spread = tick.ask - tick.bid;
+
+      spreadPoints = spread / point;
 
       if(atr > 0.0)
-         spreadAtrRatio = (tick.ask - tick.bid) / atr;
+         spreadAtrRatio = spread / atr;
+
+      if(!ValidNumber(spreadPoints) ||
+         !ValidNumber(spreadAtrRatio))
+      {
+         spreadPoints = 0.0;
+         spreadAtrRatio = 0.0;
+         return 0.0;
+      }
 
       if(spreadAtrRatio <= 0.0)
          return 0.0;
@@ -295,6 +455,7 @@ private:
       double fast = 0.0;
       double slow = 0.0;
 
+      // Recent five completed candles.
       for(int i = 0; i < 5; i++)
       {
          if(!ValidPrice(rates[i].close))
@@ -303,6 +464,7 @@ private:
          fast += rates[i].close;
       }
 
+      // Previous twenty completed candles.
       for(int i = 5; i < 25; i++)
       {
          if(!ValidPrice(rates[i].close))
@@ -323,12 +485,23 @@ private:
       return 0;
    }
 
-   int TrendForTimeframe(string symbol, ENUM_TIMEFRAMES timeframe)
+   int TrendForTimeframe(
+      string symbol,
+      ENUM_TIMEFRAMES timeframe
+   )
    {
       MqlRates rates[];
       ArraySetAsSeries(rates, true);
 
-      if(CopyRates(symbol, timeframe, 1, 25, rates) != 25)
+      int copied = CopyRates(
+         symbol,
+         timeframe,
+         1,
+         25,
+         rates
+      );
+
+      if(copied != 25)
          return 0;
 
       return TrendFromRates(rates);
@@ -342,12 +515,14 @@ private:
          return;
       }
 
+      // Extremely abnormal range expansion.
       if(state.volatilityRatio >= 2.0)
       {
          state.phase = GOLD_PHASE_UNSTABLE;
          return;
       }
 
+      // Quiet market with very little directional movement.
       if(state.volatilityRatio <= 0.65 &&
          MathAbs(state.normalizedMomentum) < 0.25)
       {
@@ -355,18 +530,22 @@ private:
          return;
       }
 
+      // Strong directional breakout.
       if(state.breakoutStrength >= 45.0)
       {
          state.phase = GOLD_PHASE_EMERGENCE;
          return;
       }
 
-      if(state.momentumWeakening && state.reversalRisk >= 55.0)
+      // Weakening movement combined with rejection risk.
+      if(state.momentumWeakening &&
+         state.reversalRisk >= 55.0)
       {
          state.phase = GOLD_PHASE_EXHAUSTION;
          return;
       }
 
+      // Strongening directional movement.
       if(MathAbs(state.normalizedMomentum) >= 1.0 &&
          state.momentumStrengthening)
       {
@@ -374,6 +553,7 @@ private:
          return;
       }
 
+      // Established directional market.
       if(MathAbs(state.normalizedMomentum) >= 0.35)
       {
          state.phase = GOLD_PHASE_TRENDING;
@@ -383,9 +563,10 @@ private:
       state.phase = GOLD_PHASE_MATURITY;
    }
 
-   void CalculateScores(MqlRates &rates[], SMarketState &state)
+   void CalculateScores(SMarketState &state)
    {
-      double momentumMagnitude = MathAbs(state.normalizedMomentum);
+      double momentumMagnitude =
+         MathAbs(state.normalizedMomentum);
 
       double momentumScore = Clamp(
          momentumMagnitude * 55.0,
@@ -393,20 +574,28 @@ private:
          100.0
       );
 
-      double trendScore = state.trend == 0 ? 35.0 : 75.0;
+      double trendScore =
+         state.trend == 0 ? 35.0 : 75.0;
 
       double alignmentScore =
          (double)state.alignedTimeframes * 15.0;
 
+      double pressureDifference = MathAbs(
+         state.bullishPressure -
+         state.bearishPressure
+      );
+
       state.structureScore = Clamp(
          trendScore +
          alignmentScore +
-         MathAbs(
-            state.bullishPressure - state.bearishPressure
-         ) * 0.20,
+         pressureDifference * 0.20,
          0.0,
          100.0
       );
+
+      // Volatility quality is not the same as volatility size.
+      // Extremely quiet or extremely violent conditions
+      // receive lower quality scores.
 
       if(state.volatilityRatio < 0.45 ||
          state.volatilityRatio > 2.5)
@@ -433,13 +622,22 @@ private:
          state.bearishPressure
       );
 
+      double weakeningPenalty =
+         state.momentumWeakening ? 20.0 : 0.0;
+
+      double rejectionPenalty =
+         state.wickRejectionRatio * 20.0;
+
       state.reversalRisk = Clamp(
          opposingPressure * 0.65 +
-         (state.momentumWeakening ? 20.0 : 0.0) +
-         (state.wickRejectionRatio * 20.0),
+         weakeningPenalty +
+         rejectionPenalty,
          0.0,
          100.0
       );
+
+      // Movement strength and market quality are separate.
+      // A market can move strongly while still being risky.
 
       state.movementWeight = Clamp(
          momentumScore * 0.35 +
@@ -476,13 +674,24 @@ private:
 
 public:
 
+   // ---------------------------------------------------------
+   // ATR
+   // ---------------------------------------------------------
+
    double ATR(
       string symbol,
       ENUM_TIMEFRAMES timeframe,
       int period
    )
    {
-      if(symbol == "" || period < 2 || period > 200)
+      if(symbol == "" ||
+         period < 2 ||
+         period > 200)
+      {
+         return 0.0;
+      }
+
+      if(!SymbolSelect(symbol, true))
          return 0.0;
 
       MqlRates rates[];
@@ -502,13 +711,27 @@ public:
       return ATRFromRates(rates, period);
    }
 
-   int Trend(string symbol, ENUM_TIMEFRAMES timeframe)
+   // ---------------------------------------------------------
+   // Trend
+   // ---------------------------------------------------------
+
+   int Trend(
+      string symbol,
+      ENUM_TIMEFRAMES timeframe
+   )
    {
-      if(symbol == "")
+      if(symbol == "" ||
+         !SymbolSelect(symbol, true))
+      {
          return 0;
+      }
 
       return TrendForTimeframe(symbol, timeframe);
    }
+
+   // ---------------------------------------------------------
+   // Complete market analysis
+   // ---------------------------------------------------------
 
    bool Analyze(
       string symbol,
@@ -518,8 +741,11 @@ public:
    {
       ResetState(state);
 
-      if(symbol == "" || !SymbolSelect(symbol, true))
+      if(symbol == "" ||
+         !SymbolSelect(symbol, true))
+      {
          return false;
+      }
 
       MqlRates rates[];
       ArraySetAsSeries(rates, true);
@@ -535,68 +761,107 @@ public:
       if(copied < 32)
          return false;
 
-      for(int i = 0; i < 12; i++)
+      // Validate all candles used by this analysis.
+      for(int i = 0; i < 32; i++)
       {
-         if(!ValidPrice(rates[i].open) ||
-            !ValidPrice(rates[i].high) ||
-            !ValidPrice(rates[i].low) ||
-            !ValidPrice(rates[i].close) ||
-            rates[i].high < rates[i].low)
-         )
-         {
+         if(!ValidCandle(rates[i]))
             return false;
-         }
       }
 
       state.atr = ATRFromRates(rates, 14);
 
-      if(state.atr <= 0.0)
+      if(state.atr <= 0.0 ||
+         !ValidNumber(state.atr))
       {
          ResetState(state);
          return false;
       }
 
-      state.averageRange = AverageRange(rates, 1, 10);
+      state.averageRange = AverageRange(
+         rates,
+         1,
+         10
+      );
 
-      double recentRange = AverageRange(rates, 0, 5);
-      double previousRange = AverageRange(rates, 5, 10);
+      double recentRange = AverageRange(
+         rates,
+         0,
+         5
+      );
 
-      if(state.averageRange <= 0.0 || recentRange <= 0.0)
+      double previousRange = AverageRange(
+         rates,
+         5,
+         10
+      );
+
+      if(state.averageRange <= 0.0 ||
+         recentRange <= 0.0 ||
+         previousRange <= 0.0)
       {
          ResetState(state);
          return false;
       }
 
-      state.volatilityRatio = previousRange > 0.0
-         ? recentRange / previousRange
-         : 1.0;
+      state.volatilityRatio =
+         recentRange / previousRange;
 
-      if(!MathIsValidNumber(state.volatilityRatio) ||
+      if(!ValidNumber(state.volatilityRatio) ||
          state.volatilityRatio <= 0.0)
       {
-         state.volatilityRatio = 1.0;
+         ResetState(state);
+         return false;
       }
 
-      state.momentum = rates[0].close - rates[4].close;
-      state.previousMomentum = rates[4].close - rates[8].close;
+      // Directional movement over two consecutive windows.
+      state.momentum =
+         rates[0].close - rates[4].close;
 
-      state.normalizedMomentum = state.momentum / state.atr;
+      state.previousMomentum =
+         rates[4].close - rates[8].close;
 
+      state.normalizedMomentum =
+         state.momentum / state.atr;
+
+      if(!ValidNumber(state.normalizedMomentum))
+      {
+         ResetState(state);
+         return false;
+      }
+
+      // Primary timeframe and higher-timeframe context.
       state.trend = TrendFromRates(rates);
 
-      state.trendM5 = TrendForTimeframe(symbol, PERIOD_M5);
-      state.trendM15 = TrendForTimeframe(symbol, PERIOD_M15);
+      state.trendM5 = TrendForTimeframe(
+         symbol,
+         PERIOD_M5
+      );
+
+      state.trendM15 = TrendForTimeframe(
+         symbol,
+         PERIOD_M15
+      );
 
       int primaryTrend = state.trend;
 
-      if(primaryTrend != 0 && state.trendM5 == primaryTrend)
+      if(primaryTrend != 0 &&
+         state.trendM5 == primaryTrend)
+      {
          state.alignedTimeframes++;
+      }
 
-      if(primaryTrend != 0 && state.trendM15 == primaryTrend)
+      if(primaryTrend != 0 &&
+         state.trendM15 == primaryTrend)
+      {
          state.alignedTimeframes++;
+      }
 
-      double currentStrength = MathAbs(state.momentum);
-      double previousStrength = MathAbs(state.previousMomentum);
+      // Momentum strengthening or weakening.
+      double currentStrength =
+         MathAbs(state.momentum);
+
+      double previousStrength =
+         MathAbs(state.previousMomentum);
 
       state.momentumStrengthening =
          currentStrength > previousStrength &&
@@ -605,7 +870,10 @@ public:
       state.momentumWeakening =
          currentStrength < previousStrength;
 
-      double candleRange = rates[0].high - rates[0].low;
+      // Candle anatomy and rejection.
+      double candleRange =
+         rates[0].high - rates[0].low;
+
       double candleBody = MathAbs(
          rates[0].close - rates[0].open
       );
@@ -626,6 +894,9 @@ public:
             MathMin(rates[0].open, rates[0].close) -
             rates[0].low;
 
+         // Rejection is measured against the direction
+         // of the recent momentum.
+
          double rejection = state.momentum >= 0.0
             ? upperWick
             : lowerWick;
@@ -637,15 +908,25 @@ public:
          );
       }
 
-      state.bullishPressure = StructurePressure(rates, true);
-      state.bearishPressure = StructurePressure(rates, false);
+      // Directional candle and close progression pressure.
+      state.bullishPressure = StructurePressure(
+         rates,
+         true
+      );
 
+      state.bearishPressure = StructurePressure(
+         rates,
+         false
+      );
+
+      // Breakout assessment.
       state.breakoutStrength = CalculateBreakoutStrength(
          rates,
          state.atr,
          state.breakoutDirection
       );
 
+      // Current execution-cost environment.
       state.spreadScore = CalculateSpreadScore(
          symbol,
          state.atr,
@@ -653,7 +934,11 @@ public:
          state.spreadAtrRatio
       );
 
+      // Data quality reflects the availability of context.
       state.dataQualityScore = 100.0;
+
+      if(state.trend == 0)
+         state.dataQualityScore -= 10.0;
 
       if(state.trendM5 == 0)
          state.dataQualityScore -= 15.0;
@@ -664,7 +949,9 @@ public:
       if(state.spreadScore <= 0.0)
          state.dataQualityScore -= 20.0;
 
-      if(!MathIsValidNumber(state.normalizedMomentum))
+      if(!ValidNumber(state.momentum) ||
+         !ValidNumber(state.previousMomentum) ||
+         !ValidNumber(state.normalizedMomentum))
       {
          ResetState(state);
          return false;
@@ -678,19 +965,31 @@ public:
 
       state.dataValid = true;
 
-      CalculateScores(rates, state);
+      // Final market intelligence.
+      CalculateScores(state);
       CalculatePhase(state);
 
       return true;
    }
 
+   // ---------------------------------------------------------
+   // Normalized momentum
+   // ---------------------------------------------------------
+
    double NormalizedMomentum(SMarketState &state)
    {
-      if(!state.dataValid || state.atr <= 0.0)
+      if(!state.dataValid ||
+         state.atr <= 0.0)
+      {
          return 0.0;
+      }
 
       return state.momentum / state.atr;
    }
+
+   // ---------------------------------------------------------
+   // Directional market support
+   // ---------------------------------------------------------
 
    bool SupportsDirection(
       SMarketState &state,
@@ -703,13 +1002,23 @@ public:
       double momentum = NormalizedMomentum(state);
 
       if(direction == POSITION_TYPE_BUY)
-         return momentum > 0.0 && state.trend >= 0;
+      {
+         return momentum > 0.0 &&
+                state.trend >= 0;
+      }
 
       if(direction == POSITION_TYPE_SELL)
-         return momentum < 0.0 && state.trend <= 0;
+      {
+         return momentum < 0.0 &&
+                state.trend <= 0;
+      }
 
       return false;
    }
+
+   // ---------------------------------------------------------
+   // Market grade label
+   // ---------------------------------------------------------
 
    string GradeLabel(int grade)
    {
