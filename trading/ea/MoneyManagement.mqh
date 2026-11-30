@@ -21,7 +21,7 @@ private:
 
 public:
 
-   // Original equity-based lot tiers preserved.
+   // Original equity-based lot tiers preserved exactly.
    double BaseLot(double equity)
    {
       if(!MathIsValidNumber(equity) || equity <= 0.0)
@@ -43,8 +43,8 @@ public:
       return 4.00;
    }
 
-   // Normalize volume using the broker's symbol specification.
-   // Returns zero when valid volume cannot be established.
+   // Normalize volume without ever increasing the requested lot.
+   // Returns zero if the broker cannot accept a safe volume.
    double NormalizeVolume(string symbol, double volume)
    {
       if(StringLen(symbol) <= 0)
@@ -80,37 +80,46 @@ public:
          return 0.0;
       }
 
-      // The broker's minimum, maximum and step must permit
-      // at least one valid trading volume.
-      long minimumUnits = (long)MathCeil(minimum / step - 0.00000001);
-      long maximumUnits = (long)MathFloor(maximum / step + 0.00000001);
+      // Determine the broker's valid volume-unit boundaries.
+      long minimumUnits =
+         (long)MathCeil(minimum / step - 0.00000001);
+
+      long maximumUnits =
+         (long)MathFloor(maximum / step + 0.00000001);
 
       if(minimumUnits <= 0 || maximumUnits < minimumUnits)
          return 0.0;
 
-      // Never round upward beyond the requested lot size.
-      long requestedUnits = (long)MathFloor(volume / step + 0.00000001);
+      // Round DOWN only.
+      long requestedUnits =
+         (long)MathFloor(volume / step + 0.00000001);
 
+      // Never increase a small requested lot to the broker minimum.
       if(requestedUnits < minimumUnits)
-         requestedUnits = minimumUnits;
+         return 0.0;
 
+      // Capping at broker maximum only reduces the requested volume.
       if(requestedUnits > maximumUnits)
          requestedUnits = maximumUnits;
 
       double normalized = (double)requestedUnits * step;
 
       int digits = VolumeDigits(step);
-
       normalized = NormalizeDouble(normalized, digits);
 
       // Final broker-limit validation.
-      if(normalized < minimum - 0.00000001 ||
+      if(!MathIsValidNumber(normalized) ||
+         normalized < minimum - 0.00000001 ||
          normalized > maximum + 0.00000001)
       {
          return 0.0;
       }
 
-      // Verify the normalized volume is on the broker's step.
+      // Never allow the result to exceed the original request.
+      if(normalized > volume + 0.00000001)
+         return 0.0;
+
+      // Confirm alignment with the broker's volume step.
       double stepUnits = normalized / step;
 
       if(MathAbs(stepUnits - MathRound(stepUnits)) > 0.000001)
