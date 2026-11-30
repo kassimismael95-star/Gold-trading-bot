@@ -5,17 +5,19 @@
 // =============================================================
 // GOLD SCALPER AI - POST-ENTRY MARKET INTELLIGENCE
 //
-// Purpose:
-// 1. Understand the market after a broker-confirmed entry.
-// 2. Measure directional pressure and movement quality.
-// 3. Detect trend, compression, emergence, acceleration,
-//    maturity, exhaustion and unstable conditions.
-// 4. Evaluate M1/M5/M15 agreement.
-// 5. Detect breakouts and failed breakout behaviour.
-// 6. Measure reversal risk and market data quality.
+// This module analyzes market conditions after an entry.
+// It does not generate, filter, delay, or change entries.
 //
-// This module NEVER generates, filters, delays or changes
-// the original entry strategy.
+// Capabilities:
+// - ATR and volatility regime
+// - Weighted directional momentum
+// - Bullish and bearish pressure
+// - Market structure
+// - Breakout detection
+// - M1/M5/M15 trend alignment
+// - Reversal risk
+// - Market grading and phase recognition
+// - Data quality assessment
 // =============================================================
 
 enum ENUM_GOLD_MARKET_PHASE
@@ -32,7 +34,7 @@ enum ENUM_GOLD_MARKET_PHASE
 
 struct SMarketState
 {
-   // Existing compatibility fields.
+   // Compatibility fields
    double atr;
    double averageRange;
    double volatilityRatio;
@@ -43,7 +45,7 @@ struct SMarketState
    bool momentumWeakening;
    bool dataValid;
 
-   // Market intelligence.
+   // Market intelligence
    double marketScore;
    int marketGrade;
    double movementWeight;
@@ -112,21 +114,27 @@ private:
 
    bool ValidCandle(MqlRates &candle)
    {
-      if(!ValidPrice(candle.open) ||
+      if(
+         !ValidPrice(candle.open) ||
          !ValidPrice(candle.high) ||
          !ValidPrice(candle.low) ||
-         !ValidPrice(candle.close))
+         !ValidPrice(candle.close)
+      )
          return false;
 
       if(candle.high < candle.low)
          return false;
 
-      if(candle.high < candle.open ||
-         candle.high < candle.close)
+      if(
+         candle.high < candle.open ||
+         candle.high < candle.close
+      )
          return false;
 
-      if(candle.low > candle.open ||
-         candle.low > candle.close)
+      if(
+         candle.low > candle.open ||
+         candle.low > candle.close
+      )
          return false;
 
       return true;
@@ -278,8 +286,10 @@ private:
 
       for(int i=0; i<period; i++)
       {
-         if(!ValidCandle(rates[i]) ||
-            !ValidPrice(rates[i+1].close))
+         if(
+            !ValidCandle(rates[i]) ||
+            !ValidPrice(rates[i+1].close)
+         )
             return 0.0;
 
          double range=TrueRange(
@@ -311,9 +321,11 @@ private:
    {
       int available=ArraySize(rates);
 
-      if(count<=0 ||
+      if(
+         count<=0 ||
          start<0 ||
-         start+count>available)
+         start+count>available
+      )
          return 0.0;
 
       double total=0.0;
@@ -344,9 +356,11 @@ private:
    {
       int available=ArraySize(rates);
 
-      if(count<=0 ||
+      if(
+         count<=0 ||
          start<0 ||
-         start+count>available)
+         start+count>available
+      )
          return 0.0;
 
       double total=0.0;
@@ -357,7 +371,6 @@ private:
          if(!ValidPrice(rates[i].close))
             return 0.0;
 
-         // Most recent candle gets the largest weight.
          double weight=(double)(start+count-i);
 
          total+=rates[i].close*weight;
@@ -434,9 +447,11 @@ private:
       double atr
    )
    {
-      if(atr<=0.0 ||
+      if(
+         atr<=0.0 ||
          count<2 ||
-         start+count>=ArraySize(rates))
+         start+count>=ArraySize(rates)
+      )
          return 0.0;
 
       double movement=0.0;
@@ -495,21 +510,37 @@ private:
 
          double body=CandleBody(rates[i]);
 
-         double closeLocation=
-            (rates[i].close-rates[i].low)/range;
+         double closeLocation=Clamp(
+            (rates[i].close-rates[i].low)/range,
+            0.0,
+            1.0
+         );
 
-         double directionalStrength=
-            (body/range)*0.65+
-            Clamp(closeLocation,0.0,1.0)*0.35;
+         double bodyRatio=Clamp(
+            body/range,
+            0.0,
+            1.0
+         );
+
+         // Symmetrical directional candle strength.
+         double bullishStrength=
+            bodyRatio*0.65+
+            closeLocation*0.35;
+
+         double bearishStrength=
+            bodyRatio*0.65+
+            (1.0-closeLocation)*0.35;
 
          double weight=(double)(usable-i);
 
          if(rates[i].close>rates[i].open)
-            bullTotal+=directionalStrength*weight;
-
+         {
+            bullTotal+=bullishStrength*weight;
+         }
          else if(rates[i].close<rates[i].open)
-            bearTotal+=(1.0-directionalStrength+body/range)
-                       *weight;
+         {
+            bearTotal+=bearishStrength*weight;
+         }
       }
 
       double total=bullTotal+bearTotal;
@@ -579,18 +610,22 @@ private:
       }
 
       if(rangeTotal>0.0)
+      {
          bodyRatio=Clamp(
             bodyTotal/rangeTotal,
             0.0,
             1.0
          );
+      }
 
       if(weightTotal>0.0)
+      {
          rejectionRatio=Clamp(
             rejectionTotal/weightTotal,
             0.0,
             1.0
          );
+      }
    }
 
    // ---------------------------------------------------------
@@ -674,8 +709,8 @@ private:
       if(ArraySize(rates)<22 || atr<=0.0)
          return 0.0;
 
-      // Exclude the latest completed candle from the
-      // reference range.
+      // Compare the latest completed candle with the
+      // preceding 20 completed candles.
 
       double priorHigh=rates[1].high;
       double priorLow=rates[1].low;
@@ -768,9 +803,11 @@ private:
       if(!SymbolInfoTick(symbol,tick))
          return 0.0;
 
-      if(!ValidPrice(tick.ask) ||
+      if(
+         !ValidPrice(tick.ask) ||
          !ValidPrice(tick.bid) ||
-         tick.ask<tick.bid)
+         tick.ask<tick.bid
+      )
          return 0.0;
 
       double point=SymbolInfoDouble(
@@ -788,8 +825,10 @@ private:
       if(atr>0.0)
          spreadAtrRatio=spread/atr;
 
-      if(!ValidNumber(spreadAtrRatio) ||
-         spreadAtrRatio<0.0)
+      if(
+         !ValidNumber(spreadAtrRatio) ||
+         spreadAtrRatio<0.0
+      )
          return 0.0;
 
       if(spreadAtrRatio<=0.015)
@@ -847,34 +886,36 @@ private:
 
       double risk=opposingPressure*0.45;
 
-      // Rejection against the current movement.
       risk+=state.wickRejectionRatio*22.0;
 
-      // Momentum losing strength.
       if(state.momentumWeakening)
          risk+=12.0;
 
-      // Higher-timeframe disagreement.
-      if(state.trendM5!=0 &&
+      if(
+         state.trendM5!=0 &&
          state.trend!=0 &&
-         state.trendM5!=state.trend)
+         state.trendM5!=state.trend
+      )
          risk+=8.0;
 
-      if(state.trendM15!=0 &&
+      if(
+         state.trendM15!=0 &&
          state.trend!=0 &&
-         state.trendM15!=state.trend)
+         state.trendM15!=state.trend
+      )
          risk+=10.0;
 
-      // Breakout in the opposite direction.
-      if(state.breakoutDirection!=0 &&
+      if(
+         state.breakoutDirection!=0 &&
          state.trend!=0 &&
-         state.breakoutDirection!=state.trend)
+         state.breakoutDirection!=state.trend
+      )
          risk+=15.0;
 
-      // Very large volatility expansion can indicate
-      // unstable conditions or late-stage movement.
       if(state.volatilityRatio>1.8)
+      {
          risk+=(state.volatilityRatio-1.8)*15.0;
+      }
 
       return Clamp(risk,0.0,100.0);
    }
@@ -892,17 +933,22 @@ private:
       if(state.atr<=0.0)
          quality-=40.0;
 
-      if(state.trendM5==0)
-         quality-=10.0;
-
-      if(state.trendM15==0)
-         quality-=10.0;
+      // A neutral trend is a valid market observation.
+      // Do not penalize neutral M5/M15 trend readings.
+      //
+      // The trend methods return zero both for neutral
+      // conditions and when insufficient history is
+      // available. Required main-timeframe data is
+      // validated separately in Analyze().
 
       if(state.spreadScore<=0.0)
          quality-=20.0;
 
       if(!ValidNumber(state.normalizedMomentum))
          quality-=30.0;
+
+      if(!ValidNumber(state.volatilityRatio))
+         quality-=20.0;
 
       return Clamp(quality,0.0,100.0);
    }
@@ -1024,12 +1070,11 @@ private:
       state.reversalRisk=
          CalculateReversalRisk(state);
 
-      state.structureScore=
-         CalculateStructureScore(
-            state.trend==0 ? (state.normalizedMomentum>=0.0 ? 1 : -1)
-                           : state.trend,
-            state.trend
-         );
+      // structureScore has already been calculated from
+      // the actual MqlRates array inside Analyze().
+      //
+      // Do not recalculate it here with an integer argument.
+      // That was the compilation error in the previous file.
 
       state.movementWeight=Clamp(
          momentumScore*0.30+
@@ -1050,7 +1095,6 @@ private:
          directionalPressure*0.12+
          alignmentScore*0.16;
 
-      // Reversal risk reduces the quality of the environment.
       rawScore-=state.reversalRisk*0.15;
 
       state.marketScore=Clamp(
@@ -1239,8 +1283,8 @@ public:
       )
          return false;
 
-      // 80 completed candles provide enough history for
-      // structure, volatility and breakout comparisons.
+      // 80 completed candles provide historical context
+      // for structure, volatility and breakout analysis.
 
       MqlRates rates[];
 
@@ -1412,7 +1456,7 @@ public:
       );
 
       // ------------------------------------------------------
-      // STRUCTURE AND MARKET QUALITY
+      // MARKET STRUCTURE
       // ------------------------------------------------------
 
       state.structureScore=
@@ -1421,14 +1465,18 @@ public:
             state.trend
          );
 
-      // The market state is valid only after all required
-      // historical price calculations have succeeded.
+      // ------------------------------------------------------
+      // DATA VALIDATION
+      // ------------------------------------------------------
 
       if(
          !ValidNumber(state.momentum) ||
          !ValidNumber(state.previousMomentum) ||
          !ValidNumber(state.normalizedMomentum) ||
-         !ValidNumber(state.spreadAtrRatio)
+         !ValidNumber(state.spreadAtrRatio) ||
+         !ValidNumber(state.structureScore) ||
+         !ValidNumber(state.bullishPressure) ||
+         !ValidNumber(state.bearishPressure)
       )
       {
          ResetState(state);
