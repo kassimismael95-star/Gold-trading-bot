@@ -42,6 +42,7 @@ struct SMarketState
    double bearishPressure;
    double reversalRisk;
    double breakoutStrength;
+   int breakoutDirection;
    double spreadPoints;
    double spreadAtrRatio;
    double candleBodyRatio;
@@ -116,6 +117,7 @@ private:
       state.bearishPressure = 0.0;
       state.reversalRisk = 0.0;
       state.breakoutStrength = 0.0;
+      state.breakoutDirection = 0;
 
       state.spreadPoints = 0.0;
       state.spreadAtrRatio = 0.0;
@@ -196,8 +198,14 @@ private:
       );
    }
 
-   double CalculateBreakoutStrength(MqlRates &rates[], double atr)
+   double CalculateBreakoutStrength(
+      MqlRates &rates[],
+      double atr,
+      int &direction
+   )
    {
+      direction = 0;
+
       if(ArraySize(rates) < 12 || atr <= 0.0)
          return 0.0;
 
@@ -211,14 +219,24 @@ private:
       }
 
       double latestClose = rates[0].close;
+      double excess = 0.0;
 
-      double excess = MathMax(
-         latestClose - priorHigh,
-         priorLow - latestClose
-      );
+      if(latestClose > priorHigh)
+      {
+         direction = 1;
+         excess = latestClose - priorHigh;
+      }
+      else if(latestClose < priorLow)
+      {
+         direction = -1;
+         excess = priorLow - latestClose;
+      }
 
       if(excess <= 0.0)
+      {
+         direction = 0;
          return 0.0;
+      }
 
       return Clamp((excess / atr) * 65.0, 0.0, 100.0);
    }
@@ -458,7 +476,6 @@ private:
 
 public:
 
-   // Existing public ATR interface retained.
    double ATR(
       string symbol,
       ENUM_TIMEFRAMES timeframe,
@@ -485,7 +502,6 @@ public:
       return ATRFromRates(rates, period);
    }
 
-   // Existing public Trend interface retained.
    int Trend(string symbol, ENUM_TIMEFRAMES timeframe)
    {
       if(symbol == "")
@@ -494,7 +510,6 @@ public:
       return TrendForTimeframe(symbol, timeframe);
    }
 
-   // Build a market snapshot using completed candles.
    bool Analyze(
       string symbol,
       ENUM_TIMEFRAMES timeframe,
@@ -627,7 +642,8 @@ public:
 
       state.breakoutStrength = CalculateBreakoutStrength(
          rates,
-         state.atr
+         state.atr,
+         state.breakoutDirection
       );
 
       state.spreadScore = CalculateSpreadScore(
@@ -668,7 +684,6 @@ public:
       return true;
    }
 
-   // Signed momentum expressed in ATR units.
    double NormalizedMomentum(SMarketState &state)
    {
       if(!state.dataValid || state.atr <= 0.0)
@@ -677,7 +692,6 @@ public:
       return state.momentum / state.atr;
    }
 
-   // Supports management of an already-open position.
    bool SupportsDirection(
       SMarketState &state,
       ENUM_POSITION_TYPE direction
