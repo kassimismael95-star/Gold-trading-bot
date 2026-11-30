@@ -4,6 +4,7 @@
 
 // Gold Scalper AI - account telemetry and API communication.
 // Preserves the existing public interface.
+// Telemetry failures must never interfere with trading or position management.
 
 class CTelemetry
 {
@@ -20,18 +21,43 @@ private:
       return value;
    }
 
+   bool ValidNumber(double value)
+   {
+      return MathIsValidNumber(value) &&
+             value < DBL_MAX &&
+             value > -DBL_MAX;
+   }
+
    string JsonNumber(double value, int digits = 8)
    {
+      if(!ValidNumber(value))
+         return "0";
+
+      if(digits < 0)
+         digits = 0;
+
+      if(digits > 16)
+         digits = 16;
+
       return DoubleToString(value, digits);
+   }
+
+   bool ValidBaseUrl(string base)
+   {
+      if(base == "")
+         return false;
+
+      if(StringFind(base, "http://") != 0 &&
+         StringFind(base, "https://") != 0)
+         return false;
+
+      return true;
    }
 
    string Post(string url, string body)
    {
-      if(eaToken == "")
-      {
-         Print("Telemetry unavailable: EA token is not configured.");
+      if(eaToken == "" || url == "" || body == "")
          return "";
-      }
 
       char data[];
       char result[];
@@ -40,7 +66,7 @@ private:
          "Content-Type: application/json\r\n" +
          "X-EA-Token: " + eaToken + "\r\n";
 
-      StringToCharArray(
+      int converted = StringToCharArray(
          body,
          data,
          0,
@@ -48,8 +74,11 @@ private:
          CP_UTF8
       );
 
-      if(ArraySize(data) > 0)
-         ArrayResize(data, ArraySize(data) - 1);
+      if(converted <= 1)
+         return "";
+
+      // Remove the terminating null byte from the HTTP body.
+      ArrayResize(data, converted - 1);
 
       string responseHeaders;
 
@@ -95,6 +124,8 @@ public:
    void SetToken(string token)
    {
       eaToken = token;
+      StringTrimLeft(eaToken);
+      StringTrimRight(eaToken);
    }
 
    void SendEvent(
@@ -105,7 +136,11 @@ public:
       string payload
    )
    {
-      if(base == "" || agent == "" || account <= 0 || kind == "")
+      if(!ValidBaseUrl(base) ||
+         agent == "" ||
+         account <= 0 ||
+         kind == "" ||
+         payload == "")
          return;
 
       string body =
@@ -129,7 +164,10 @@ public:
       long magic
    )
    {
-      if(base == "" || agent == "" || account <= 0 || symbol == "")
+      if(!ValidBaseUrl(base) ||
+         agent == "" ||
+         account <= 0 ||
+         symbol == "")
          return;
 
       int count = 0;
@@ -151,11 +189,14 @@ public:
          if(PositionGetInteger(POSITION_MAGIC) != magic)
             continue;
 
-         count++;
+         double profit = PositionGetDouble(POSITION_PROFIT);
+         double swap = PositionGetDouble(POSITION_SWAP);
 
-         floating +=
-            PositionGetDouble(POSITION_PROFIT) +
-            PositionGetDouble(POSITION_SWAP);
+         if(!ValidNumber(profit) || !ValidNumber(swap))
+            continue;
+
+         count++;
+         floating += profit + swap;
       }
 
       bool connected =
@@ -206,7 +247,9 @@ public:
       string dealsJson
    )
    {
-      if(base == "" || account <= 0 || dealsJson == "")
+      if(!ValidBaseUrl(base) ||
+         account <= 0 ||
+         dealsJson == "")
          return;
 
       string body =
@@ -230,7 +273,11 @@ public:
       uint retcode
    )
    {
-      if(side != ORDER_TYPE_BUY && side != ORDER_TYPE_SELL)
+      if(side != ORDER_TYPE_BUY &&
+         side != ORDER_TYPE_SELL)
+         return;
+
+      if(!ValidNumber(volume) || volume <= 0)
          return;
 
       string sideText =
@@ -260,7 +307,9 @@ public:
       string resultJson
    )
    {
-      if(base == "" || account <= 0 || commandId <= 0 ||
+      if(!ValidBaseUrl(base) ||
+         account <= 0 ||
+         commandId <= 0 ||
          resultJson == "")
          return false;
 
@@ -283,6 +332,10 @@ public:
       response = "";
 
       if(eaToken == "" || url == "")
+         return false;
+
+      if(StringFind(url, "http://") != 0 &&
+         StringFind(url, "https://") != 0)
          return false;
 
       char data[];
