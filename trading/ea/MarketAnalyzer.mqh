@@ -18,6 +18,7 @@
 // - Reversal risk
 // - Market grading and phase recognition
 // - Data quality assessment
+// - Explicit multi-timeframe data availability
 // =============================================================
 
 enum ENUM_GOLD_MARKET_PHASE
@@ -71,6 +72,12 @@ struct SMarketState
    int trendM5;
    int trendM15;
    int alignedTimeframes;
+
+   // Explicit history availability.
+   // Available + trend 0 means a valid neutral reading.
+   // Unavailable means the timeframe could not be analyzed.
+   bool trendM5Available;
+   bool trendM15Available;
 
    ENUM_GOLD_MARKET_PHASE phase;
 };
@@ -184,6 +191,9 @@ private:
       state.trendM5 = 0;
       state.trendM15 = 0;
       state.alignedTimeframes = 0;
+
+      state.trendM5Available = false;
+      state.trendM15Available = false;
 
       state.phase = GOLD_PHASE_UNKNOWN;
    }
@@ -418,11 +428,16 @@ private:
       return 0;
    }
 
-   int TrendForTimeframe(
+   // Returns false only when timeframe data is unavailable
+   // or invalid. A valid neutral trend returns true with 0.
+   bool GetTrendForTimeframe(
       string symbol,
-      ENUM_TIMEFRAMES timeframe
+      ENUM_TIMEFRAMES timeframe,
+      int &trend
    )
    {
+      trend=0;
+
       MqlRates rates[];
 
       if(!LoadRates(
@@ -431,9 +446,27 @@ private:
          30,
          rates
       ))
+         return false;
+
+      trend=TrendFromRates(rates);
+      return true;
+   }
+
+   int TrendForTimeframe(
+      string symbol,
+      ENUM_TIMEFRAMES timeframe
+   )
+   {
+      int trend=0;
+
+      if(!GetTrendForTimeframe(
+         symbol,
+         timeframe,
+         trend
+      ))
          return 0;
 
-      return TrendFromRates(rates);
+      return trend;
    }
 
    // ---------------------------------------------------------
@@ -522,7 +555,6 @@ private:
             1.0
          );
 
-         // Symmetrical directional candle strength.
          double bullishStrength=
             bodyRatio*0.65+
             closeLocation*0.35;
@@ -709,9 +741,6 @@ private:
       if(ArraySize(rates)<22 || atr<=0.0)
          return 0.0;
 
-      // Compare the latest completed candle with the
-      // preceding 20 completed candles.
-
       double priorHigh=rates[1].high;
       double priorLow=rates[1].low;
 
@@ -891,7 +920,10 @@ private:
       if(state.momentumWeakening)
          risk+=12.0;
 
+      // Only use a timeframe as opposing evidence when
+      // its history was successfully loaded.
       if(
+         state.trendM5Available &&
          state.trendM5!=0 &&
          state.trend!=0 &&
          state.trendM5!=state.trend
@@ -899,6 +931,7 @@ private:
          risk+=8.0;
 
       if(
+         state.trendM15Available &&
          state.trendM15!=0 &&
          state.trend!=0 &&
          state.trendM15!=state.trend
@@ -933,13 +966,13 @@ private:
       if(state.atr<=0.0)
          quality-=40.0;
 
-      // A neutral trend is a valid market observation.
-      // Do not penalize neutral M5/M15 trend readings.
-      //
-      // The trend methods return zero both for neutral
-      // conditions and when insufficient history is
-      // available. Required main-timeframe data is
-      // validated separately in Analyze().
+      // A valid neutral trend is not a data failure.
+      // Missing timeframe history is a data-quality issue.
+      if(!state.trendM5Available)
+         quality-=12.0;
+
+      if(!state.trendM15Available)
+         quality-=12.0;
 
       if(state.spreadScore<=0.0)
          quality-=20.0;
@@ -1069,12 +1102,6 @@ private:
 
       state.reversalRisk=
          CalculateReversalRisk(state);
-
-      // structureScore has already been calculated from
-      // the actual MqlRates array inside Analyze().
-      //
-      // Do not recalculate it here with an integer argument.
-      // That was the compilation error in the previous file.
 
       state.movementWeight=Clamp(
          momentumScore*0.30+
@@ -1283,8 +1310,7 @@ public:
       )
          return false;
 
-      // 80 completed candles provide historical context
-      // for structure, volatility and breakout analysis.
+      // 80 completed candles provide historical context.
 
       MqlRates rates[];
 
@@ -1374,34 +1400,74 @@ public:
          MathAbs(state.previousMomentum);
 
       // ------------------------------------------------------
-      // MULTI-TIMEFRAME TREND
+      // MAIN TIMEFRAME TREND
       // ------------------------------------------------------
 
       state.trend=TrendFromRates(rates);
 
-      state.trendM5=TrendForTimeframe(
-         symbol,
-         PERIOD_M5
-      );
+      // ------------------------------------------------------
+      // MULTI-TIMEFRAME TREND
+      // ------------------------------------------------------
+      //
+      // If the requested analysis timeframe is M5 or M15,
+      // reuse its already-loaded primary trend instead of
+      // counting it again as an independent confirmation.
+      //
+      // For the normal PositionManager M1 call, M5 and M15
+      // remain two independent confirmation timeframes.
+      // ------------------------------------------------------
 
-      state.trendM15=TrendForTimeframe(
-         symbol,
-         PERIOD_M15
-      );
+      if(timeframe==PERIOD_M5)
+      {
+         state.trendM5=state.trend;
+         state.trendM5Available=true;
+      }
+      else
+      {
+         state.trendM5Available=GetTrendForTimeframe(
+            symbol,
+            PERIOD_M5,
+            state.trendM5
+         );
+      }
+
+      if(timeframe==PERIOD_M15)
+      {
+         state.trendM15=state.trend;
+         state.trendM15Available=true;
+      }
+      else
+      {
+         state.trendM15Available=GetTrendForTimeframe(
+            symbol,
+            PERIOD_M15,
+            state.trendM15
+         );
+      }
 
       state.alignedTimeframes=0;
 
+      // Do not count the primary timeframe as its own
+      // independent confirmation.
       if(
+         timeframe!=PERIOD_M5 &&
+         state.trendM5Available &&
          state.trend!=0 &&
          state.trendM5==state.trend
       )
+      {
          state.alignedTimeframes++;
+      }
 
       if(
+         timeframe!=PERIOD_M15 &&
+         state.trendM15Available &&
          state.trend!=0 &&
          state.trendM15==state.trend
       )
+      {
          state.alignedTimeframes++;
+      }
 
       // ------------------------------------------------------
       // DIRECTIONAL PRESSURE
@@ -1448,14 +1514,6 @@ public:
       );
 
       // ------------------------------------------------------
-      // DATA QUALITY
-      // ------------------------------------------------------
-
-      state.dataQualityScore=CalculateDataQuality(
-         state
-      );
-
-      // ------------------------------------------------------
       // MARKET STRUCTURE
       // ------------------------------------------------------
 
@@ -1483,7 +1541,18 @@ public:
          return false;
       }
 
+      // The primary timeframe is valid. Missing M5/M15 data
+      // reduces confidence but does not invalidate the
+      // primary analysis or cause entry changes.
       state.dataValid=true;
+
+      // ------------------------------------------------------
+      // DATA QUALITY
+      // ------------------------------------------------------
+
+      state.dataQualityScore=CalculateDataQuality(
+         state
+      );
 
       // ------------------------------------------------------
       // FINAL INTELLIGENCE
