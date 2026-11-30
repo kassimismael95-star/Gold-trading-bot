@@ -14,6 +14,15 @@ private:
       );
    }
 
+   bool ValidPrice(double price)
+   {
+      return (
+         MathIsValidNumber(price) &&
+         price > 0.0 &&
+         price < DBL_MAX
+      );
+   }
+
 public:
 
    CExecutionManager()
@@ -31,6 +40,7 @@ public:
    }
 
    // Validate that a usable broker quote is available.
+   // No arbitrary quote-age or spread threshold is introduced.
    bool QuoteAvailable(string symbol)
    {
       if(symbol == "")
@@ -41,7 +51,10 @@ public:
       if(!SymbolInfoTick(symbol, tick))
          return false;
 
-      if(tick.bid <= 0.0 || tick.ask <= 0.0)
+      if(
+         !ValidPrice(tick.bid) ||
+         !ValidPrice(tick.ask)
+      )
          return false;
 
       if(tick.ask < tick.bid)
@@ -70,7 +83,6 @@ public:
 
       // Confidence remains available to the original
       // strategy but is not used as a new entry filter.
-
       return true;
    }
 };
