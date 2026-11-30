@@ -22,37 +22,20 @@ private:
    // PERSISTENT ACCOUNT / POSITION STATE
    // =========================================================
 
-   string StateKey(
-      string name,
-      long accountId,
-      ulong identifier
-   )
+   string StateKey(string name,long accountId,ulong identifier)
    {
-      return "GPM_" +
-             (string)accountId + "_" +
-             (string)identifier + "_" +
-             name;
+      return "GPM_"+(string)accountId+"_"+
+             (string)identifier+"_"+name;
    }
 
-   bool StateDone(
-      string name,
-      long accountId,
-      ulong identifier
-   )
+   bool StateDone(string name,long accountId,ulong identifier)
    {
       string key=StateKey(name,accountId,identifier);
-
-      return (
-         GlobalVariableCheck(key) &&
-         GlobalVariableGet(key)>0.5
-      );
+      return GlobalVariableCheck(key) &&
+             GlobalVariableGet(key)>0.5;
    }
 
-   bool SaveState(
-      string name,
-      long accountId,
-      ulong identifier
-   )
+   bool SaveState(string name,long accountId,ulong identifier)
    {
       string key=StateKey(name,accountId,identifier);
 
@@ -76,7 +59,6 @@ private:
          return false;
 
       value=GlobalVariableGet(key);
-
       return MathIsValidNumber(value);
    }
 
@@ -99,38 +81,7 @@ private:
       return true;
    }
 
-   bool NewClosedBar(
-      string name,
-      string symbol,
-      long accountId,
-      ulong identifier
-   )
-   {
-      datetime closedBar=iTime(symbol,PERIOD_M1,1);
-
-      if(closedBar<=0)
-         return false;
-
-      string key=StateKey(name,accountId,identifier);
-
-      if(
-         GlobalVariableCheck(key) &&
-         GlobalVariableGet(key)==(double)closedBar
-      )
-         return false;
-
-      if(GlobalVariableSet(key,(double)closedBar)==0)
-         return false;
-
-      GlobalVariableFlush();
-      return true;
-   }
-
-   int LoadCounter(
-      string name,
-      long accountId,
-      ulong identifier
-   )
+   int LoadCounter(string name,long accountId,ulong identifier)
    {
       double value=0.0;
 
@@ -153,6 +104,89 @@ private:
          identifier,
          (double)MathMax(0,value)
       );
+   }
+
+   // =========================================================
+   // ATOMIC CLOSED-CANDLE EVIDENCE STATE
+   // =========================================================
+   // Timestamp and counter are encoded into one exact integer:
+   // timestamp * 100 + counter.
+   //
+   // This prevents a restart between saving the candle timestamp
+   // and saving its opposing-evidence counter.
+
+   bool UpdateOpposingEvidence(
+      SMarketState &state,
+      ENUM_POSITION_TYPE direction,
+      string symbol,
+      long accountId,
+      ulong identifier
+   )
+   {
+      datetime closedBar=iTime(symbol,PERIOD_M1,1);
+
+      if(closedBar<=0)
+         return LoadCounter(
+            "OpposingBars",
+            accountId,
+            identifier
+         );
+
+      double saved=0.0;
+
+      bool exists=LoadNumber(
+         "ThesisEvidenceState",
+         accountId,
+         identifier,
+         saved
+      );
+
+      long savedBar=0;
+      int count=0;
+
+      if(exists && saved>=0.0)
+      {
+         long encoded=(long)MathRound(saved);
+         savedBar=encoded/100;
+         count=(int)(encoded%100);
+      }
+
+      if(savedBar==(long)closedBar)
+         return count;
+
+      if(StrongOppositeEvidence(state,direction))
+         count++;
+      else
+         count=0;
+
+      count=(int)MathMin(count,20);
+
+      long encodedState=(long)closedBar*100+(long)count;
+
+      if(!SaveNumber(
+         "ThesisEvidenceState",
+         accountId,
+         identifier,
+         (double)encodedState
+      ))
+      {
+         Print(
+            "Could not persist thesis evidence state. Identifier=",
+            identifier
+         );
+
+         return count;
+      }
+
+      // Compatibility copy for existing state readers.
+      SaveCounter(
+         "OpposingBars",
+         accountId,
+         identifier,
+         count
+      );
+
+      return count;
    }
 
    // =========================================================
@@ -190,8 +224,7 @@ private:
 
       while(
          digits<8 &&
-         MathAbs(step-NormalizeDouble(step,digits))
-            >0.00000001
+         MathAbs(step-NormalizeDouble(step,digits))>0.00000001
       )
          digits++;
 
@@ -207,18 +240,12 @@ private:
       if(!MathIsValidNumber(value))
          return minimum;
 
-      return MathMax(
-         minimum,
-         MathMin(maximum,value)
-      );
+      return MathMax(minimum,MathMin(maximum,value));
    }
 
    double MinimumStopDistance(string symbol)
    {
-      double point=SymbolInfoDouble(
-         symbol,
-         SYMBOL_POINT
-      );
+      double point=SymbolInfoDouble(symbol,SYMBOL_POINT);
 
       if(point<=0.0)
          return 0.0;
@@ -233,9 +260,10 @@ private:
          SYMBOL_TRADE_FREEZE_LEVEL
       );
 
-      return (
-         (double)MathMax(stops,freeze)+2.0
-      )*point;
+      if(stops<0) stops=0;
+      if(freeze<0) freeze=0;
+
+      return ((double)MathMax(stops,freeze)+2.0)*point;
    }
 
    // =========================================================
@@ -258,24 +286,17 @@ private:
          POSITION_IDENTIFIER
       );
 
-      string actualSymbol=PositionGetString(
-         POSITION_SYMBOL
-      );
+      string actualSymbol=PositionGetString(POSITION_SYMBOL);
 
-      return (
-         actualIdentifier==expectedIdentifier &&
-         actualSymbol==expectedSymbol
-      );
+      return actualIdentifier==expectedIdentifier &&
+             actualSymbol==expectedSymbol;
    }
 
    // =========================================================
    // TICK-SIZE PRICE NORMALIZATION
    // =========================================================
 
-   double NormalizePriceDownToTick(
-      string symbol,
-      double price
-   )
+   double NormalizePriceDownToTick(string symbol,double price)
    {
       if(price<=0.0 || !MathIsValidNumber(price))
          return 0.0;
@@ -286,37 +307,19 @@ private:
       );
 
       if(tickSize<=0.0)
-         tickSize=SymbolInfoDouble(
-            symbol,
-            SYMBOL_POINT
-         );
+         tickSize=SymbolInfoDouble(symbol,SYMBOL_POINT);
 
-      int digits=(int)SymbolInfoInteger(
-         symbol,
-         SYMBOL_DIGITS
-      );
+      int digits=(int)SymbolInfoInteger(symbol,SYMBOL_DIGITS);
 
-      if(
-         tickSize<=0.0 ||
-         digits<0 ||
-         digits>8
-      )
+      if(tickSize<=0.0 || digits<0 || digits>8)
          return 0.0;
 
-      double units=MathFloor(
-         price/tickSize+0.000000001
-      );
+      double units=MathFloor(price/tickSize+0.000000001);
 
-      return NormalizeDouble(
-         units*tickSize,
-         digits
-      );
+      return NormalizeDouble(units*tickSize,digits);
    }
 
-   double NormalizePriceUpToTick(
-      string symbol,
-      double price
-   )
+   double NormalizePriceUpToTick(string symbol,double price)
    {
       if(price<=0.0 || !MathIsValidNumber(price))
          return 0.0;
@@ -327,31 +330,16 @@ private:
       );
 
       if(tickSize<=0.0)
-         tickSize=SymbolInfoDouble(
-            symbol,
-            SYMBOL_POINT
-         );
+         tickSize=SymbolInfoDouble(symbol,SYMBOL_POINT);
 
-      int digits=(int)SymbolInfoInteger(
-         symbol,
-         SYMBOL_DIGITS
-      );
+      int digits=(int)SymbolInfoInteger(symbol,SYMBOL_DIGITS);
 
-      if(
-         tickSize<=0.0 ||
-         digits<0 ||
-         digits>8
-      )
+      if(tickSize<=0.0 || digits<0 || digits>8)
          return 0.0;
 
-      double units=MathCeil(
-         price/tickSize-0.000000001
-      );
+      double units=MathCeil(price/tickSize-0.000000001);
 
-      return NormalizeDouble(
-         units*tickSize,
-         digits
-      );
+      return NormalizeDouble(units*tickSize,digits);
    }
 
    double NormalizeStopPrice(
@@ -360,12 +348,13 @@ private:
       double price
    )
    {
-      // A BUY stop is below market; round down.
-      // A SELL stop is above market; round up.
       if(direction==POSITION_TYPE_BUY)
          return NormalizePriceDownToTick(symbol,price);
 
-      return NormalizePriceUpToTick(symbol,price);
+      if(direction==POSITION_TYPE_SELL)
+         return NormalizePriceUpToTick(symbol,price);
+
+      return 0.0;
    }
 
    double NormalizeTargetPrice(
@@ -374,12 +363,13 @@ private:
       double price
    )
    {
-      // A BUY target is above market; round up.
-      // A SELL target is below market; round down.
       if(direction==POSITION_TYPE_BUY)
          return NormalizePriceUpToTick(symbol,price);
 
-      return NormalizePriceDownToTick(symbol,price);
+      if(direction==POSITION_TYPE_SELL)
+         return NormalizePriceDownToTick(symbol,price);
+
+      return 0.0;
    }
 
    // =========================================================
@@ -425,11 +415,8 @@ private:
             if(actualSL<requestedSL-point)
                return false;
          }
-         else
-         {
-            if(actualSL>requestedSL+point)
-               return false;
-         }
+         else if(actualSL>requestedSL+point)
+            return false;
       }
 
       if(checkTP)
@@ -442,11 +429,8 @@ private:
             if(actualTP<requestedTP-point)
                return false;
          }
-         else
-         {
-            if(actualTP>requestedTP+point)
-               return false;
-         }
+         else if(actualTP>requestedTP+point)
+            return false;
       }
 
       return true;
@@ -467,15 +451,9 @@ private:
       double currentTP
    )
    {
-      double point=SymbolInfoDouble(
-         symbol,
-         SYMBOL_POINT
-      );
+      double point=SymbolInfoDouble(symbol,SYMBOL_POINT);
 
-      int digits=(int)SymbolInfoInteger(
-         symbol,
-         SYMBOL_DIGITS
-      );
+      int digits=(int)SymbolInfoInteger(symbol,SYMBOL_DIGITS);
 
       if(
          !MathIsValidNumber(candidate) ||
@@ -486,45 +464,25 @@ private:
       )
          return false;
 
-      // Refresh broker position immediately before modification.
-      if(!IsExpectedPosition(
-         ticket,
-         expectedIdentifier,
-         symbol
-      ))
+      if(!IsExpectedPosition(ticket,expectedIdentifier,symbol))
          return false;
 
-      // Never use stale SL/TP arguments for the broker request.
-      double actualSL=PositionGetDouble(POSITION_SL);
-      double actualTP=PositionGetDouble(POSITION_TP);
+      currentSL=PositionGetDouble(POSITION_SL);
+      currentTP=PositionGetDouble(POSITION_TP);
 
-      currentSL=actualSL;
-      currentTP=actualTP;
-
-      candidate=NormalizeStopPrice(
-         symbol,
-         direction,
-         candidate
-      );
+      candidate=NormalizeStopPrice(symbol,direction,candidate);
 
       if(candidate<=0.0)
          return false;
 
-      // Never loosen an existing protective stop.
       if(IsBuy(direction))
       {
-         if(
-            currentSL>0.0 &&
-            candidate<=currentSL+point*0.5
-         )
+         if(currentSL>0.0 && candidate<=currentSL+point*0.5)
             return false;
       }
       else
       {
-         if(
-            currentSL>0.0 &&
-            candidate>=currentSL-point*0.5
-         )
+         if(currentSL>0.0 && candidate>=currentSL-point*0.5)
             return false;
       }
 
@@ -537,45 +495,42 @@ private:
 
       if(IsBuy(direction))
       {
-         if(
-            candidate>=tick.bid ||
-            tick.bid-candidate<minimumDistance
-         )
+         if(candidate>=tick.bid ||
+            tick.bid-candidate<minimumDistance)
             return false;
       }
       else
       {
-         if(
-            candidate<=tick.ask ||
-            candidate-tick.ask<minimumDistance
-         )
+         if(candidate<=tick.ask ||
+            candidate-tick.ask<minimumDistance)
             return false;
       }
 
-      // Check identity once more before sending the request.
-      if(!IsExpectedPosition(
-         ticket,
-         expectedIdentifier,
-         symbol
-      ))
+      if(!IsExpectedPosition(ticket,expectedIdentifier,symbol))
          return false;
 
-      // Refresh the broker's current TP immediately before request.
-      actualTP=PositionGetDouble(POSITION_TP);
+      // Refresh both broker values immediately before request.
+      currentSL=PositionGetDouble(POSITION_SL);
+      currentTP=PositionGetDouble(POSITION_TP);
 
-      if(!trade.PositionModify(
-         ticket,
-         candidate,
-         actualTP
-      ))
+      // Recheck against the latest stop to avoid loosening it.
+      if(IsBuy(direction))
+      {
+         if(currentSL>0.0 && candidate<=currentSL+point*0.5)
+            return false;
+      }
+      else
+      {
+         if(currentSL>0.0 && candidate>=currentSL-point*0.5)
+            return false;
+      }
+
+      if(!trade.PositionModify(ticket,candidate,currentTP))
       {
          Print(
-            "Stop modification rejected. Ticket=",
-            ticket,
-            " Retcode=",
-            trade.ResultRetcode(),
-            " ",
-            trade.ResultRetcodeDescription()
+            "Stop modification rejected. Ticket=",ticket,
+            " Retcode=",trade.ResultRetcode(),
+            " ",trade.ResultRetcodeDescription()
          );
 
          return false;
@@ -587,7 +542,7 @@ private:
          symbol,
          direction,
          candidate,
-         actualTP,
+         currentTP,
          true,
          false
       ))
@@ -601,10 +556,8 @@ private:
       }
 
       Print(
-         "Protective stop confirmed. Ticket=",
-         ticket,
-         " SL=",
-         DoubleToString(candidate,digits)
+         "Protective stop confirmed. Ticket=",ticket,
+         " SL=",DoubleToString(candidate,digits)
       );
 
       return true;
@@ -614,9 +567,7 @@ private:
    // ORIGINAL ENTRY RISK
    // =========================================================
 
-   double InitialRisk(
-      SOriginalEntryContext &context
-   )
+   double InitialRisk(SOriginalEntryContext &context)
    {
       if(
          !context.valid ||
@@ -625,9 +576,7 @@ private:
       )
          return 0.0;
 
-      return MathAbs(
-         context.entryPrice-context.initialStopLoss
-      );
+      return MathAbs(context.entryPrice-context.initialStopLoss);
    }
 
    double FavorableDistance(
@@ -719,24 +668,20 @@ private:
       }
 
       peakPrice=savedPeak;
-
       bool improved=false;
 
-      if(direction==POSITION_TYPE_BUY)
+      if(direction==POSITION_TYPE_BUY && currentPrice>peakPrice)
       {
-         if(currentPrice>peakPrice)
-         {
-            peakPrice=currentPrice;
-            improved=true;
-         }
+         peakPrice=currentPrice;
+         improved=true;
       }
-      else if(direction==POSITION_TYPE_SELL)
+      else if(
+         direction==POSITION_TYPE_SELL &&
+         currentPrice<peakPrice
+      )
       {
-         if(currentPrice<peakPrice)
-         {
-            peakPrice=currentPrice;
-            improved=true;
-         }
+         peakPrice=currentPrice;
+         improved=true;
       }
 
       if(improved)
@@ -762,8 +707,7 @@ private:
    )
    {
       double momentum=market.NormalizedMomentum(state);
-
-      return IsBuy(direction) ? momentum : -momentum;
+      return IsBuy(direction)?momentum:-momentum;
    }
 
    double PositionHealthScore(
@@ -776,57 +720,36 @@ private:
 
       double score=50.0;
 
-      double momentum=DirectionalMomentum(
-         state,
-         direction
-      );
+      double momentum=DirectionalMomentum(state,direction);
 
       score+=ClampValue(momentum,-1.0,1.0)*18.0;
 
       if(IsBuy(direction))
       {
-         if(state.trendM5>0)
-            score+=6.0;
-         else if(state.trendM5<0)
-            score-=6.0;
+         if(state.trendM5>0) score+=6.0;
+         else if(state.trendM5<0) score-=6.0;
 
-         if(state.trendM15>0)
-            score+=7.0;
-         else if(state.trendM15<0)
-            score-=7.0;
+         if(state.trendM15>0) score+=7.0;
+         else if(state.trendM15<0) score-=7.0;
 
-         score+=(
-            state.bullishPressure-
-            state.bearishPressure
-         )*0.10;
+         score+=(state.bullishPressure-state.bearishPressure)*0.10;
       }
       else
       {
-         if(state.trendM5<0)
-            score+=6.0;
-         else if(state.trendM5>0)
-            score-=6.0;
+         if(state.trendM5<0) score+=6.0;
+         else if(state.trendM5>0) score-=6.0;
 
-         if(state.trendM15<0)
-            score+=7.0;
-         else if(state.trendM15>0)
-            score-=7.0;
+         if(state.trendM15<0) score+=7.0;
+         else if(state.trendM15>0) score-=7.0;
 
-         score+=(
-            state.bearishPressure-
-            state.bullishPressure
-         )*0.10;
+         score+=(state.bearishPressure-state.bullishPressure)*0.10;
       }
 
       score+=(state.movementWeight-50.0)*0.12;
       score+=(state.structureScore-50.0)*0.10;
       score-=state.reversalRisk*0.18;
 
-      double quality=ClampValue(
-         state.dataQualityScore,
-         0.0,
-         100.0
-      );
+      double quality=ClampValue(state.dataQualityScore,0.0,100.0);
 
       score=50.0+(score-50.0)*(quality/100.0);
 
@@ -844,22 +767,12 @@ private:
       if(!state.dataValid || state.atr<=0.0)
          return false;
 
-      double momentum=DirectionalMomentum(
-         state,
-         direction
-      );
+      double momentum=DirectionalMomentum(state,direction);
 
-      if(momentum<0.60)
-         return false;
-
-      if(state.alignedTimeframes<2)
-         return false;
-
-      if(state.reversalRisk>55.0)
-         return false;
-
-      if(state.dataQualityScore<45.0)
-         return false;
+      if(momentum<0.60) return false;
+      if(state.alignedTimeframes<2) return false;
+      if(state.reversalRisk>55.0) return false;
+      if(state.dataQualityScore<45.0) return false;
 
       if(
          state.phase==GOLD_PHASE_EXHAUSTION ||
@@ -878,10 +791,7 @@ private:
       if(!state.dataValid || state.atr<=0.0)
          return false;
 
-      double momentum=DirectionalMomentum(
-         state,
-         direction
-      );
+      double momentum=DirectionalMomentum(state,direction);
 
       if(momentum>-0.65)
          return false;
@@ -890,15 +800,11 @@ private:
 
       if(IsBuy(direction))
       {
-         oppositeTrend=
-            state.trendM5<0 &&
-            state.trendM15<0;
+         oppositeTrend=state.trendM5<0 && state.trendM15<0;
       }
       else
       {
-         oppositeTrend=
-            state.trendM5>0 &&
-            state.trendM15>0;
+         oppositeTrend=state.trendM5>0 && state.trendM15>0;
       }
 
       bool pressureOpposite=false;
@@ -906,96 +812,29 @@ private:
       if(IsBuy(direction))
       {
          pressureOpposite=
-            state.bearishPressure>
-            state.bullishPressure;
+            state.bearishPressure>state.bullishPressure;
       }
       else
       {
          pressureOpposite=
-            state.bullishPressure>
-            state.bearishPressure;
+            state.bullishPressure>state.bearishPressure;
       }
 
-      return (
-         oppositeTrend &&
-         pressureOpposite &&
-         state.reversalRisk>=45.0 &&
-         state.dataQualityScore>=45.0
-      );
-   }
-
-   // =========================================================
-   // THESIS PERSISTENCE
-   // =========================================================
-
-   int UpdateOpposingEvidence(
-      SMarketState &state,
-      ENUM_POSITION_TYPE direction,
-      string symbol,
-      long accountId,
-      ulong identifier
-   )
-   {
-      if(!NewClosedBar(
-         "ThesisBar",
-         symbol,
-         accountId,
-         identifier
-      ))
-      {
-         return LoadCounter(
-            "OpposingBars",
-            accountId,
-            identifier
-         );
-      }
-
-      int count=LoadCounter(
-         "OpposingBars",
-         accountId,
-         identifier
-      );
-
-      if(StrongOppositeEvidence(state,direction))
-         count++;
-      else
-         count=0;
-
-      count=(int)MathMin(count,20);
-
-      SaveCounter(
-         "OpposingBars",
-         accountId,
-         identifier,
-         count
-      );
-
-      return count;
+      return oppositeTrend &&
+             pressureOpposite &&
+             state.reversalRisk>=45.0 &&
+             state.dataQualityScore>=45.0;
    }
 
    // =========================================================
    // VOLUME HELPERS
    // =========================================================
 
-   double PartialVolume(
-      string symbol,
-      double currentVolume
-   )
+   double PartialVolume(string symbol,double currentVolume)
    {
-      double minimum=SymbolInfoDouble(
-         symbol,
-         SYMBOL_VOLUME_MIN
-      );
-
-      double maximum=SymbolInfoDouble(
-         symbol,
-         SYMBOL_VOLUME_MAX
-      );
-
-      double step=SymbolInfoDouble(
-         symbol,
-         SYMBOL_VOLUME_STEP
-      );
+      double minimum=SymbolInfoDouble(symbol,SYMBOL_VOLUME_MIN);
+      double maximum=SymbolInfoDouble(symbol,SYMBOL_VOLUME_MAX);
+      double step=SymbolInfoDouble(symbol,SYMBOL_VOLUME_STEP);
 
       if(
          minimum<=0.0 ||
@@ -1015,25 +854,19 @@ private:
          requested/step+0.00000001
       )*step;
 
-      volume=NormalizeDouble(
-         volume,
-         VolumePrecision(step)
-      );
+      volume=NormalizeDouble(volume,VolumePrecision(step));
 
       if(volume<minimum || volume>maximum)
          return 0.0;
 
-      if(
-         currentVolume-volume<
-         minimum-0.00000001
-      )
+      if(currentVolume-volume<minimum-0.00000001)
          return 0.0;
 
       return volume;
    }
 
    // =========================================================
-   // PARTIAL PROFIT
+   // PARTIAL PROFIT - ONE ATTEMPT PER POSITION
    // =========================================================
 
    void TryPartialProfit(
@@ -1052,52 +885,32 @@ private:
       )
          return;
 
-      if(!state.dataValid)
+      if(!state.dataValid || !StrongContinuation(state,direction))
          return;
 
-      if(!StrongContinuation(state,direction))
+      // Either marker permanently prevents another automatic attempt.
+      if(
+         StateDone("PartialDone",accountId,identifier) ||
+         StateDone("PartialAttempted",accountId,identifier)
+      )
          return;
 
-      if(StateDone(
-         "PartialDone",
-         accountId,
-         identifier
-      ))
+      if(!IsExpectedPosition(ticket,identifier,symbol))
          return;
 
-      if(!IsExpectedPosition(
-         ticket,
-         identifier,
-         symbol
-      ))
-         return;
+      double currentVolume=PositionGetDouble(POSITION_VOLUME);
 
-      double currentVolume=PositionGetDouble(
-         POSITION_VOLUME
-      );
-
-      double closeVolume=PartialVolume(
-         symbol,
-         currentVolume
-      );
+      double closeVolume=PartialVolume(symbol,currentVolume);
 
       if(closeVolume<=0.0)
          return;
 
-      double step=SymbolInfoDouble(
-         symbol,
-         SYMBOL_VOLUME_STEP
-      );
-
-      double minimum=SymbolInfoDouble(
-         symbol,
-         SYMBOL_VOLUME_MIN
-      );
+      double step=SymbolInfoDouble(symbol,SYMBOL_VOLUME_STEP);
+      double minimum=SymbolInfoDouble(symbol,SYMBOL_VOLUME_MIN);
 
       if(step<=0.0 || minimum<=0.0)
          return;
 
-      // Capture the exact position identity and volume before request.
       ulong beforeIdentifier=(ulong)PositionGetInteger(
          POSITION_IDENTIFIER
       );
@@ -1105,18 +918,24 @@ private:
       if(beforeIdentifier!=identifier)
          return;
 
-      if(!trade.PositionClosePartial(
-         ticket,
-         closeVolume
-      ))
+      // Persist the attempt BEFORE sending the broker request.
+      if(!SaveState("PartialAttempted",accountId,identifier))
       {
          Print(
-            "Partial close rejected. Ticket=",
-            ticket,
-            " Retcode=",
-            trade.ResultRetcode(),
-            " ",
-            trade.ResultRetcodeDescription()
+            "Partial close skipped: attempt marker could not be saved. ",
+            "Identifier=",identifier
+         );
+
+         return;
+      }
+
+      if(!trade.PositionClosePartial(ticket,closeVolume))
+      {
+         Print(
+            "Partial close request rejected or uncertain. ",
+            "Manual review may be required. Ticket=",ticket,
+            " Retcode=",trade.ResultRetcode(),
+            " ",trade.ResultRetcodeDescription()
          );
 
          return;
@@ -1130,22 +949,19 @@ private:
       )
       {
          Print(
-            "Partial close request did not receive a completed retcode. Ticket=",
-            ticket,
-            " Retcode=",
-            retcode
+            "Partial close result uncertain. Attempt lock retained. ",
+            "Ticket=",ticket,
+            " Retcode=",retcode
          );
 
          return;
       }
 
-      // A missing ticket is ambiguous; do not assume success.
       if(!PositionSelectByTicket(ticket))
       {
          Print(
-            "Partial close result ambiguous: original ticket is no longer selectable. ",
-            "Identifier=",
-            identifier
+            "Partial close outcome ambiguous: ticket no longer selectable. ",
+            "Attempt lock retained. Identifier=",identifier
          );
 
          return;
@@ -1155,68 +971,47 @@ private:
          POSITION_IDENTIFIER
       );
 
-      string afterSymbol=PositionGetString(
-         POSITION_SYMBOL
-      );
+      string afterSymbol=PositionGetString(POSITION_SYMBOL);
 
-      if(
-         afterIdentifier!=identifier ||
-         afterSymbol!=symbol
-      )
+      if(afterIdentifier!=identifier || afterSymbol!=symbol)
       {
          Print(
-            "Partial close verification failed: position identity changed. Ticket=",
-            ticket
+            "Partial close identity verification failed. ",
+            "Attempt lock retained. Ticket=",ticket
          );
 
          return;
       }
 
-      double remaining=PositionGetDouble(
-         POSITION_VOLUME
-      );
-
+      double remaining=PositionGetDouble(POSITION_VOLUME);
       double actualClosed=currentVolume-remaining;
 
-      double tolerance=MathMax(
-         step*0.51,
-         0.00000001
-      );
+      double tolerance=MathMax(step*0.51,0.00000001);
 
-      bool correctReduction=(
+      bool correctReduction=
          actualClosed>0.0 &&
-         MathAbs(actualClosed-closeVolume)<=tolerance
-      );
+         MathAbs(actualClosed-closeVolume)<=tolerance;
 
-      bool validRemaining=(
-         remaining>=minimum-0.00000001
-      );
+      bool validRemaining=
+         remaining>=minimum-0.00000001;
 
       if(correctReduction && validRemaining)
       {
-         if(!SaveState(
-            "PartialDone",
-            accountId,
-            identifier
-         ))
+         if(!SaveState("PartialDone",accountId,identifier))
          {
             Print(
-               "Partial close executed but completion state could not be saved. ",
-               "Identifier=",
-               identifier
+               "Partial close executed, but completion marker failed. ",
+               "Attempt lock remains active. Identifier=",identifier
             );
          }
 
          Print(
-            "Partial close confirmed. Ticket=",
-            ticket,
-            " Closed volume=",
-            DoubleToString(
+            "Partial close confirmed. Ticket=",ticket,
+            " Closed=",DoubleToString(
                actualClosed,
                VolumePrecision(step)
             ),
-            " Remaining=",
-            DoubleToString(
+            " Remaining=",DoubleToString(
                remaining,
                VolumePrecision(step)
             )
@@ -1225,20 +1020,26 @@ private:
       else
       {
          Print(
-            "Partial close volume verification failed. Ticket=",
-            ticket,
-            " Requested=",
-            DoubleToString(closeVolume,VolumePrecision(step)),
-            " Actual reduction=",
-            DoubleToString(actualClosed,VolumePrecision(step)),
-            " Remaining=",
-            DoubleToString(remaining,VolumePrecision(step))
+            "Partial close volume verification failed. ",
+            "Attempt lock retained. Ticket=",ticket,
+            " Requested=",DoubleToString(
+               closeVolume,
+               VolumePrecision(step)
+            ),
+            " Actual reduction=",DoubleToString(
+               actualClosed,
+               VolumePrecision(step)
+            ),
+            " Remaining=",DoubleToString(
+               remaining,
+               VolumePrecision(step)
+            )
          );
       }
    }
 
    // =========================================================
-   // TARGET EXTENSION
+   // TARGET EXTENSION - ONE ATTEMPT PER POSITION
    // =========================================================
 
    void TryExtendTarget(
@@ -1258,18 +1059,13 @@ private:
       if(!StrongContinuation(state,direction))
          return;
 
-      if(StateDone(
-         "TargetExtended",
-         accountId,
-         identifier
-      ))
+      if(
+         StateDone("TargetExtended",accountId,identifier) ||
+         StateDone("TargetExtensionAttempted",accountId,identifier)
+      )
          return;
 
-      if(!IsExpectedPosition(
-         ticket,
-         identifier,
-         symbol
-      ))
+      if(!IsExpectedPosition(ticket,identifier,symbol))
          return;
 
       double currentTP=PositionGetDouble(POSITION_TP);
@@ -1278,15 +1074,9 @@ private:
       if(currentTP<=0.0)
          return;
 
-      double point=SymbolInfoDouble(
-         symbol,
-         SYMBOL_POINT
-      );
+      double point=SymbolInfoDouble(symbol,SYMBOL_POINT);
 
-      int digits=(int)SymbolInfoInteger(
-         symbol,
-         SYMBOL_DIGITS
-      );
+      int digits=(int)SymbolInfoInteger(symbol,SYMBOL_DIGITS);
 
       if(point<=0.0 || digits<0 || digits>8)
          return;
@@ -1297,11 +1087,7 @@ private:
          ? currentTP+extension
          : currentTP-extension;
 
-      candidate=NormalizeTargetPrice(
-         symbol,
-         direction,
-         candidate
-      );
+      candidate=NormalizeTargetPrice(symbol,direction,candidate);
 
       if(candidate<=0.0)
          return;
@@ -1330,12 +1116,7 @@ private:
             return;
       }
 
-      // Refresh identity and both broker values before modification.
-      if(!IsExpectedPosition(
-         ticket,
-         identifier,
-         symbol
-      ))
+      if(!IsExpectedPosition(ticket,identifier,symbol))
          return;
 
       currentSL=PositionGetDouble(POSITION_SL);
@@ -1344,31 +1125,36 @@ private:
       if(currentTP<=0.0)
          return;
 
-      // Recheck extension direction against the latest TP.
       if(IsBuy(direction))
       {
          if(candidate<=currentTP+point*0.5)
             return;
       }
-      else
-      {
-         if(candidate>=currentTP-point*0.5)
-            return;
-      }
+      else if(candidate>=currentTP-point*0.5)
+         return;
 
-      if(!trade.PositionModify(
-         ticket,
-         currentSL,
-         candidate
+      // Persist the attempt BEFORE sending the broker request.
+      if(!SaveState(
+         "TargetExtensionAttempted",
+         accountId,
+         identifier
       ))
       {
          Print(
-            "TP extension rejected. Ticket=",
-            ticket,
-            " Retcode=",
-            trade.ResultRetcode(),
-            " ",
-            trade.ResultRetcodeDescription()
+            "Target extension skipped: attempt marker could not be saved. ",
+            "Identifier=",identifier
+         );
+
+         return;
+      }
+
+      if(!trade.PositionModify(ticket,currentSL,candidate))
+      {
+         Print(
+            "TP extension rejected or uncertain. Attempt lock retained. ",
+            "Ticket=",ticket,
+            " Retcode=",trade.ResultRetcode(),
+            " ",trade.ResultRetcodeDescription()
          );
 
          return;
@@ -1386,24 +1172,24 @@ private:
       ))
       {
          Print(
-            "TP extension not broker-confirmed. Ticket=",
-            ticket
+            "TP extension not broker-confirmed. Attempt lock retained. ",
+            "Ticket=",ticket
          );
 
          return;
       }
 
-      SaveState(
-         "TargetExtended",
-         accountId,
-         identifier
-      );
+      if(!SaveState("TargetExtended",accountId,identifier))
+      {
+         Print(
+            "TP extension confirmed but completion marker failed. ",
+            "Attempt lock remains active. Identifier=",identifier
+         );
+      }
 
       Print(
-         "Continuation target extension confirmed. Ticket=",
-         ticket,
-         " New TP=",
-         DoubleToString(candidate,digits)
+         "Continuation target extension confirmed. Ticket=",ticket,
+         " New TP=",DoubleToString(candidate,digits)
       );
    }
 
@@ -1426,11 +1212,7 @@ private:
       SMarketState &state
    )
    {
-      if(
-         initialRisk<=0.0 ||
-         entryPrice<=0.0 ||
-         currentPrice<=0.0
-      )
+      if(initialRisk<=0.0 || entryPrice<=0.0 || currentPrice<=0.0)
          return;
 
       double peakPrice=0.0;
@@ -1518,10 +1300,7 @@ private:
       SMarketState &state
    )
    {
-      if(
-         snapshot.openPrice<=0.0 ||
-         snapshot.currentPrice<=0.0
-      )
+      if(snapshot.openPrice<=0.0 || snapshot.currentPrice<=0.0)
          return;
 
       double atr=state.atr;
@@ -1581,15 +1360,8 @@ private:
          );
       }
 
-      double point=SymbolInfoDouble(
-         symbol,
-         SYMBOL_POINT
-      );
-
-      int digits=(int)SymbolInfoInteger(
-         symbol,
-         SYMBOL_DIGITS
-      );
+      double point=SymbolInfoDouble(symbol,SYMBOL_POINT);
+      int digits=(int)SymbolInfoInteger(symbol,SYMBOL_DIGITS);
 
       if(point<=0.0 || digits<0 || digits>8)
          return;
@@ -1618,14 +1390,13 @@ private:
       );
 
       Print(
-         "Fallback position protection evaluated. Ticket=",
-         snapshot.ticket,
-         " Original entry context unavailable; no R-based action taken."
+         "Fallback protection evaluated. Ticket=",snapshot.ticket,
+         ". Original entry context unavailable; no R-based action taken."
       );
    }
 
    // =========================================================
-   // PERSISTENT THESIS INVALIDATION
+   // THESIS INVALIDATION - ONE ATTEMPT PER POSITION
    // =========================================================
 
    bool CloseInvalidatedPosition(
@@ -1641,17 +1412,13 @@ private:
       if(opposingBars<3)
          return false;
 
-      if(!StrongOppositeEvidence(
-         state,
-         snapshot.direction
-      ))
+      if(!StrongOppositeEvidence(state,snapshot.direction))
          return false;
 
-      if(StateDone(
-         "ThesisExit",
-         accountId,
-         identifier
-      ))
+      if(
+         StateDone("ThesisExit",accountId,identifier) ||
+         StateDone("ThesisExitAttempted",accountId,identifier)
+      )
          return false;
 
       if(!IsExpectedPosition(
@@ -1664,9 +1431,19 @@ private:
       if(snapshot.floatingProfit>=0.0)
       {
          Print(
-            "Persistent thesis deterioration detected on profitable position. ",
-            "Protective stop management takes priority. Ticket=",
-            ticket
+            "Thesis deterioration detected on profitable position. ",
+            "Protective stop management takes priority. Ticket=",ticket
+         );
+
+         return false;
+      }
+
+      // Persist the attempt BEFORE sending the close request.
+      if(!SaveState("ThesisExitAttempted",accountId,identifier))
+      {
+         Print(
+            "Thesis exit skipped: attempt marker could not be saved. ",
+            "Identifier=",identifier
          );
 
          return false;
@@ -1675,12 +1452,10 @@ private:
       if(!trade.PositionClose(ticket))
       {
          Print(
-            "Thesis exit rejected. Ticket=",
-            ticket,
-            " Retcode=",
-            trade.ResultRetcode(),
-            " ",
-            trade.ResultRetcodeDescription()
+            "Thesis exit rejected or uncertain. Attempt lock retained. ",
+            "Ticket=",ticket,
+            " Retcode=",trade.ResultRetcode(),
+            " ",trade.ResultRetcodeDescription()
          );
 
          return false;
@@ -1694,17 +1469,14 @@ private:
       )
       {
          Print(
-            "Thesis exit did not receive a completed retcode. Ticket=",
-            ticket,
-            " Retcode=",
-            retcode
+            "Thesis exit result uncertain. Attempt lock retained. ",
+            "Ticket=",ticket,
+            " Retcode=",retcode
          );
 
          return false;
       }
 
-      // Do not rely only on the old ticket. Search for the same
-      // position identifier in case the broker changed its ticket.
       ulong remainingTicket=tracker.FindTicketByIdentifier(
          identifier,
          snapshot.symbol,
@@ -1713,28 +1485,26 @@ private:
 
       if(remainingTicket==0)
       {
-         SaveState(
-            "ThesisExit",
-            accountId,
-            identifier
-         );
+         if(!SaveState("ThesisExit",accountId,identifier))
+         {
+            Print(
+               "Thesis close confirmed, but completion marker failed. ",
+               "Attempt lock remains active. Identifier=",identifier
+            );
+         }
 
          Print(
-            "Persistent thesis invalidation close confirmed. Ticket=",
-            ticket,
-            " Opposing closed candles=",
-            opposingBars
+            "Thesis invalidation close confirmed. Ticket=",ticket,
+            " Opposing closed candles=",opposingBars
          );
 
          return true;
       }
 
       Print(
-         "Thesis exit not confirmed. Original position identifier remains open. ",
-         "Identifier=",
-         identifier,
-         " Current ticket=",
-         remainingTicket
+         "Thesis exit not confirmed. Position identifier remains open. ",
+         "Attempt lock retained. Identifier=",identifier,
+         " Current ticket=",remainingTicket
       );
 
       return false;
@@ -1762,10 +1532,7 @@ private:
       if(distance<=0.0)
          return 0.0;
 
-      double health=PositionHealthScore(
-         state,
-         direction
-      );
+      double health=PositionHealthScore(state,direction);
 
       if(
          health>=72.0 &&
@@ -1788,10 +1555,7 @@ private:
          distance*=0.85;
       }
 
-      return MathMax(
-         MinimumStopDistance(symbol),
-         distance
-      );
+      return MathMax(MinimumStopDistance(symbol),distance);
    }
 
    // =========================================================
@@ -1809,12 +1573,7 @@ private:
    {
       SManagedPositionSnapshot snapshot;
 
-      if(!tracker.ReadSnapshot(
-         ticket,
-         symbol,
-         magic,
-         snapshot
-      ))
+      if(!tracker.ReadSnapshot(ticket,symbol,magic,snapshot))
          return;
 
       if(!snapshot.valid || snapshot.identifier==0)
@@ -1841,24 +1600,17 @@ private:
          if(hasContext)
          {
             Print(
-               "Position entry context recovered. Ticket=",
-               ticket,
-               " Identifier=",
-               snapshot.identifier,
-               " History recovered=",
-               context.historyRecovered,
-               " Signal context available=",
-               context.signalContextAvailable
+               "Position entry context recovered. Ticket=",ticket,
+               " Identifier=",snapshot.identifier,
+               " History recovered=",context.historyRecovered,
+               " Signal context available=",context.signalContextAvailable
             );
          }
       }
 
       if(
          hasContext &&
-         !ContextMatchesPosition(
-            context,
-            snapshot.direction
-         )
+         !ContextMatchesPosition(context,snapshot.direction)
       )
       {
          hasContext=false;
@@ -1927,8 +1679,7 @@ private:
       ))
       {
          Print(
-            "Could not persist peak price. Ticket=",
-            ticket
+            "Could not persist peak price. Ticket=",ticket
          );
       }
 
@@ -1953,27 +1704,19 @@ private:
       // POSITION HEALTH
       // ------------------------------------------------------
 
-      double health=0.0;
-
       if(state.dataValid)
       {
-         health=PositionHealthScore(
+         double health=PositionHealthScore(
             state,
             snapshot.direction
          );
 
          Print(
-            "Position intelligence. Ticket=",
-            ticket,
-            " Health=",
-            DoubleToString(health,1),
-            "/100",
-            " R=",
-            DoubleToString(rMultiple,2),
-            " Opposing bars=",
-            opposingBars,
-            " Market phase=",
-            (int)state.phase
+            "Position intelligence. Ticket=",ticket,
+            " Health=",DoubleToString(health,1),"/100",
+            " R=",DoubleToString(rMultiple,2),
+            " Opposing bars=",opposingBars,
+            " Market phase=",(int)state.phase
          );
       }
 
@@ -2098,15 +1841,8 @@ private:
       double currentSL=PositionGetDouble(POSITION_SL);
       double currentTP=PositionGetDouble(POSITION_TP);
 
-      double point=SymbolInfoDouble(
-         symbol,
-         SYMBOL_POINT
-      );
-
-      int digits=(int)SymbolInfoInteger(
-         symbol,
-         SYMBOL_DIGITS
-      );
+      double point=SymbolInfoDouble(symbol,SYMBOL_POINT);
+      int digits=(int)SymbolInfoInteger(symbol,SYMBOL_DIGITS);
 
       if(point<=0.0 || digits<0 || digits>8)
          return;
@@ -2155,10 +1891,7 @@ private:
       long accountId
    )
    {
-      if(
-         symbol=="" ||
-         accountId<=0
-      )
+      if(symbol=="" || accountId<=0)
          return;
 
       SMarketState state;
@@ -2174,8 +1907,7 @@ private:
          state.dataValid=false;
 
          Print(
-            "Market analysis unavailable for ",
-            symbol,
+            "Market analysis unavailable for ",symbol,
             ". Context-based and fallback protection will continue "
             "where their required data is available."
          );
@@ -2197,11 +1929,7 @@ private:
          if(ticket==0)
             continue;
 
-         if(tracker.IsManagedPosition(
-            ticket,
-            symbol,
-            magic
-         ))
+         if(tracker.IsManagedPosition(ticket,symbol,magic))
          {
             tickets[used]=ticket;
             used++;
@@ -2234,12 +1962,7 @@ public:
       CSignalEngine &signalEngine
    )
    {
-      ManageAll(
-         trade,
-         symbol,
-         magic,
-         accountId
-      );
+      ManageAll(trade,symbol,magic,accountId);
    }
 
    // Compatibility interface for existing callers.
@@ -2251,13 +1974,7 @@ public:
    )
    {
       long login=AccountInfoInteger(ACCOUNT_LOGIN);
-
-      ManageAll(
-         trade,
-         symbol,
-         magic,
-         login
-      );
+      ManageAll(trade,symbol,magic,login);
    }
 };
 
