@@ -7,6 +7,13 @@
 // ============================================================
 // MT5 broker state is authoritative.
 // This class never opens, modifies or closes trades.
+//
+// Responsibilities:
+// - Identify EA-owned broker positions.
+// - Track positions independently by stable identifier.
+// - Capture validated broker-confirmed snapshots.
+// - Provide reliable data to post-entry intelligence.
+// - Never manufacture missing broker values.
 // ============================================================
 
 struct SManagedPositionSnapshot
@@ -43,6 +50,36 @@ class CPositionTracker
 {
 private:
 
+   bool ValidNumber(double value)
+   {
+      return MathIsValidNumber(value);
+   }
+
+   bool ValidPositive(double value)
+   {
+      return (
+         ValidNumber(value) &&
+         value > 0.0
+      );
+   }
+
+   bool ValidNonNegative(double value)
+   {
+      return (
+         ValidNumber(value) &&
+         value >= 0.0
+      );
+   }
+
+   bool ValidDirection(ENUM_POSITION_TYPE direction)
+   {
+      return (
+         direction == POSITION_TYPE_BUY ||
+         direction == POSITION_TYPE_SELL
+      );
+   }
+
+   // Always reselect the ticket before reading broker properties.
    bool Matches(
       ulong ticket,
       string symbol,
@@ -97,11 +134,17 @@ public:
    // Count broker-confirmed positions.
    int Count(string symbol, long magic)
    {
+      if(symbol == "")
+         return 0;
+
       int count = 0;
 
       for(int i = PositionsTotal() - 1; i >= 0; i--)
       {
          ulong ticket = PositionGetTicket(i);
+
+         if(ticket == 0)
+            continue;
 
          if(Matches(ticket, symbol, magic))
             count++;
@@ -117,7 +160,7 @@ public:
       int requestedIndex
    )
    {
-      if(requestedIndex < 0)
+      if(symbol == "" || requestedIndex < 0)
          return 0;
 
       int currentIndex = 0;
@@ -125,6 +168,9 @@ public:
       for(int i = PositionsTotal() - 1; i >= 0; i--)
       {
          ulong ticket = PositionGetTicket(i);
+
+         if(ticket == 0)
+            continue;
 
          if(!Matches(ticket, symbol, magic))
             continue;
@@ -154,9 +200,10 @@ public:
       if(ticket == 0 || !PositionSelectByTicket(ticket))
          return 0;
 
-      return (ulong)PositionGetInteger(
-         POSITION_IDENTIFIER
-      );
+      ulong identifier =
+         (ulong)PositionGetInteger(POSITION_IDENTIFIER);
+
+      return identifier;
    }
 
    // Find a position using its stable identifier.
@@ -166,20 +213,21 @@ public:
       long magic
    )
    {
-      if(identifier == 0)
+      if(identifier == 0 || symbol == "")
          return 0;
 
       for(int i = PositionsTotal() - 1; i >= 0; i--)
       {
          ulong ticket = PositionGetTicket(i);
 
+         if(ticket == 0)
+            continue;
+
          if(!Matches(ticket, symbol, magic))
             continue;
 
          ulong currentIdentifier =
-            (ulong)PositionGetInteger(
-               POSITION_IDENTIFIER
-            );
+            (ulong)PositionGetInteger(POSITION_IDENTIFIER);
 
          if(currentIdentifier == identifier)
             return ticket;
@@ -198,7 +246,13 @@ public:
       if(!Matches(ticket, symbol, magic))
          return 0.0;
 
-      return PositionGetDouble(POSITION_VOLUME);
+      double volume =
+         PositionGetDouble(POSITION_VOLUME);
+
+      if(!ValidPositive(volume))
+         return 0.0;
+
+      return volume;
    }
 
    // Floating profit including swap.
@@ -211,9 +265,16 @@ public:
       if(!Matches(ticket, symbol, magic))
          return 0.0;
 
-      return
-         PositionGetDouble(POSITION_PROFIT) +
+      double profit =
+         PositionGetDouble(POSITION_PROFIT);
+
+      double swap =
          PositionGetDouble(POSITION_SWAP);
+
+      if(!ValidNumber(profit) || !ValidNumber(swap))
+         return 0.0;
+
+      return profit + swap;
    }
 
    // Read direction.
@@ -226,8 +287,14 @@ public:
       if(!Matches(ticket, symbol, magic))
          return (ENUM_POSITION_TYPE)-1;
 
-      return (ENUM_POSITION_TYPE)
+      ENUM_POSITION_TYPE direction =
+         (ENUM_POSITION_TYPE)
          PositionGetInteger(POSITION_TYPE);
+
+      if(!ValidDirection(direction))
+         return (ENUM_POSITION_TYPE)-1;
+
+      return direction;
    }
 
    // Read entry price.
@@ -240,7 +307,13 @@ public:
       if(!Matches(ticket, symbol, magic))
          return 0.0;
 
-      return PositionGetDouble(POSITION_PRICE_OPEN);
+      double price =
+         PositionGetDouble(POSITION_PRICE_OPEN);
+
+      if(!ValidPositive(price))
+         return 0.0;
+
+      return price;
    }
 
    // Read stop-loss.
@@ -253,7 +326,13 @@ public:
       if(!Matches(ticket, symbol, magic))
          return 0.0;
 
-      return PositionGetDouble(POSITION_SL);
+      double value =
+         PositionGetDouble(POSITION_SL);
+
+      if(!ValidNonNegative(value))
+         return 0.0;
+
+      return value;
    }
 
    // Read take-profit.
@@ -266,7 +345,13 @@ public:
       if(!Matches(ticket, symbol, magic))
          return 0.0;
 
-      return PositionGetDouble(POSITION_TP);
+      double value =
+         PositionGetDouble(POSITION_TP);
+
+      if(!ValidNonNegative(value))
+         return 0.0;
+
+      return value;
    }
 
    // Capture a complete broker-confirmed snapshot.
@@ -320,29 +405,55 @@ public:
       snapshot.swap =
          PositionGetDouble(POSITION_SWAP);
 
-      snapshot.floatingProfit =
-         PositionGetDouble(POSITION_PROFIT) +
-         snapshot.swap;
+      double profit =
+         PositionGetDouble(POSITION_PROFIT);
 
+      if(!ValidNumber(profit) ||
+         !ValidNumber(snapshot.swap))
+      {
+         ResetSnapshot(snapshot);
+         return false;
+      }
+
+      snapshot.floatingProfit =
+         profit + snapshot.swap;
+
+      // A missing or invalid tick means no valid snapshot.
       MqlTick tick;
 
       if(!SymbolInfoTick(symbol, tick))
+      {
+         ResetSnapshot(snapshot);
          return false;
+      }
 
       if(snapshot.direction == POSITION_TYPE_BUY)
          snapshot.currentPrice = tick.bid;
       else if(snapshot.direction == POSITION_TYPE_SELL)
          snapshot.currentPrice = tick.ask;
       else
+      {
+         ResetSnapshot(snapshot);
          return false;
+      }
 
+      // Validate broker-confirmed position data.
+      // SL or TP may legitimately be zero; do not invent them.
       if(
          snapshot.identifier == 0 ||
-         snapshot.openPrice <= 0.0 ||
-         snapshot.currentVolume <= 0.0 ||
-         snapshot.currentPrice <= 0.0
+         snapshot.symbol != symbol ||
+         snapshot.magic != magic ||
+         snapshot.openTime <= 0 ||
+         !ValidDirection(snapshot.direction) ||
+         !ValidPositive(snapshot.openPrice) ||
+         !ValidPositive(snapshot.currentVolume) ||
+         !ValidPositive(snapshot.currentPrice) ||
+         !ValidNonNegative(snapshot.stopLoss) ||
+         !ValidNonNegative(snapshot.takeProfit) ||
+         !ValidNumber(snapshot.floatingProfit)
       )
       {
+         ResetSnapshot(snapshot);
          return false;
       }
 
