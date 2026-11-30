@@ -2,6 +2,14 @@
 #ifndef GOLD_BASKET_MANAGER
 #define GOLD_BASKET_MANAGER
 
+// Gold Scalper AI basket reporting and compatibility utilities.
+//
+// IMPORTANT:
+// - This class calculates combined floating profit.
+// - It preserves the original equity-based target tiers.
+// - It does not close, modify, or manage positions.
+// - Individual positions remain under CPositionManager.
+
 class CBasketManager
 {
 public:
@@ -34,7 +42,7 @@ public:
       return total;
    }
 
-   // Original equity-based basket profit targets.
+   // Preserve original equity-based basket profit targets.
    double TargetForEquity(double equity)
    {
       if(equity < 4.0)       return 0.35;
@@ -53,12 +61,13 @@ public:
       return 1500.00;
    }
 
+   // Compatibility calculation only.
    bool TargetReached(double profit, double target)
    {
       return target > 0.0 && profit >= target;
    }
 
-   // Check whether any matching positions remain open.
+   // Check whether matching positions remain open.
    bool HasOpenPositions(string symbol, long magic)
    {
       for(int i = PositionsTotal() - 1; i >= 0; i--)
