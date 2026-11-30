@@ -4,6 +4,21 @@
 
 class CBrokerSpecification
 {
+private:
+
+   int VolumePrecision(double step)
+   {
+      int precision = 0;
+
+      while(precision < 8 &&
+            MathAbs(step - NormalizeDouble(step, precision)) > 1e-8)
+      {
+         precision++;
+      }
+
+      return precision;
+   }
+
 public:
 
    // Confirm that the symbol has usable broker trading specifications.
@@ -40,9 +55,12 @@ public:
              digits >= 0;
    }
 
-   // Check whether the broker currently permits the requested direction.
+   // Check whether the broker permits the requested direction.
    bool AllowsDirection(string symbol, ENUM_ORDER_TYPE orderType)
    {
+      if(symbol == "")
+         return false;
+
       long mode = 0;
 
       if(!SymbolInfoInteger(symbol, SYMBOL_TRADE_MODE, mode))
@@ -63,6 +81,13 @@ public:
       return false;
    }
 
+   // Compatibility with existing EA calls using one argument.
+   // Uses the chart symbol.
+   bool AllowsDirection(ENUM_ORDER_TYPE orderType)
+   {
+      return AllowsDirection(_Symbol, orderType);
+   }
+
    // Broker minimum stop distance, including a small point allowance.
    double MinimumStopDistance(string symbol)
    {
@@ -71,15 +96,14 @@ public:
       if(point <= 0.0)
          return 0.0;
 
-      long stops = SymbolInfoInteger(
-         symbol,
-         SYMBOL_TRADE_STOPS_LEVEL
-      );
+      long stops = 0;
+      long freeze = 0;
 
-      long freeze = SymbolInfoInteger(
-         symbol,
-         SYMBOL_TRADE_FREEZE_LEVEL
-      );
+      if(!SymbolInfoInteger(symbol, SYMBOL_TRADE_STOPS_LEVEL, stops))
+         return 0.0;
+
+      if(!SymbolInfoInteger(symbol, SYMBOL_TRADE_FREEZE_LEVEL, freeze))
+         return 0.0;
 
       long required = stops > freeze ? stops : freeze;
 
@@ -87,10 +111,10 @@ public:
    }
 
    // Normalize volume down to a valid broker volume step.
-   // It never rounds a requested volume upward.
+   // Never rounds requested volume upward.
    double NormalizeVolume(string symbol, double requestedVolume)
    {
-      if(requestedVolume <= 0.0)
+      if(symbol == "" || requestedVolume <= 0.0)
          return 0.0;
 
       double minimum = SymbolInfoDouble(symbol, SYMBOL_VOLUME_MIN);
@@ -108,25 +132,16 @@ public:
 
       double volume = minimum + steps * step;
 
-      int precision = 0;
-      double testStep = step;
+      volume = NormalizeDouble(volume, VolumePrecision(step));
 
-      while(precision < 8 &&
-            MathAbs(testStep - MathRound(testStep)) > 1e-8)
-      {
-         testStep *= 10.0;
-         precision++;
-      }
-
-      volume = NormalizeDouble(volume, precision);
-
-      if(volume < minimum || volume > maximum)
+      if(volume < minimum - 1e-8 ||
+         volume > maximum + 1e-8)
          return 0.0;
 
       return volume;
    }
 
-   // Normalize a price to the symbol's valid tick size and digits.
+   // Normalize a price to the nearest valid tick.
    double NormalizePrice(string symbol, double price)
    {
       double tickSize = SymbolInfoDouble(symbol, SYMBOL_TRADE_TICK_SIZE);
@@ -140,19 +155,44 @@ public:
       return NormalizeDouble(normalized, digits);
    }
 
-   // Return the broker's minimum permitted trade volume.
+   // Round downward to a valid tick.
+   double NormalizePriceDown(string symbol, double price)
+   {
+      double tickSize = SymbolInfoDouble(symbol, SYMBOL_TRADE_TICK_SIZE);
+      int digits = (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS);
+
+      if(tickSize <= 0.0 || price <= 0.0)
+         return 0.0;
+
+      double normalized = MathFloor(price / tickSize + 1e-9) * tickSize;
+
+      return NormalizeDouble(normalized, digits);
+   }
+
+   // Round upward to a valid tick.
+   double NormalizePriceUp(string symbol, double price)
+   {
+      double tickSize = SymbolInfoDouble(symbol, SYMBOL_TRADE_TICK_SIZE);
+      int digits = (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS);
+
+      if(tickSize <= 0.0 || price <= 0.0)
+         return 0.0;
+
+      double normalized = MathCeil(price / tickSize - 1e-9) * tickSize;
+
+      return NormalizeDouble(normalized, digits);
+   }
+
    double MinimumVolume(string symbol)
    {
       return SymbolInfoDouble(symbol, SYMBOL_VOLUME_MIN);
    }
 
-   // Return the broker's maximum permitted trade volume.
    double MaximumVolume(string symbol)
    {
       return SymbolInfoDouble(symbol, SYMBOL_VOLUME_MAX);
    }
 
-   // Return the broker's volume increment.
    double VolumeStep(string symbol)
    {
       return SymbolInfoDouble(symbol, SYMBOL_VOLUME_STEP);
