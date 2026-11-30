@@ -2,9 +2,32 @@
 #ifndef GOLD_TRAILING_STOP_MANAGER
 #define GOLD_TRAILING_STOP_MANAGER
 
+// ============================================================
+// GOLD SCALPER AI - ADAPTIVE TRAILING STOP MANAGER
+// ============================================================
+// Calculates protective stop levels only.
+// Does not send broker modification requests.
+//
+// The position supervisor remains responsible for deciding
+// when a calculated stop should actually be applied.
+// ============================================================
+
 class CTrailingStopManager
 {
 private:
+
+   bool ValidNumber(double value)
+   {
+      return MathIsValidNumber(value);
+   }
+
+   bool ValidPositive(double value)
+   {
+      return (
+         ValidNumber(value) &&
+         value > 0.0
+      );
+   }
 
    double Clamp(
       double value,
@@ -12,6 +35,14 @@ private:
       double maximum
    )
    {
+      if(!ValidNumber(value) ||
+         !ValidNumber(minimum) ||
+         !ValidNumber(maximum) ||
+         maximum < minimum)
+      {
+         return 0.0;
+      }
+
       return MathMax(
          minimum,
          MathMin(maximum, value)
@@ -20,10 +51,13 @@ private:
 
    double MinimumDistance(string symbol)
    {
+      if(symbol == "")
+         return 0.0;
+
       double point =
          SymbolInfoDouble(symbol, SYMBOL_POINT);
 
-      if(point <= 0.0)
+      if(!ValidPositive(point))
          return 0.0;
 
       long stops =
@@ -38,6 +72,12 @@ private:
             SYMBOL_TRADE_FREEZE_LEVEL
          );
 
+      if(stops < 0)
+         stops = 0;
+
+      if(freeze < 0)
+         freeze = 0;
+
       return (MathMax(stops, freeze) + 2.0) * point;
    }
 
@@ -46,13 +86,27 @@ private:
       double price
    )
    {
+      if(symbol == "" || !ValidPositive(price))
+         return 0.0;
+
       int digits =
          (int)SymbolInfoInteger(
             symbol,
             SYMBOL_DIGITS
          );
 
+      if(digits < 0 || digits > 8)
+         return 0.0;
+
       return NormalizeDouble(price, digits);
+   }
+
+   bool ValidDirection(ENUM_POSITION_TYPE direction)
+   {
+      return (
+         direction == POSITION_TYPE_BUY ||
+         direction == POSITION_TYPE_SELL
+      );
    }
 
 public:
@@ -63,7 +117,7 @@ public:
       double atr
    )
    {
-      if(symbol == "" || atr <= 0.0)
+      if(symbol == "" || !ValidPositive(atr))
          return 0.0;
 
       double distance = atr * 1.50;
@@ -73,6 +127,9 @@ public:
 
       if(minimum > 0.0)
          distance = MathMax(distance, minimum);
+
+      if(!ValidPositive(distance))
+         return 0.0;
 
       return distance;
    }
@@ -86,8 +143,8 @@ public:
    {
       if(
          symbol == "" ||
-         atr <= 0.0 ||
-         volatilityRatio <= 0.0
+         !ValidPositive(atr) ||
+         !ValidPositive(volatilityRatio)
       )
       {
          return 0.0;
@@ -112,11 +169,14 @@ public:
       if(minimum > 0.0)
          distance = MathMax(distance, minimum);
 
+      if(!ValidPositive(distance))
+         return 0.0;
+
       return distance;
    }
 
    // Calculate a candidate stop.
-   // This method never intentionally loosens an existing stop.
+   // Never intentionally loosens an existing stop.
    double ImprovedStop(
       ENUM_POSITION_TYPE direction,
       double currentPrice,
@@ -127,9 +187,14 @@ public:
    )
    {
       if(
-         currentPrice <= 0.0 ||
-         distance <= 0.0 ||
-         point <= 0.0
+         !ValidDirection(direction) ||
+         !ValidPositive(currentPrice) ||
+         !ValidPositive(distance) ||
+         !ValidPositive(point) ||
+         digits < 0 ||
+         digits > 8 ||
+         !ValidNumber(currentSL) ||
+         currentSL < 0.0
       )
       {
          return 0.0;
@@ -149,8 +214,12 @@ public:
          {
             return 0.0;
          }
+
+         // A BUY stop must remain below the current price.
+         if(candidate >= currentPrice)
+            return 0.0;
       }
-      else if(direction == POSITION_TYPE_SELL)
+      else
       {
          candidate =
             currentPrice + distance;
@@ -162,13 +231,19 @@ public:
          {
             return 0.0;
          }
-      }
-      else
-      {
-         return 0.0;
+
+         // A SELL stop must remain above the current price.
+         if(candidate <= currentPrice)
+            return 0.0;
       }
 
-      return NormalizeDouble(candidate, digits);
+      candidate =
+         NormalizeDouble(candidate, digits);
+
+      if(!ValidPositive(candidate))
+         return 0.0;
+
+      return candidate;
    }
 
    // Calculate a breakeven protection level with a small
@@ -179,16 +254,20 @@ public:
       double cushion
    )
    {
-      if(entryPrice <= 0.0 || cushion < 0.0)
+      if(
+         !ValidDirection(direction) ||
+         !ValidPositive(entryPrice) ||
+         !ValidNumber(cushion) ||
+         cushion < 0.0
+      )
+      {
          return 0.0;
+      }
 
       if(direction == POSITION_TYPE_BUY)
          return entryPrice + cushion;
 
-      if(direction == POSITION_TYPE_SELL)
-         return entryPrice - cushion;
-
-      return 0.0;
+      return entryPrice - cushion;
    }
 
    // Calculate a profit-locking level in price units.
@@ -200,8 +279,10 @@ public:
    )
    {
       if(
-         entryPrice <= 0.0 ||
-         initialRisk <= 0.0 ||
+         !ValidDirection(direction) ||
+         !ValidPositive(entryPrice) ||
+         !ValidPositive(initialRisk) ||
+         !ValidNumber(lockedR) ||
          lockedR < 0.0
       )
       {
@@ -214,13 +295,8 @@ public:
                 initialRisk * lockedR;
       }
 
-      if(direction == POSITION_TYPE_SELL)
-      {
-         return entryPrice -
-                initialRisk * lockedR;
-      }
-
-      return 0.0;
+      return entryPrice -
+             initialRisk * lockedR;
    }
 
    // Choose a more protective candidate without ever
@@ -232,6 +308,19 @@ public:
       int digits
    )
    {
+      if(
+         !ValidDirection(direction) ||
+         !ValidNumber(existingSL) ||
+         !ValidNumber(candidateSL) ||
+         existingSL < 0.0 ||
+         candidateSL < 0.0 ||
+         digits < 0 ||
+         digits > 8
+      )
+      {
+         return existingSL;
+      }
+
       if(candidateSL <= 0.0)
          return existingSL;
 
@@ -246,15 +335,10 @@ public:
          );
       }
 
-      if(direction == POSITION_TYPE_SELL)
-      {
-         return NormalizeDouble(
-            MathMin(existingSL, candidateSL),
-            digits
-         );
-      }
-
-      return existingSL;
+      return NormalizeDouble(
+         MathMin(existingSL, candidateSL),
+         digits
+      );
    }
 };
 
