@@ -263,12 +263,11 @@ int OnInit()
    // Never assume a previous START request survived a restart.
    g_startRequested=InpStartEnabled;
 
-   g_enabled=
-      g_startRequested &&
-      LocalEntryAuthorization() &&
-      !g_riskLocked &&
-      !g_emergency &&
-      !g_closeAllRequested;
+   // Fail closed during startup. Even when InpStartEnabled is true,
+   // new entries remain disabled until the backend has successfully
+   // confirmed permission in PollCommands(). Existing positions are
+   // still managed by OnTimer while permission is pending or unavailable.
+   g_enabled=false;
 
    int timerSeconds=(int)MathMax(1,InpPollSeconds);
 
