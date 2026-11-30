@@ -27,6 +27,50 @@ private:
       return digits;
    }
 
+   double NormalizePriceDown(string symbol, double price)
+   {
+      double tickSize =
+         SymbolInfoDouble(symbol, SYMBOL_TRADE_TICK_SIZE);
+
+      double point =
+         SymbolInfoDouble(symbol, SYMBOL_POINT);
+
+      int digits =
+         (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS);
+
+      if(tickSize <= 0.0)
+         tickSize = point;
+
+      if(tickSize <= 0.0 || price <= 0.0)
+         return 0.0;
+
+      double units = MathFloor(price / tickSize + 0.000000001);
+
+      return NormalizeDouble(units * tickSize, digits);
+   }
+
+   double NormalizePriceUp(string symbol, double price)
+   {
+      double tickSize =
+         SymbolInfoDouble(symbol, SYMBOL_TRADE_TICK_SIZE);
+
+      double point =
+         SymbolInfoDouble(symbol, SYMBOL_POINT);
+
+      int digits =
+         (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS);
+
+      if(tickSize <= 0.0)
+         tickSize = point;
+
+      if(tickSize <= 0.0 || price <= 0.0)
+         return 0.0;
+
+      double units = MathCeil(price / tickSize - 0.000000001);
+
+      return NormalizeDouble(units * tickSize, digits);
+   }
+
 public:
 
    double BaseLot(double equity)
@@ -36,6 +80,9 @@ public:
 
    int MaxPositions(double equity)
    {
+      if(!MathIsValidNumber(equity) || equity <= 0.0)
+         return 0;
+
       if(equity < 4.0)      return 2;
       if(equity < 10.0)     return 3;
       if(equity < 25.0)     return 5;
@@ -48,9 +95,9 @@ public:
       return 18;
    }
 
-   // Preserve the original equity-based lot tier.
-   // Do not increase lot size because of intelligence,
-   // confidence or the number of open positions.
+   // Original equity-based lot tier preserved.
+   // Intelligence, confidence and position count do not
+   // increase the requested lot size.
    double VolumeForPosition(
       string symbol,
       double equity,
@@ -68,6 +115,8 @@ public:
       return money.NormalizeVolume(symbol, volume);
    }
 
+   // Reduce volume only when necessary to fit available margin.
+   // Never increase the requested volume to meet broker minimum.
    double FitVolumeToMargin(
       string symbol,
       ENUM_ORDER_TYPE side,
@@ -76,42 +125,103 @@ public:
       double freeMargin
    )
    {
-      double step = SymbolInfoDouble(symbol, SYMBOL_VOLUME_STEP);
-      double minimum = SymbolInfoDouble(symbol, SYMBOL_VOLUME_MIN);
-      double maximum = SymbolInfoDouble(symbol, SYMBOL_VOLUME_MAX);
+      if(StringLen(symbol) <= 0)
+         return 0.0;
 
-      if(step <= 0.0 || minimum <= 0.0 ||
-         maximum < minimum || freeMargin <= 0.0)
+      if(side != ORDER_TYPE_BUY && side != ORDER_TYPE_SELL)
+         return 0.0;
+
+      if(!MathIsValidNumber(volume) ||
+         !MathIsValidNumber(price) ||
+         !MathIsValidNumber(freeMargin) ||
+         volume <= 0.0 ||
+         price <= 0.0 ||
+         freeMargin <= 0.0)
       {
          return 0.0;
       }
 
-      volume = MathMin(volume, maximum);
-      volume = MathFloor(volume / step + 0.00000001) * step;
+      double step = 0.0;
+      double minimum = 0.0;
+      double maximum = 0.0;
+
+      if(!SymbolInfoDouble(symbol, SYMBOL_VOLUME_STEP, step))
+         return 0.0;
+
+      if(!SymbolInfoDouble(symbol, SYMBOL_VOLUME_MIN, minimum))
+         return 0.0;
+
+      if(!SymbolInfoDouble(symbol, SYMBOL_VOLUME_MAX, maximum))
+         return 0.0;
+
+      if(!MathIsValidNumber(step) ||
+         !MathIsValidNumber(minimum) ||
+         !MathIsValidNumber(maximum) ||
+         step <= 0.0 ||
+         minimum <= 0.0 ||
+         maximum < minimum)
+      {
+         return 0.0;
+      }
+
+      long minimumUnits =
+         (long)MathCeil(minimum / step - 0.00000001);
+
+      long maximumUnits =
+         (long)MathFloor(maximum / step + 0.00000001);
+
+      if(minimumUnits <= 0 || maximumUnits < minimumUnits)
+         return 0.0;
+
+      // Floor requested volume to a valid broker step.
+      long requestedUnits =
+         (long)MathFloor(volume / step + 0.00000001);
+
+      if(requestedUnits < minimumUnits)
+         return 0.0;
+
+      if(requestedUnits > maximumUnits)
+         requestedUnits = maximumUnits;
 
       int digits = VolumeDigits(symbol);
 
-      while(volume >= minimum - 0.00000001)
+      // Test the requested volume, then reduce by broker steps
+      // until a valid margin requirement is found.
+      for(long units = requestedUnits;
+          units >= minimumUnits;
+          units--)
       {
+         double candidate =
+            NormalizeDouble((double)units * step, digits);
+
+         if(candidate < minimum - 0.00000001 ||
+            candidate > maximum + 0.00000001 ||
+            candidate > volume + 0.00000001)
+         {
+            continue;
+         }
+
          double requiredMargin = 0.0;
 
-         if(OrderCalcMargin(
+         if(!OrderCalcMargin(
                side,
                symbol,
-               volume,
+               candidate,
                price,
                requiredMargin
             ))
          {
-            if(requiredMargin > 0.0 &&
-               requiredMargin <= freeMargin)
-            {
-               return NormalizeDouble(volume, digits);
-            }
+            continue;
          }
 
-         volume -= step;
-         volume = NormalizeDouble(volume, digits);
+         if(!MathIsValidNumber(requiredMargin) ||
+            requiredMargin <= 0.0)
+         {
+            continue;
+         }
+
+         if(requiredMargin <= freeMargin)
+            return candidate;
       }
 
       return 0.0;
@@ -123,8 +233,14 @@ public:
       double limit
    )
    {
-      if(balance <= 0.0 || limit <= 0.0)
+      if(!MathIsValidNumber(equity) ||
+         !MathIsValidNumber(balance) ||
+         !MathIsValidNumber(limit) ||
+         balance <= 0.0 ||
+         limit <= 0.0)
+      {
          return false;
+      }
 
       double drawdown =
          ((balance - equity) / balance) * 100.0;
@@ -157,14 +273,7 @@ public:
       );
    }
 
-   // Original Python dynamic TP/SL formula.
-   //
-   // spreadPips is converted using the original
-   // spread_usd = current_spread_pips * 0.10.
-   //
-   // recentMovement is the original three-tick movement.
-   // positionNumber starts at 1.
-
+   // Original dynamic TP/SL distance calculations preserved.
    bool BuildStops(
       string symbol,
       ENUM_ORDER_TYPE side,
@@ -178,20 +287,31 @@ public:
       double &tp
    )
    {
+      sl = 0.0;
+      tp = 0.0;
+
       double point =
          SymbolInfoDouble(symbol, SYMBOL_POINT);
 
       int digits =
          (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS);
 
-      if(point <= 0.0 ||
+      if(StringLen(symbol) <= 0 ||
+         point <= 0.0 ||
          entry <= 0.0 ||
          volume <= 0.0 ||
+         !MathIsValidNumber(entry) ||
+         !MathIsValidNumber(volume) ||
+         !MathIsValidNumber(spreadPips) ||
+         !MathIsValidNumber(recentMovement) ||
          spreadPips < 0.0 ||
          recentMovement < 0.0)
       {
          return false;
       }
+
+      if(side != ORDER_TYPE_BUY && side != ORDER_TYPE_SELL)
+         return false;
 
       if(positionNumber < 1)
          positionNumber = 1;
@@ -260,25 +380,35 @@ public:
          ((double)MathMax(stopLevel, freezeLevel) + 2.0)
          * point;
 
-      // Broker restrictions take priority if their
-      // minimum distance exceeds the strategy distance.
       slDistance = MathMax(slDistance, minimumDistance);
       tpDistance = MathMax(tpDistance, minimumDistance);
 
       if(side == ORDER_TYPE_BUY)
       {
-         sl = NormalizeDouble(entry - slDistance, digits);
-         tp = NormalizeDouble(entry + tpDistance, digits);
+         // BUY SL rounds downward; BUY TP rounds upward.
+         sl = NormalizePriceDown(symbol, entry - slDistance);
+         tp = NormalizePriceUp(symbol, entry + tpDistance);
 
-         return (sl < entry && tp > entry);
+         return (
+            sl > 0.0 &&
+            tp > 0.0 &&
+            sl < entry &&
+            tp > entry
+         );
       }
 
       if(side == ORDER_TYPE_SELL)
       {
-         sl = NormalizeDouble(entry + slDistance, digits);
-         tp = NormalizeDouble(entry - tpDistance, digits);
+         // SELL SL rounds upward; SELL TP rounds downward.
+         sl = NormalizePriceUp(symbol, entry + slDistance);
+         tp = NormalizePriceDown(symbol, entry - tpDistance);
 
-         return (sl > entry && tp < entry);
+         return (
+            sl > 0.0 &&
+            tp > 0.0 &&
+            sl > entry &&
+            tp < entry
+         );
       }
 
       return false;
