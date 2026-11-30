@@ -7,11 +7,12 @@
 // Original information captured after broker-confirmed entry.
 // Used exclusively by post-entry trade management.
 //
-// Important:
-// - Saved signal context is authoritative when available.
-// - History recovery never invents original signal measurements.
-// - Broker history is used to reconstruct the position lifecycle.
-// - The position manager must still verify current broker state.
+// Recovery rules:
+// - Original EA signal context takes priority.
+// - History recovery never invents signal measurements.
+// - Recovered context is explicitly marked as recovered.
+// - Context validity is published only after every field is saved.
+// - The position manager must independently verify broker state.
 
 struct SOriginalEntryContext
 {
@@ -38,9 +39,9 @@ struct SOriginalEntryContext
    datetime recordedAt;
 
    bool valid;
-
    bool historyRecovered;
    bool signalContextAvailable;
+
    double currentHistoryVolume;
    int historyDealCount;
 };
@@ -228,6 +229,7 @@ private:
 
       context.historyRecovered = false;
       context.signalContextAvailable = false;
+
       context.currentHistoryVolume = 0.0;
       context.historyDealCount = 0;
    }
@@ -279,6 +281,8 @@ private:
          return false;
       }
 
+      // A context cannot simultaneously be original signal
+      // context and reconstructed history-only context.
       if(context.signalContextAvailable &&
          context.historyRecovered)
       {
@@ -293,6 +297,220 @@ private:
       {
          return false;
       }
+
+      if(context.confidence < 0 ||
+         context.confidence > 100)
+      {
+         return false;
+      }
+
+      if(context.historyDealCount < 0)
+         return false;
+
+      return true;
+   }
+
+   // ---------------------------------------------------------
+   // ATOMIC-STYLE CONTEXT PERSISTENCE
+   // ---------------------------------------------------------
+
+   bool PersistContext(
+      long accountId,
+      ulong positionIdentifier,
+      ENUM_ORDER_TYPE side,
+      double entryPrice,
+      double initialStopLoss,
+      double initialTakeProfit,
+      double initialVolume,
+      int confidence,
+      int signedScore,
+      double shortDelta,
+      double fullDelta,
+      double candleDelta,
+      double recentMovement,
+      double candleOpen,
+      datetime candleMinute,
+      datetime recordedAt,
+      bool historyRecovered,
+      bool signalContextAvailable,
+      double currentHistoryVolume,
+      int historyDealCount
+   )
+   {
+      if(accountId <= 0 ||
+         positionIdentifier == 0 ||
+         !ValidProtection(
+            side,
+            entryPrice,
+            initialStopLoss,
+            initialTakeProfit
+         ) ||
+         !ValidPositive(initialVolume) ||
+         !ValidPositive(currentHistoryVolume) ||
+         !ValidNumber(shortDelta) ||
+         !ValidNumber(fullDelta) ||
+         !ValidNumber(candleDelta) ||
+         !ValidNumber(recentMovement) ||
+         !ValidNumber(candleOpen) ||
+         confidence < 0 ||
+         confidence > 100 ||
+         historyDealCount < 0 ||
+         (historyRecovered && signalContextAvailable))
+      {
+         Print(
+            "Entry context rejected: invalid persistence data. ",
+            "Position=",
+            positionIdentifier
+         );
+
+         return false;
+      }
+
+      if(recordedAt <= 0)
+         recordedAt = TimeCurrent();
+
+      if(recordedAt <= 0)
+         return false;
+
+      // Invalidate first. A restart during persistence must
+      // never expose a partially written context as valid.
+      if(!SaveValue(
+         accountId,
+         positionIdentifier,
+         "valid",
+         0.0
+      ))
+      {
+         return false;
+      }
+
+      GlobalVariableFlush();
+
+      bool ok = true;
+
+      ok = SaveValue(
+         accountId, positionIdentifier,
+         "side", (double)side
+      ) && ok;
+
+      ok = SaveValue(
+         accountId, positionIdentifier,
+         "entry", entryPrice
+      ) && ok;
+
+      ok = SaveValue(
+         accountId, positionIdentifier,
+         "sl", initialStopLoss
+      ) && ok;
+
+      ok = SaveValue(
+         accountId, positionIdentifier,
+         "tp", initialTakeProfit
+      ) && ok;
+
+      ok = SaveValue(
+         accountId, positionIdentifier,
+         "vol", initialVolume
+      ) && ok;
+
+      ok = SaveValue(
+         accountId, positionIdentifier,
+         "conf", (double)confidence
+      ) && ok;
+
+      ok = SaveValue(
+         accountId, positionIdentifier,
+         "score", (double)signedScore
+      ) && ok;
+
+      ok = SaveValue(
+         accountId, positionIdentifier,
+         "short", shortDelta
+      ) && ok;
+
+      ok = SaveValue(
+         accountId, positionIdentifier,
+         "full", fullDelta
+      ) && ok;
+
+      ok = SaveValue(
+         accountId, positionIdentifier,
+         "candle", candleDelta
+      ) && ok;
+
+      ok = SaveValue(
+         accountId, positionIdentifier,
+         "move", recentMovement
+      ) && ok;
+
+      ok = SaveValue(
+         accountId, positionIdentifier,
+         "open", candleOpen
+      ) && ok;
+
+      ok = SaveValue(
+         accountId, positionIdentifier,
+         "minute", (double)candleMinute
+      ) && ok;
+
+      ok = SaveValue(
+         accountId, positionIdentifier,
+         "time", (double)recordedAt
+      ) && ok;
+
+      // These flags are saved BEFORE validity is published.
+      ok = SaveValue(
+         accountId, positionIdentifier,
+         "recovered",
+         historyRecovered ? 1.0 : 0.0
+      ) && ok;
+
+      ok = SaveValue(
+         accountId, positionIdentifier,
+         "signal",
+         signalContextAvailable ? 1.0 : 0.0
+      ) && ok;
+
+      ok = SaveValue(
+         accountId, positionIdentifier,
+         "currentvol", currentHistoryVolume
+      ) && ok;
+
+      ok = SaveValue(
+         accountId, positionIdentifier,
+         "deals", (double)historyDealCount
+      ) && ok;
+
+      if(!ok)
+      {
+         GlobalVariableFlush();
+
+         Print(
+            "Entry context persistence failed. Account=",
+            accountId,
+            " Position=",
+            positionIdentifier
+         );
+
+         return false;
+      }
+
+      GlobalVariableFlush();
+
+      // Publish validity only after every field, including
+      // recovery metadata, has been saved successfully.
+      if(!SaveValue(
+         accountId,
+         positionIdentifier,
+         "valid",
+         1.0
+      ))
+      {
+         GlobalVariableFlush();
+         return false;
+      }
+
+      GlobalVariableFlush();
 
       return true;
    }
@@ -350,8 +568,7 @@ private:
 
       int validDeals = 0;
 
-      // Collect BUY and SELL deals belonging to this
-      // position's trading lifecycle.
+      // Collect all BUY and SELL deals for this position.
       for(int i = 0; i < total; i++)
       {
          ulong ticket = HistoryDealGetTicket(i);
@@ -392,8 +609,8 @@ private:
                DEAL_SYMBOL
             );
 
-         // Never mix another EA, account strategy,
-         // or trading symbol into this position's context.
+         // Strict ownership check: never mix another EA,
+         // strategy, or symbol into this position context.
          if(dealMagic != expectedMagic ||
             dealSymbol != expectedSymbol)
          {
@@ -423,8 +640,7 @@ private:
       ArrayResize(tickets, validDeals);
       ArrayResize(times, validDeals);
 
-      // Chronological ordering is essential for correctly
-      // reconstructing additions, reductions and reversals.
+      // Chronological ordering.
       for(int i = 0; i < validDeals - 1; i++)
       {
          for(int j = i + 1; j < validDeals; j++)
@@ -562,8 +778,8 @@ private:
                continue;
             }
 
-            // An additional entry must match the
-            // existing position direction.
+            // Additional entries must match the
+            // current position direction.
             if(dealSide != currentSide)
             {
                Print(
@@ -575,8 +791,8 @@ private:
                return false;
             }
 
-            // Do not claim one initial protection context
-            // if different entry layers used different protection.
+            // Multiple entry layers with different initial
+            // protection cannot share one reliable context.
             if(!SamePrice(dealSL, initialSL) ||
                !SamePrice(dealTP, initialTP))
             {
@@ -612,9 +828,8 @@ private:
                return false;
             }
 
-            // INOUT volume includes the volume used to close
-            // the previous direction and the remaining
-            // volume that opens the new direction.
+            // Reversal deal volume includes the old position
+            // close volume and the new direction's remaining volume.
             double remainingVolume =
                dealVolume - currentVolume;
 
@@ -630,7 +845,7 @@ private:
                return false;
             }
 
-            // The reversal starts a new lifecycle.
+            // The reversed position starts a new lifecycle.
             currentSide = dealSide;
 
             currentVolume = remainingVolume;
@@ -733,8 +948,7 @@ private:
          return false;
       }
 
-      // A valid recovery must describe a currently open
-      // lifecycle with reliable original protection.
+      // Only reconstruct a currently open lifecycle.
       if(!lifecycleActive ||
          currentVolume <= volumeTolerance ||
          lifecycleInitialVolume <= 0.0 ||
@@ -774,9 +988,8 @@ private:
       context.initialVolume =
          lifecycleInitialVolume;
 
-      // Historical deals cannot recreate original
+      // Broker history cannot recreate original
       // tick-momentum measurements or confidence.
-      // Never invent those values.
       context.confidence = 0;
       context.signedScore = 0;
 
@@ -860,7 +1073,7 @@ public:
    }
 
    // ---------------------------------------------------------
-   // SAVE BROKER-CONFIRMED ENTRY CONTEXT
+   // SAVE ORIGINAL BROKER-CONFIRMED ENTRY CONTEXT
    // ---------------------------------------------------------
 
    bool SaveEntryContext(
@@ -882,216 +1095,44 @@ public:
       datetime recordedAt
    )
    {
-      if(accountId <= 0 ||
-         positionIdentifier == 0 ||
-         !ValidProtection(
-            side,
-            entryPrice,
-            initialStopLoss,
-            initialTakeProfit
-         ) ||
-         !ValidPositive(initialVolume) ||
-         !ValidNumber(shortDelta) ||
-         !ValidNumber(fullDelta) ||
-         !ValidNumber(candleDelta) ||
-         !ValidNumber(recentMovement) ||
-         !ValidNumber(candleOpen))
-      {
-         Print(
-            "Entry context rejected: invalid values. Position=",
-            positionIdentifier
-         );
-
-         return false;
-      }
-
-      if(recordedAt <= 0)
-         recordedAt = TimeCurrent();
-
-      // Invalidate first so interrupted writes cannot be
-      // mistaken for a complete context.
-      if(!SaveValue(
+      bool saved = PersistContext(
          accountId,
          positionIdentifier,
-         "valid",
-         0.0
-      ))
-      {
-         return false;
-      }
-
-      GlobalVariableFlush();
-
-      bool ok = true;
-
-      ok = SaveValue(
-         accountId,
-         positionIdentifier,
-         "side",
-         (double)side
-      ) && ok;
-
-      ok = SaveValue(
-         accountId,
-         positionIdentifier,
-         "entry",
-         entryPrice
-      ) && ok;
-
-      ok = SaveValue(
-         accountId,
-         positionIdentifier,
-         "sl",
-         initialStopLoss
-      ) && ok;
-
-      ok = SaveValue(
-         accountId,
-         positionIdentifier,
-         "tp",
-         initialTakeProfit
-      ) && ok;
-
-      ok = SaveValue(
-         accountId,
-         positionIdentifier,
-         "vol",
-         initialVolume
-      ) && ok;
-
-      ok = SaveValue(
-         accountId,
-         positionIdentifier,
-         "conf",
-         (double)confidence
-      ) && ok;
-
-      ok = SaveValue(
-         accountId,
-         positionIdentifier,
-         "score",
-         (double)signedScore
-      ) && ok;
-
-      ok = SaveValue(
-         accountId,
-         positionIdentifier,
-         "short",
-         shortDelta
-      ) && ok;
-
-      ok = SaveValue(
-         accountId,
-         positionIdentifier,
-         "full",
-         fullDelta
-      ) && ok;
-
-      ok = SaveValue(
-         accountId,
-         positionIdentifier,
-         "candle",
-         candleDelta
-      ) && ok;
-
-      ok = SaveValue(
-         accountId,
-         positionIdentifier,
-         "move",
-         recentMovement
-      ) && ok;
-
-      ok = SaveValue(
-         accountId,
-         positionIdentifier,
-         "open",
-         candleOpen
-      ) && ok;
-
-      ok = SaveValue(
-         accountId,
-         positionIdentifier,
-         "minute",
-         (double)candleMinute
-      ) && ok;
-
-      ok = SaveValue(
-         accountId,
-         positionIdentifier,
-         "time",
-         (double)recordedAt
-      ) && ok;
-
-      // This is original EA-recorded signal context.
-      ok = SaveValue(
-         accountId,
-         positionIdentifier,
-         "recovered",
-         0.0
-      ) && ok;
-
-      ok = SaveValue(
-         accountId,
-         positionIdentifier,
-         "signal",
-         1.0
-      ) && ok;
-
-      ok = SaveValue(
-         accountId,
-         positionIdentifier,
-         "currentvol",
-         initialVolume
-      ) && ok;
-
-      ok = SaveValue(
-         accountId,
-         positionIdentifier,
-         "deals",
-         0.0
-      ) && ok;
-
-      if(!ok)
-      {
-         GlobalVariableFlush();
-
-         Print(
-            "Entry context persistence failed. Account=",
-            accountId,
-            " Position=",
-            positionIdentifier
-         );
-
-         return false;
-      }
-
-      GlobalVariableFlush();
-
-      // Publish validity only after all fields have been stored.
-      if(!SaveValue(
-         accountId,
-         positionIdentifier,
-         "valid",
-         1.0
-      ))
-      {
-         return false;
-      }
-
-      GlobalVariableFlush();
-
-      Print(
-         "Original entry context saved. Account=",
-         accountId,
-         " Position=",
-         positionIdentifier,
-         " Side=",
-         EnumToString(side),
-         " Entry=",
-         DoubleToString(entryPrice, 5)
+         side,
+         entryPrice,
+         initialStopLoss,
+         initialTakeProfit,
+         initialVolume,
+         confidence,
+         signedScore,
+         shortDelta,
+         fullDelta,
+         candleDelta,
+         recentMovement,
+         candleOpen,
+         candleMinute,
+         recordedAt,
+         false,
+         true,
+         initialVolume,
+         0
       );
 
-      return true;
+      if(saved)
+      {
+         Print(
+            "Original entry context saved. Account=",
+            accountId,
+            " Position=",
+            positionIdentifier,
+            " Side=",
+            EnumToString(side),
+            " Entry=",
+            DoubleToString(entryPrice, 5)
+         );
+      }
+
+      return saved;
    }
 
    // ---------------------------------------------------------
@@ -1257,8 +1298,7 @@ public:
          "time"
       );
 
-      // Optional metadata maintains compatibility with
-      // older contexts that did not store these fields.
+      // Optional metadata supports older saved contexts.
       context.historyRecovered =
          ReadValue(
             accountId,
@@ -1325,7 +1365,7 @@ public:
          positionIdentifier
       );
 
-      // Saved original context takes priority over history.
+      // Saved original context always takes priority.
       if(LoadEntryContext(
          accountId,
          positionIdentifier,
@@ -1354,9 +1394,9 @@ public:
          return false;
       }
 
-      // Persist the reconstructed lifecycle.
-      // Original confidence and tick signal data remain unavailable.
-      if(!SaveEntryContext(
+      // Persist recovery flags and actual remaining history
+      // volume BEFORE publishing the context as valid.
+      bool saved = PersistContext(
          recovered.accountId,
          recovered.positionIdentifier,
          recovered.side,
@@ -1372,49 +1412,17 @@ public:
          0.0,
          0.0,
          0,
-         recovered.recordedAt
-      ))
-      {
-         return false;
-      }
+         recovered.recordedAt,
+         true,
+         false,
+         recovered.currentHistoryVolume,
+         recovered.historyDealCount
+      );
 
-      bool metadataSaved = true;
-
-      metadataSaved = SaveValue(
-         accountId,
-         positionIdentifier,
-         "recovered",
-         1.0
-      ) && metadataSaved;
-
-      metadataSaved = SaveValue(
-         accountId,
-         positionIdentifier,
-         "signal",
-         0.0
-      ) && metadataSaved;
-
-      metadataSaved = SaveValue(
-         accountId,
-         positionIdentifier,
-         "currentvol",
-         recovered.currentHistoryVolume
-      ) && metadataSaved;
-
-      metadataSaved = SaveValue(
-         accountId,
-         positionIdentifier,
-         "deals",
-         (double)recovered.historyDealCount
-      ) && metadataSaved;
-
-      GlobalVariableFlush();
-
-      if(!metadataSaved)
+      if(!saved)
       {
          Print(
-            "Recovered context metadata could not be saved. ",
-            "Position=",
+            "Recovered context persistence failed. Position=",
             positionIdentifier
          );
 
@@ -1444,7 +1452,7 @@ public:
          DoubleToString(context.currentHistoryVolume, 2),
          " Deals=",
          context.historyDealCount,
-         " Signal context unavailable"
+         " Original signal context unavailable"
       );
 
       return true;
