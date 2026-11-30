@@ -1,4 +1,3 @@
-
 #ifndef GOLD_TRADE_RECOVERY
 #define GOLD_TRADE_RECOVERY
 
@@ -194,6 +193,51 @@ private:
    }
 
    // ---------------------------------------------------------
+   // SAFE CONTEXT INVALIDATION
+   // ---------------------------------------------------------
+
+   bool InvalidateContext(
+      long accountId,
+      ulong positionIdentifier
+   )
+   {
+      string key = ContextKey(
+         accountId,
+         positionIdentifier,
+         "valid"
+      );
+
+      ResetLastError();
+
+      datetime result = GlobalVariableSet(
+         key,
+         0.0
+      );
+
+      if(result != 0)
+      {
+         GlobalVariableFlush();
+
+         if(GlobalVariableCheck(key) &&
+            GlobalVariableGet(key) < 0.5)
+         {
+            return true;
+         }
+      }
+
+      // If the validity marker could not be changed,
+      // attempt to remove it entirely.
+      ResetLastError();
+
+      GlobalVariableDel(key);
+
+      GlobalVariableFlush();
+
+      // No validity marker means the context cannot load.
+      return !GlobalVariableCheck(key);
+   }
+
+   // ---------------------------------------------------------
    // CONTEXT INITIALIZATION
    // ---------------------------------------------------------
 
@@ -281,8 +325,6 @@ private:
          return false;
       }
 
-      // A context cannot simultaneously be original signal
-      // context and reconstructed history-only context.
       if(context.signalContextAvailable &&
          context.historyRecovered)
       {
@@ -374,17 +416,19 @@ private:
 
       // Invalidate first. A restart during persistence must
       // never expose a partially written context as valid.
-      if(!SaveValue(
+      if(!InvalidateContext(
          accountId,
-         positionIdentifier,
-         "valid",
-         0.0
+         positionIdentifier
       ))
       {
+         Print(
+            "Entry context could not be invalidated safely. ",
+            "Position=",
+            positionIdentifier
+         );
+
          return false;
       }
-
-      GlobalVariableFlush();
 
       bool ok = true;
 
@@ -458,7 +502,6 @@ private:
          "time", (double)recordedAt
       ) && ok;
 
-      // These flags are saved BEFORE validity is published.
       ok = SaveValue(
          accountId, positionIdentifier,
          "recovered",
@@ -497,8 +540,7 @@ private:
 
       GlobalVariableFlush();
 
-      // Publish validity only after every field, including
-      // recovery metadata, has been saved successfully.
+      // Publish validity only after every field has been saved.
       if(!SaveValue(
          accountId,
          positionIdentifier,
@@ -506,11 +548,39 @@ private:
          1.0
       ))
       {
-         GlobalVariableFlush();
+         InvalidateContext(
+            accountId,
+            positionIdentifier
+         );
+
+         Print(
+            "Entry context validity publication failed. ",
+            "Position=",
+            positionIdentifier
+         );
+
          return false;
       }
 
       GlobalVariableFlush();
+
+      // Verify the published marker.
+      string validKey = ContextKey(
+         accountId,
+         positionIdentifier,
+         "valid"
+      );
+
+      if(!GlobalVariableCheck(validKey) ||
+         GlobalVariableGet(validKey) < 0.5)
+      {
+         InvalidateContext(
+            accountId,
+            positionIdentifier
+         );
+
+         return false;
+      }
 
       return true;
    }
@@ -568,7 +638,6 @@ private:
 
       int validDeals = 0;
 
-      // Collect all BUY and SELL deals for this position.
       for(int i = 0; i < total; i++)
       {
          ulong ticket = HistoryDealGetTicket(i);
@@ -609,8 +678,7 @@ private:
                DEAL_SYMBOL
             );
 
-         // Strict ownership check: never mix another EA,
-         // strategy, or symbol into this position context.
+         // Strict ownership check.
          if(dealMagic != expectedMagic ||
             dealSymbol != expectedSymbol)
          {
@@ -640,12 +708,17 @@ private:
       ArrayResize(tickets, validDeals);
       ArrayResize(times, validDeals);
 
-      // Chronological ordering.
+      // Chronological ordering. Ticket breaks timestamp ties.
       for(int i = 0; i < validDeals - 1; i++)
       {
          for(int j = i + 1; j < validDeals; j++)
          {
-            if(times[j] < times[i])
+            bool shouldSwap =
+               times[j] < times[i] ||
+               (times[j] == times[i] &&
+                tickets[j] < tickets[i]);
+
+            if(shouldSwap)
             {
                long tempTime = times[i];
 
@@ -778,8 +851,6 @@ private:
                continue;
             }
 
-            // Additional entries must match the
-            // current position direction.
             if(dealSide != currentSide)
             {
                Print(
@@ -791,8 +862,8 @@ private:
                return false;
             }
 
-            // Multiple entry layers with different initial
-            // protection cannot share one reliable context.
+            // Different initial protection makes the original
+            // position context ambiguous.
             if(!SamePrice(dealSL, initialSL) ||
                !SamePrice(dealTP, initialTP))
             {
@@ -828,8 +899,6 @@ private:
                return false;
             }
 
-            // Reversal deal volume includes the old position
-            // close volume and the new direction's remaining volume.
             double remainingVolume =
                dealVolume - currentVolume;
 
@@ -845,7 +914,6 @@ private:
                return false;
             }
 
-            // The reversed position starts a new lifecycle.
             currentSide = dealSide;
 
             currentVolume = remainingVolume;
@@ -937,8 +1005,6 @@ private:
             continue;
          }
 
-         // Unsupported history lifecycle type:
-         // never guess its meaning.
          Print(
             "Trade recovery refused: unsupported deal entry type. ",
             "Position=",
@@ -988,8 +1054,7 @@ private:
       context.initialVolume =
          lifecycleInitialVolume;
 
-      // Broker history cannot recreate original
-      // tick-momentum measurements or confidence.
+      // History cannot recreate original signal measurements.
       context.confidence = 0;
       context.signedScore = 0;
 
@@ -1053,10 +1118,25 @@ public:
       if(accountId <= 0 || barTime <= 0)
          return;
 
-      GlobalVariableSet(
+      ResetLastError();
+
+      datetime result = GlobalVariableSet(
          EntryBarKey(accountId),
          (double)barTime
       );
+
+      if(result == 0)
+      {
+         Print(
+            "Trade recovery warning: entry bar persistence failed. ",
+            "Account=",
+            accountId,
+            " Error=",
+            GetLastError()
+         );
+
+         return;
+      }
 
       GlobalVariableFlush();
    }
@@ -1298,7 +1378,8 @@ public:
          "time"
       );
 
-      // Optional metadata supports older saved contexts.
+      // Read recovery metadata before selecting the default
+      // for signalContextAvailable.
       context.historyRecovered =
          ReadValue(
             accountId,
@@ -1312,7 +1393,7 @@ public:
             accountId,
             positionIdentifier,
             "signal",
-            1.0
+            context.historyRecovered ? 0.0 : 1.0
          ) >= 0.5;
 
       context.currentHistoryVolume =
@@ -1394,8 +1475,7 @@ public:
          return false;
       }
 
-      // Persist recovery flags and actual remaining history
-      // volume BEFORE publishing the context as valid.
+      // Persist recovered context without inventing signal data.
       bool saved = PersistContext(
          recovered.accountId,
          recovered.positionIdentifier,
