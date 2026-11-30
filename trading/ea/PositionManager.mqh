@@ -886,6 +886,472 @@ private:
       return ClampValue(score,0.0,100.0);
    }
 
+   // Adaptive post-entry profit protection; entry logic is untouched.
+   double AdaptivePeakLockRatio(
+      SMarketState &state,
+      ENUM_POSITION_TYPE direction,
+      double peakR
+   )
+   {
+      double ratio=0.60;
+      if(state.dataValid && state.atr>0.0)
+      {
+         double health=PositionHealthScore(state,direction);
+         double momentum=DirectionalMomentum(state,direction);
+         bool strongContinuation=(health>=72.0 && momentum>=0.60 &&
+            state.phase==GOLD_PHASE_ACCELERATION &&
+            state.reversalRisk<35.0 && state.dataQualityScore>=60.0);
+         bool deterioration=(health<42.0 || state.reversalRisk>=65.0 ||
+            momentum<=-0.30 || state.phase==GOLD_PHASE_EXHAUSTION ||
+            state.phase==GOLD_PHASE_UNSTABLE);
+         if(strongContinuation) ratio=0.45;
+         else if(deterioration) ratio=0.82;
+         else if(state.momentumWeakening || state.reversalRisk>=50.0 || health<55.0)
+            ratio=0.72;
+      }
+      if(peakR>=2.0) ratio=MathMax(ratio,0.65);
+      return ClampValue(ratio,0.40,0.85);
+   }
+
+   bool StrongContinuation(
+      SMarketState &state,
+      ENUM_POSITION_TYPE direction
+   )
+   {
+      if(!state.dataValid || state.atr<=0.0)
+         return false;
+
+      double momentum=DirectionalMomentum(
+         state,
+         direction
+      );
+
+      if(momentum<0.60)
+         return false;
+
+      if(state.alignedTimeframes<2)
+         return false;
+
+      if(state.reversalRisk>55.0)
+         return false;
+
+      if(state.dataQualityScore<45.0)
+         return false;
+
+      if(
+         state.phase==GOLD_PHASE_EXHAUSTION ||
+         state.phase==GOLD_PHASE_UNSTABLE
+      )
+         return false;
+
+      return true;
+   }
+
+   bool StrongOppositeEvidence(
+      SMarketState &state,
+      ENUM_POSITION_TYPE direction
+   )
+   {
+      if(!state.dataValid || state.atr<=0.0)
+         return false;
+
+      // Both independent timeframes must actually be available.
+      if(
+         !st         if(actualTP<requestedTP-point)
+               return false;
+         }
+         else
+         {
+            if(actualTP>requestedTP+point)
+               return false;
+         }
+      }
+
+      return true;
+   }
+
+   // =====================================================
+   // PROTECTIVE STOP MANAGEMENT
+   // =====================================================
+
+   bool ImproveStop(
+      CTrade &trade,
+      ulong ticket,
+      ulong expectedIdentifier,
+      string symbol,
+      ENUM_POSITION_TYPE direction,
+      double candidate,
+      double currentSL,
+      double currentTP
+   )
+   {
+      double point=SymbolInfoDouble(
+         symbol,
+         SYMBOL_POINT
+      );
+
+      int digits=(int)SymbolInfoInteger(
+         symbol,
+         SYMBOL_DIGITS
+      );
+
+      if(
+         !MathIsValidNumber(candidate) ||
+         candidate<=0.0 ||
+         point<=0.0 ||
+         digits<0 ||
+         digits>8
+      )
+         return false;
+
+      if(!IsExpectedPosition(
+         ticket,
+         expectedIdentifier,
+         symbol
+      ))
+         return false;
+
+      double actualSL=PositionGetDouble(POSITION_SL);
+      double actualTP=PositionGetDouble(POSITION_TP);
+
+      currentSL=actualSL;
+      currentTP=actualTP;
+
+      candidate=NormalizeStopPrice(
+         symbol,
+         direction,
+         candidate
+      );
+
+      if(candidate<=0.0)
+         return false;
+
+      if(IsBuy(direction))
+      {
+         if(
+            currentSL>0.0 &&
+            candidate<=currentSL+point*0.5
+         )
+            return false;
+      }
+      else
+      {
+         if(
+            currentSL>0.0 &&
+            candidate>=currentSL-point*0.5
+         )
+            return false;
+      }
+
+      MqlTick tick;
+
+      if(!SymbolInfoTick(symbol,tick))
+         return false;
+
+      double minimumDistance=MinimumStopDistance(symbol);
+
+      if(IsBuy(direction))
+      {
+         if(
+            candidate>=tick.bid ||
+            tick.bid-candidate<minimumDistance
+         )
+            return false;
+      }
+      else
+      {
+         if(
+            candidate<=tick.ask ||
+            candidate-tick.ask<minimumDistance
+         )
+            return false;
+      }
+
+      if(!IsExpectedPosition(
+         ticket,
+         expectedIdentifier,
+         symbol
+      ))
+         return false;
+
+      actualTP=PositionGetDouble(POSITION_TP);
+
+      if(!trade.PositionModify(
+         ticket,
+         candidate,
+         actualTP
+      ))
+      {
+         Print(
+            "Stop modification rejected. Ticket=",
+            ticket,
+            " Retcode=",
+            trade.ResultRetcode(),
+            " ",
+            trade.ResultRetcodeDescription()
+         );
+
+         return false;
+      }
+
+      if(!ConfirmPositionModification(
+         ticket,
+         expectedIdentifier,
+         symbol,
+         direction,
+         candidate,
+         actualTP,
+         true,
+         false
+      ))
+      {
+         Print(
+            "Stop modification not broker-confirmed. Ticket=",
+            ticket
+         );
+
+         return false;
+      }
+
+      Print(
+         "Protective stop confirmed. Ticket=",
+         ticket,
+         " SL=",
+         DoubleToString(candidate,digits)
+      );
+
+      return true;
+   }
+
+   // =====================================================
+   // ORIGINAL ENTRY RISK
+   // =====================================================
+
+   double InitialRisk(
+      SOriginalEntryContext &context
+   )
+   {
+      if(
+         !context.valid ||
+         context.entryPrice<=0.0 ||
+         context.initialStopLoss<=0.0
+      )
+         return 0.0;
+
+      return MathAbs(
+         context.entryPrice-context.initialStopLoss
+      );
+   }
+
+   double FavorableDistance(
+      ENUM_POSITION_TYPE direction,
+      double entryPrice,
+      double marketPrice
+   )
+   {
+      if(direction==POSITION_TYPE_BUY)
+         return marketPrice-entryPrice;
+
+      if(direction==POSITION_TYPE_SELL)
+         return entryPrice-marketPrice;
+
+      return 0.0;
+   }
+
+   double CurrentProfitR(
+      ENUM_POSITION_TYPE direction,
+      double entryPrice,
+      double currentPrice,
+      double initialRisk
+   )
+   {
+      if(initialRisk<=0.0)
+         return 0.0;
+
+      return FavorableDistance(
+         direction,
+         entryPrice,
+         currentPrice
+      )/initialRisk;
+   }
+
+   double PeakProfitR(
+      ENUM_POSITION_TYPE direction,
+      double entryPrice,
+      double peakPrice,
+      double initialRisk
+   )
+   {
+      return CurrentProfitR(
+         direction,
+         entryPrice,
+         peakPrice,
+         initialRisk
+      );
+   }
+
+   // =====================================================
+   // PERSISTENT PEAK PRICE
+   // =====================================================
+
+   bool UpdatePeakPrice(
+      long accountId,
+      ulong identifier,
+      ENUM_POSITION_TYPE direction,
+      double currentPrice,
+      double &peakPrice
+   )
+   {
+      if(
+         accountId<=0 ||
+         identifier==0 ||
+         currentPrice<=0.0 ||
+         !MathIsValidNumber(currentPrice)
+      )
+         return false;
+
+      double savedPeak=0.0;
+
+      bool exists=LoadNumber(
+         "PeakPrice",
+         accountId,
+         identifier,
+         savedPeak
+      );
+
+      if(!exists || savedPeak<=0.0)
+      {
+         peakPrice=currentPrice;
+
+         return SaveNumber(
+            "PeakPrice",
+            accountId,
+            identifier,
+            peakPrice
+         );
+      }
+
+      peakPrice=savedPeak;
+
+      bool improved=false;
+
+      if(direction==POSITION_TYPE_BUY)
+      {
+         if(currentPrice>peakPrice)
+         {
+            peakPrice=currentPrice;
+            improved=true;
+         }
+      }
+      else if(direction==POSITION_TYPE_SELL)
+      {
+         if(currentPrice<peakPrice)
+         {
+            peakPrice=currentPrice;
+            improved=true;
+         }
+      }
+
+      if(improved)
+      {
+         return SaveNumber(
+            "PeakPrice",
+            accountId,
+            identifier,
+            peakPrice
+         );
+      }
+
+      return true;
+   }
+
+   // =====================================================
+   // MARKET EVIDENCE / POSITION HEALTH
+   // =====================================================
+
+   double DirectionalMomentum(
+      SMarketState &state,
+      ENUM_POSITION_TYPE direction
+   )
+   {
+      double momentum=market.NormalizedMomentum(state);
+
+      return IsBuy(direction) ? momentum : -momentum;
+   }
+
+   double PositionHealthScore(
+      SMarketState &state,
+      ENUM_POSITION_TYPE direction
+   )
+   {
+      if(!state.dataValid || state.atr<=0.0)
+         return 0.0;
+
+      double score=50.0;
+
+      double momentum=DirectionalMomentum(
+         state,
+         direction
+      );
+
+      score+=ClampValue(momentum,-1.0,1.0)*18.0;
+
+      // Only count MTF readings when their history exists.
+      if(state.trendM5Available)
+      {
+         if(
+            (IsBuy(direction) && state.trendM5>0) ||
+            (!IsBuy(direction) && state.trendM5<0)
+         )
+            score+=6.0;
+         else if(state.trendM5!=0)
+            score-=6.0;
+      }
+
+      if(state.trendM15Available)
+      {
+         if(
+            (IsBuy(direction) && state.trendM15>0) ||
+            (!IsBuy(direction) && state.trendM15<0)
+         )
+            score+=7.0;
+         else if(state.trendM15!=0)
+            score-=7.0;
+      }
+
+      if(IsBuy(direction))
+      {
+         score+=(
+            state.bullishPressure-
+            state.bearishPressure
+         )*0.10;
+      }
+      else
+      {
+         score+=(
+            state.bearishPressure-
+            state.bullishPressure
+         )*0.10;
+      }
+
+      score+=(state.movementWeight-50.0)*0.12;
+      score+=(state.structureScore-50.0)*0.10;
+      score-=state.reversalRisk*0.18;
+
+      double quality=ClampValue(
+         state.dataQualityScore,
+         0.0,
+         100.0
+      );
+
+      score=50.0+(score-50.0)*(quality/100.0);
+
+      if(state.spreadAtrRatio>0.15)
+         score-=5.0;
+
+      return ClampValue(score,0.0,100.0);
+   }
+
    bool StrongContinuation(
       SMarketState &state,
       ENUM_POSITION_TYPE direction
