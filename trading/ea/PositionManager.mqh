@@ -3,735 +3,662 @@
 #define GOLD_POSITION_MANAGER
 
 #include <Trade/Trade.mqh>
-
 #include "SignalEngine.mqh"
 #include "PositionTracker.mqh"
 #include "TrailingStopManager.mqh"
 #include "MarketAnalyzer.mqh"
 #include "TradeRecovery.mqh"
 
+//+------------------------------------------------------------------+
+// GOLD SCALPER AI - POST-ENTRY POSITION INTELLIGENCE
+//
+// IMPORTANT:
+// 1. This class manages existing broker-confirmed positions only.
+// 2. It does not generate, filter, delay, or modify entry signals.
+// 3. Original entry context is used when it is available and verified.
+// 4. Missing context never results in fabricated R-multiples.
+// 5. Broker position state remains authoritative.
+// 6. Position state is persisted by account and position identifier.
+//+------------------------------------------------------------------+
+
 class CPositionManager
 {
 private:
+   CPositionTracker       tracker;
+   CTrailingStopManager   trailing;
+   CMarketAnalyzer        market;
+   CTradeRecovery         recovery;
 
-   CPositionTracker tracker;
-   CTrailingStopManager trailing;
-   CMarketAnalyzer market;
-   CTradeRecovery recovery;
+   // ---------------------------------------------------------------
+   // GENERAL HELPERS
+   // ---------------------------------------------------------------
 
-   // ---------------------------------------------------------
-   // PERSISTENT ACCOUNT-SCOPED STATE
-   // ---------------------------------------------------------
-
-   string StateKey(
-      string name,
-      long accountId,
-      ulong identifier
-   )
+   double ClampValue(double value,double minimum,double maximum)
    {
-      return "GPM_" +
-             (string)accountId + "_" +
-             (string)identifier + "_" +
-             name;
+      return MathMax(minimum,MathMin(maximum,value));
    }
-
-   bool StateDone(
-      string name,
-      long accountId,
-      ulong identifier
-   )
-   {
-      string key = StateKey(name, accountId, identifier);
-
-      return (
-         GlobalVariableCheck(key) &&
-         GlobalVariableGet(key) > 0.5
-      );
-   }
-
-   bool SaveState(
-      string name,
-      long accountId,
-      ulong identifier
-   )
-   {
-      string key = StateKey(name, accountId, identifier);
-
-      if(GlobalVariableSet(key, 1.0) == 0)
-         return false;
-
-      GlobalVariableFlush();
-      return true;
-   }
-
-   bool LoadNumber(
-      string name,
-      long accountId,
-      ulong identifier,
-      double &value
-   )
-   {
-      string key = StateKey(name, accountId, identifier);
-
-      if(!GlobalVariableCheck(key))
-         return false;
-
-      value = GlobalVariableGet(key);
-
-      return MathIsValidNumber(value);
-   }
-
-   bool SaveNumber(
-      string name,
-      long accountId,
-      ulong identifier,
-      double value
-   )
-   {
-      if(!MathIsValidNumber(value))
-         return false;
-
-      string key = StateKey(name, accountId, identifier);
-
-      if(GlobalVariableSet(key, value) == 0)
-         return false;
-
-      GlobalVariableFlush();
-      return true;
-   }
-
-   // ---------------------------------------------------------
-   // BASIC HELPERS
-   // ---------------------------------------------------------
 
    bool IsBuy(ENUM_POSITION_TYPE direction)
    {
-      return direction == POSITION_TYPE_BUY;
+      return direction==POSITION_TYPE_BUY;
    }
+
+   bool IsValidNumber(double value)
+   {
+      return MathIsValidNumber(value) &&
+             value<DBL_MAX &&
+             value>-DBL_MAX;
+   }
+
+   int VolumePrecision(string symbol)
+   {
+      double step=SymbolInfoDouble(symbol,SYMBOL_VOLUME_STEP);
+
+      if(step>=1.0)   return 0;
+      if(step>=0.1)   return 1;
+      if(step>=0.01)  return 2;
+      if(step>=0.001) return 3;
+
+      return 4;
+   }
+
+   double MinimumStopDistance(string symbol)
+   {
+      double point=SymbolInfoDouble(symbol,SYMBOL_POINT);
+
+      if(point<=0.0)
+         return 0.0;
+
+      long stopsLevel=
+         SymbolInfoInteger(symbol,SYMBOL_TRADE_STOPS_LEVEL);
+
+      long freezeLevel=
+         SymbolInfoInteger(symbol,SYMBOL_TRADE_FREEZE_LEVEL);
+
+      long required=(long)MathMax(stopsLevel,freezeLevel);
+
+      return (double)required*point;
+   }
+
+   bool IsHedgingAccount()
+   {
+      ENUM_ACCOUNT_MARGIN_MODE mode=
+         (ENUM_ACCOUNT_MARGIN_MODE)
+         AccountInfoInteger(ACCOUNT_MARGIN_MODE);
+
+      return mode==ACCOUNT_MARGIN_MODE_RETAIL_HEDGING;
+   }
+
+   // ---------------------------------------------------------------
+   // PERSISTENT PER-POSITION STATE
+   // ---------------------------------------------------------------
+
+   string StateKey(
+      long accountId,
+      ulong positionIdentifier,
+      string suffix
+   )
+   {
+      return "GPM"+
+             (string)accountId+"_"+
+             (string)positionIdentifier+"_"+
+             suffix;
+   }
+
+   double LoadNumber(
+      long accountId,
+      ulong positionIdentifier,
+      string suffix,
+      double fallback
+   )
+   {
+      string key=StateKey(
+         accountId,
+         positionIdentifier,
+         suffix
+      );
+
+      if(!GlobalVariableCheck(key))
+         return fallback;
+
+      double value=GlobalVariableGet(key);
+
+      if(!IsValidNumber(value))
+         return fallback;
+
+      return value;
+   }
+
+   void SaveNumber(
+      long accountId,
+      ulong positionIdentifier,
+      string suffix,
+      double value
+   )
+   {
+      if(!IsValidNumber(value))
+         return;
+
+      GlobalVariableSet(
+         StateKey(accountId,positionIdentifier,suffix),
+         value
+      );
+   }
+
+   bool LoadFlag(
+      long accountId,
+      ulong positionIdentifier,
+      string suffix
+   )
+   {
+      return LoadNumber(
+         accountId,
+         positionIdentifier,
+         suffix,
+         0.0
+      )>0.5;
+   }
+
+   void SaveFlag(
+      long accountId,
+      ulong positionIdentifier,
+      string suffix,
+      bool value
+   )
+   {
+      SaveNumber(
+         accountId,
+         positionIdentifier,
+         suffix,
+         value ? 1.0 : 0.0
+      );
+   }
+
+   // ---------------------------------------------------------------
+   // ORIGINAL ENTRY CONTEXT VALIDATION
+   // ---------------------------------------------------------------
 
    bool ContextMatchesPosition(
       SOriginalEntryContext &context,
-      ENUM_POSITION_TYPE direction
+      SManagedPositionSnapshot &snapshot,
+      long accountId
    )
    {
       if(!context.valid)
          return false;
 
-      if(direction == POSITION_TYPE_BUY)
-         return context.side == ORDER_TYPE_BUY;
-
-      if(direction == POSITION_TYPE_SELL)
-         return context.side == ORDER_TYPE_SELL;
-
-      return false;
-   }
-
-   int VolumePrecision(double step)
-   {
-      int digits = 0;
-
-      while(
-         digits < 8 &&
-         MathAbs(step - NormalizeDouble(step, digits))
-            > 0.00000001
-      )
-      {
-         digits++;
-      }
-
-      return digits;
-   }
-
-   double MinimumStopDistance(string symbol)
-   {
-      double point = SymbolInfoDouble(
-         symbol,
-         SYMBOL_POINT
-      );
-
-      if(point <= 0.0)
-         return 0.0;
-
-      long stops = SymbolInfoInteger(
-         symbol,
-         SYMBOL_TRADE_STOPS_LEVEL
-      );
-
-      long freeze = SymbolInfoInteger(
-         symbol,
-         SYMBOL_TRADE_FREEZE_LEVEL
-      );
-
-      return (
-         (double)MathMax(stops, freeze) + 2.0
-      ) * point;
-   }
-
-   // ---------------------------------------------------------
-   // CONFIRM BROKER POSITION STATE
-   // ---------------------------------------------------------
-
-   bool ConfirmPositionModification(
-      ulong ticket,
-      ENUM_POSITION_TYPE direction,
-      double requestedSL,
-      double requestedTP,
-      bool checkSL,
-      bool checkTP
-   )
-   {
-      if(!PositionSelectByTicket(ticket))
+      if((long)context.accountId!=accountId)
          return false;
 
-      double point = SymbolInfoDouble(
-         PositionGetString(POSITION_SYMBOL),
-         SYMBOL_POINT
-      );
+      if((ulong)context.positionIdentifier!=snapshot.identifier)
+         return false;
 
-      if(point <= 0.0)
-         point = 0.0000001;
+      if(context.entryPrice<=0.0)
+         return false;
 
-      double actualSL = PositionGetDouble(POSITION_SL);
-      double actualTP = PositionGetDouble(POSITION_TP);
+      if(context.initialVolume<=0.0)
+         return false;
 
-      if(checkSL)
-      {
-         if(requestedSL <= 0.0 || actualSL <= 0.0)
-            return false;
+      if(
+         context.side==ORDER_TYPE_BUY &&
+         snapshot.direction!=POSITION_TYPE_BUY
+      )
+         return false;
 
-         if(direction == POSITION_TYPE_BUY)
-         {
-            if(actualSL < requestedSL - point)
-               return false;
-         }
-         else
-         {
-            if(actualSL > requestedSL + point)
-               return false;
-         }
-      }
-
-      if(checkTP)
-      {
-         if(requestedTP <= 0.0 || actualTP <= 0.0)
-            return false;
-
-         if(direction == POSITION_TYPE_BUY)
-         {
-            if(actualTP < requestedTP - point)
-               return false;
-         }
-         else
-         {
-            if(actualTP > requestedTP + point)
-               return false;
-         }
-      }
+      if(
+         context.side==ORDER_TYPE_SELL &&
+         snapshot.direction!=POSITION_TYPE_SELL
+      )
+         return false;
 
       return true;
    }
 
-   // ---------------------------------------------------------
-   // PROTECTIVE STOP MANAGEMENT
-   // ---------------------------------------------------------
-
-   bool ImproveStop(
-      CTrade &trade,
-      ulong ticket,
-      string symbol,
-      ENUM_POSITION_TYPE direction,
-      double candidate,
-      double currentSL,
-      double currentTP
+   bool LoadVerifiedContext(
+      long accountId,
+      SManagedPositionSnapshot &snapshot,
+      SOriginalEntryContext &context
    )
    {
-      double point = SymbolInfoDouble(
-         symbol,
-         SYMBOL_POINT
+      ZeroMemory(context);
+
+      bool loaded=recovery.LoadEntryContext(
+         accountId,
+         snapshot.identifier,
+         context
       );
 
-      int digits = (int)SymbolInfoInteger(
-         symbol,
-         SYMBOL_DIGITS
-      );
+      if(
+         loaded &&
+         ContextMatchesPosition(context,snapshot,accountId)
+      )
+         return true;
 
-      if(candidate <= 0.0 || point <= 0.0)
-         return false;
+      ZeroMemory(context);
 
-      candidate = NormalizeDouble(candidate, digits);
+      bool recovered=
+         recovery.RecoverEntryContextFromHistory(
+            accountId,
+            snapshot.identifier,
+            snapshot.magic,
+            snapshot.symbol,
+            context
+         );
 
-      // Never loosen an existing protective stop.
-      if(IsBuy(direction))
-      {
-         if(
-            currentSL > 0.0 &&
-            candidate <= currentSL + point
-         )
-         {
-            return false;
-         }
-      }
-      else
-      {
-         if(
-            currentSL > 0.0 &&
-            candidate >= currentSL - point
-         )
-         {
-            return false;
-         }
-      }
+      if(
+         recovered &&
+         ContextMatchesPosition(context,snapshot,accountId)
+      )
+         return true;
 
-      MqlTick tick;
+      ZeroMemory(context);
+      return false;
+   }
 
-      if(!SymbolInfoTick(symbol, tick))
-         return false;
+   // ---------------------------------------------------------------
+   // BROKER-CONFIRMED POSITION MODIFICATION
+   // ---------------------------------------------------------------
 
-      double minimumDistance = MinimumStopDistance(symbol);
-
-      if(IsBuy(direction))
-      {
-         if(
-            candidate >= tick.bid ||
-            tick.bid - candidate < minimumDistance
-         )
-         {
-            return false;
-         }
-      }
-      else
-      {
-         if(
-            candidate <= tick.ask ||
-            candidate - tick.ask < minimumDistance
-         )
-         {
-            return false;
-         }
-      }
-
+   bool ConfirmPositionModification(
+      ulong ticket,
+      double expectedSL,
+      double expectedTP,
+      string symbol
+   )
+   {
       if(!PositionSelectByTicket(ticket))
          return false;
 
-      bool requested = trade.PositionModify(
-         ticket,
-         candidate,
-         currentTP
+      if(PositionGetString(POSITION_SYMBOL)!=symbol)
+         return false;
+
+      double point=SymbolInfoDouble(symbol,SYMBOL_POINT);
+
+      if(point<=0.0)
+         point=0.00001;
+
+      double actualSL=PositionGetDouble(POSITION_SL);
+      double actualTP=PositionGetDouble(POSITION_TP);
+
+      double tolerance=point*2.0;
+
+      bool slMatches=
+         expectedSL<=0.0
+         ? actualSL<=0.0
+         : MathAbs(actualSL-expectedSL)<=tolerance;
+
+      bool tpMatches=
+         expectedTP<=0.0
+         ? actualTP<=0.0
+         : MathAbs(actualTP-expectedTP)<=tolerance;
+
+      return slMatches && tpMatches;
+   }
+
+   bool ImproveStop(
+      CTrade &trade,
+      SManagedPositionSnapshot &snapshot,
+      double proposedSL
+   )
+   {
+      if(proposedSL<=0.0 || !IsValidNumber(proposedSL))
+         return false;
+
+      string symbol=snapshot.symbol;
+
+      double point=SymbolInfoDouble(symbol,SYMBOL_POINT);
+      int digits=(int)SymbolInfoInteger(symbol,SYMBOL_DIGITS);
+
+      if(point<=0.0)
+         return false;
+
+      MqlTick tick;
+
+      if(!SymbolInfoTick(symbol,tick))
+         return false;
+
+      double minimumDistance=MinimumStopDistance(symbol);
+
+      proposedSL=NormalizeDouble(proposedSL,digits);
+
+      if(IsBuy(snapshot.direction))
+      {
+         if(proposedSL>=tick.bid-minimumDistance)
+            return false;
+
+         // A buy stop may only move upward.
+         if(
+            snapshot.stopLoss>0.0 &&
+            proposedSL<=snapshot.stopLoss+point*0.5
+         )
+            return false;
+      }
+      else
+      {
+         if(proposedSL<=tick.ask+minimumDistance)
+            return false;
+
+         // A sell stop may only move downward.
+         if(
+            snapshot.stopLoss>0.0 &&
+            proposedSL>=snapshot.stopLoss-point*0.5
+         )
+            return false;
+      }
+
+      double oldTP=snapshot.takeProfit;
+
+      bool requestOK=trade.PositionModify(
+         snapshot.ticket,
+         proposedSL,
+         oldTP
       );
 
-      if(!requested)
+      uint retcode=trade.ResultRetcode();
+
+      if(
+         !requestOK ||
+         (
+            retcode!=TRADE_RETCODE_DONE &&
+            retcode!=TRADE_RETCODE_NO_CHANGES
+         )
+      )
       {
          Print(
-            "Stop modification rejected. Ticket=",
-            ticket,
-            " Retcode=",
-            trade.ResultRetcode(),
-            " ",
-            trade.ResultRetcodeDescription()
+            "PositionManager: SL modification rejected. Ticket=",
+            snapshot.ticket,
+            " Retcode=",retcode,
+            " ",trade.ResultRetcodeDescription()
          );
 
          return false;
       }
 
       if(!ConfirmPositionModification(
-         ticket,
-         direction,
-         candidate,
-         currentTP,
-         true,
-         false
+         snapshot.ticket,
+         proposedSL,
+         oldTP,
+         symbol
       ))
       {
          Print(
-            "Broker stop confirmation failed. Ticket=",
-            ticket,
-            " Requested=",
-            candidate
+            "PositionManager: SL change not confirmed by broker. Ticket=",
+            snapshot.ticket
          );
 
          return false;
       }
 
       Print(
-         "Protective stop confirmed. Ticket=",
-         ticket,
-         " SL=",
-         candidate
+         "PositionManager: protective SL confirmed. Ticket=",
+         snapshot.ticket,
+         " SL=",DoubleToString(proposedSL,digits)
       );
 
+      snapshot.stopLoss=proposedSL;
       return true;
    }
 
-   // ---------------------------------------------------------
-   // ORIGINAL RISK CALCULATION
-   // ---------------------------------------------------------
+   // ---------------------------------------------------------------
+   // ORIGINAL RISK AND PROFIT MEASUREMENT
+   // ---------------------------------------------------------------
 
-   double InitialRisk(
-      SOriginalEntryContext &context
-   )
+   double InitialRisk(SOriginalEntryContext &context)
    {
       if(
-         !context.valid ||
-         context.entryPrice <= 0.0 ||
-         context.initialStopLoss <= 0.0
+         context.entryPrice<=0.0 ||
+         context.initialStopLoss<=0.0
       )
-      {
-         return 0.0;
-      }
-
-      return MathAbs(
-         context.entryPrice -
-         context.initialStopLoss
-      );
-   }
-
-   double PartialVolume(
-      string symbol,
-      double currentVolume
-   )
-   {
-      double minimum = SymbolInfoDouble(
-         symbol,
-         SYMBOL_VOLUME_MIN
-      );
-
-      double maximum = SymbolInfoDouble(
-         symbol,
-         SYMBOL_VOLUME_MAX
-      );
-
-      double step = SymbolInfoDouble(
-         symbol,
-         SYMBOL_VOLUME_STEP
-      );
-
-      if(
-         minimum <= 0.0 ||
-         step <= 0.0 ||
-         maximum < minimum
-      )
-      {
-         return 0.0;
-      }
-
-      if(currentVolume < minimum * 2.0)
          return 0.0;
 
-      double requested = currentVolume * 0.50;
-
-      double volume = MathFloor(
-         requested / step + 0.00000001
-      ) * step;
-
-      volume = NormalizeDouble(
-         volume,
-         VolumePrecision(step)
+      double risk=MathAbs(
+         context.entryPrice-context.initialStopLoss
       );
 
-      if(volume < minimum || volume > maximum)
+      if(!IsValidNumber(risk) || risk<=0.0)
          return 0.0;
 
-      if(
-         currentVolume - volume <
-         minimum - 0.00000001
-      )
-      {
-         return 0.0;
-      }
-
-      return volume;
-   }
-
-   // ---------------------------------------------------------
-   // PERSISTENT PEAK-PROFIT TRACKER
-   // ---------------------------------------------------------
-
-   bool UpdatePeakPrice(
-      long accountId,
-      ulong identifier,
-      ENUM_POSITION_TYPE direction,
-      double currentPrice,
-      double &peakPrice
-   )
-   {
-      if(
-         accountId <= 0 ||
-         identifier == 0 ||
-         currentPrice <= 0.0
-      )
-      {
-         return false;
-      }
-
-      double savedPeak = 0.0;
-
-      bool exists = LoadNumber(
-         "PeakPrice",
-         accountId,
-         identifier,
-         savedPeak
-      );
-
-      if(!exists || savedPeak <= 0.0)
-      {
-         peakPrice = currentPrice;
-
-         return SaveNumber(
-            "PeakPrice",
-            accountId,
-            identifier,
-            peakPrice
-         );
-      }
-
-      peakPrice = savedPeak;
-
-      bool improved = false;
-
-      if(direction == POSITION_TYPE_BUY)
-      {
-         if(currentPrice > peakPrice)
-         {
-            peakPrice = currentPrice;
-            improved = true;
-         }
-      }
-      else if(direction == POSITION_TYPE_SELL)
-      {
-         if(currentPrice < peakPrice)
-         {
-            peakPrice = currentPrice;
-            improved = true;
-         }
-      }
-
-      if(improved)
-      {
-         return SaveNumber(
-            "PeakPrice",
-            accountId,
-            identifier,
-            peakPrice
-         );
-      }
-
-      return true;
-   }
-
-   double FavorableDistance(
-      ENUM_POSITION_TYPE direction,
-      double entryPrice,
-      double marketPrice
-   )
-   {
-      if(direction == POSITION_TYPE_BUY)
-         return marketPrice - entryPrice;
-
-      if(direction == POSITION_TYPE_SELL)
-         return entryPrice - marketPrice;
-
-      return 0.0;
-   }
-
-   double PeakProfitR(
-      ENUM_POSITION_TYPE direction,
-      double entryPrice,
-      double peakPrice,
-      double initialRisk
-   )
-   {
-      if(initialRisk <= 0.0)
-         return 0.0;
-
-      double favorable = FavorableDistance(
-         direction,
-         entryPrice,
-         peakPrice
-      );
-
-      return MathMax(0.0, favorable / initialRisk);
+      return risk;
    }
 
    double CurrentProfitR(
-      ENUM_POSITION_TYPE direction,
-      double entryPrice,
-      double currentPrice,
+      SManagedPositionSnapshot &snapshot,
+      SOriginalEntryContext &context,
       double initialRisk
    )
    {
-      if(initialRisk <= 0.0)
+      if(initialRisk<=0.0)
          return 0.0;
 
-      double favorable = FavorableDistance(
-         direction,
-         entryPrice,
-         currentPrice
-      );
+      double movement=
+         IsBuy(snapshot.direction)
+         ? snapshot.currentPrice-context.entryPrice
+         : context.entryPrice-snapshot.currentPrice;
 
-      return favorable / initialRisk;
+      return movement/initialRisk;
    }
 
-   // ---------------------------------------------------------
-   // PROFIT RETRACEMENT PROTECTION
-   // ---------------------------------------------------------
+   // ---------------------------------------------------------------
+   // PEAK PROFIT TRACKING
+   // ---------------------------------------------------------------
 
-   void ProtectPeakProfit(
-      CTrade &trade,
-      ulong ticket,
-      string symbol,
-      long accountId,
-      ulong identifier,
-      ENUM_POSITION_TYPE direction,
-      double entryPrice,
-      double initialRisk,
-      double currentPrice,
-      double currentSL,
-      double currentTP,
-      SMarketState &state
+   double UpdatePeakPrice(
+      SManagedPositionSnapshot &snapshot,
+      long accountId
    )
    {
-      if(
-         initialRisk <= 0.0 ||
-         entryPrice <= 0.0 ||
-         currentPrice <= 0.0
-      )
-      {
-         return;
-      }
+      double initialPeak=snapshot.openPrice;
 
-      double peakPrice = 0.0;
-
-      if(!UpdatePeakPrice(
+      double peak=LoadNumber(
          accountId,
-         identifier,
-         direction,
-         currentPrice,
-         peakPrice
-      ))
+         snapshot.identifier,
+         "PEAKPX",
+         initialPeak
+      );
+
+      if(peak<=0.0)
+         peak=initialPeak;
+
+      if(IsBuy(snapshot.direction))
       {
-         Print(
-            "Peak-profit state could not be saved. Ticket=",
-            ticket
-         );
-
-         return;
+         if(snapshot.currentPrice>peak)
+            peak=snapshot.currentPrice;
       }
-
-      double peakR = PeakProfitR(
-         direction,
-         entryPrice,
-         peakPrice,
-         initialRisk
-      );
-
-      double currentR = CurrentProfitR(
-         direction,
-         entryPrice,
-         currentPrice,
-         initialRisk
-      );
-
-      double givebackR = peakR - currentR;
-
-      if(peakR < 0.75)
-         return;
-
-      bool retracementDetected = givebackR >= 0.20;
-
-      bool momentumWarning =
-         state.dataValid &&
-         state.momentumWeakening;
-
-      if(!retracementDetected && !momentumWarning)
-         return;
-
-      double favorableDistance = FavorableDistance(
-         direction,
-         entryPrice,
-         peakPrice
-      );
-
-      if(favorableDistance <= 0.0)
-         return;
-
-      double lockedDistance = MathMax(
-         initialRisk * 0.10,
-         favorableDistance * 0.60
-      );
-
-      double candidate = 0.0;
-
-      if(direction == POSITION_TYPE_BUY)
-         candidate = entryPrice + lockedDistance;
       else
-         candidate = entryPrice - lockedDistance;
-
-      candidate = NormalizeDouble(
-         candidate,
-         (int)SymbolInfoInteger(
-            symbol,
-            SYMBOL_DIGITS
-         )
-      );
-
-      bool improved = ImproveStop(
-         trade,
-         ticket,
-         symbol,
-         direction,
-         candidate,
-         currentSL,
-         currentTP
-      );
-
-      if(improved)
       {
-         Print(
-            "Peak-profit protection confirmed. Ticket=",
-            ticket,
-            " Peak R=",
-            DoubleToString(peakR, 2),
-            " Current R=",
-            DoubleToString(currentR, 2),
-            " Giveback R=",
-            DoubleToString(givebackR, 2),
-            " New SL=",
-            candidate
-         );
+         if(snapshot.currentPrice<peak)
+            peak=snapshot.currentPrice;
       }
+
+      SaveNumber(
+         accountId,
+         snapshot.identifier,
+         "PEAKPX",
+         peak
+      );
+
+      return peak;
    }
 
-   // ---------------------------------------------------------
-   // MARKET CONDITION HELPERS
-   // ---------------------------------------------------------
+   double FavorableDistance(
+      SManagedPositionSnapshot &snapshot,
+      SOriginalEntryContext &context,
+      double peakPrice
+   )
+   {
+      if(IsBuy(snapshot.direction))
+         return MathMax(0.0,peakPrice-context.entryPrice);
+
+      return MathMax(0.0,context.entryPrice-peakPrice);
+   }
+
+   double PeakProfitR(
+      SManagedPositionSnapshot &snapshot,
+      SOriginalEntryContext &context,
+      double initialRisk,
+      double peakPrice
+   )
+   {
+      if(initialRisk<=0.0)
+         return 0.0;
+
+      return FavorableDistance(
+         snapshot,
+         context,
+         peakPrice
+      )/initialRisk;
+   }
+
+   // ---------------------------------------------------------------
+   // DIRECTIONAL MARKET EVIDENCE
+   // ---------------------------------------------------------------
+
+   double DirectionalMomentum(
+      SMarketState &state,
+      ENUM_POSITION_TYPE direction
+   )
+   {
+      double value=state.normalizedMomentum;
+
+      if(!IsBuy(direction))
+         value=-value;
+
+      return value;
+   }
+
+   double DirectionalPressure(
+      SMarketState &state,
+      ENUM_POSITION_TYPE direction
+   )
+   {
+      if(IsBuy(direction))
+         return state.bullishPressure;
+
+      return state.bearishPressure;
+   }
+
+   double OpposingPressure(
+      SMarketState &state,
+      ENUM_POSITION_TYPE direction
+   )
+   {
+      if(IsBuy(direction))
+         return state.bearishPressure;
+
+      return state.bullishPressure;
+   }
+
+   // This is an evidence score, not a probability of winning.
+   double PositionHealthScore(
+      SMarketState &state,
+      ENUM_POSITION_TYPE direction
+   )
+   {
+      if(!state.dataValid)
+         return 0.0;
+
+      double momentum=DirectionalMomentum(state,direction);
+
+      double momentumScore=
+         ClampValue((momentum+1.0)*50.0,0.0,100.0);
+
+      double primaryTrend=
+         state.trend==0
+         ? 50.0
+         : (
+            (IsBuy(direction) && state.trend>0) ||
+            (!IsBuy(direction) && state.trend<0)
+            ? 100.0 : 0.0
+         );
+
+      double m5Trend=
+         state.trendM5==0
+         ? 50.0
+         : (
+            (IsBuy(direction) && state.trendM5>0) ||
+            (!IsBuy(direction) && state.trendM5<0)
+            ? 100.0 : 0.0
+         );
+
+      double m15Trend=
+         state.trendM15==0
+         ? 50.0
+         : (
+            (IsBuy(direction) && state.trendM15>0) ||
+            (!IsBuy(direction) && state.trendM15<0)
+            ? 100.0 : 0.0
+         );
+
+      double pressure=DirectionalPressure(state,direction);
+      double opposition=OpposingPressure(state,direction);
+
+      double pressureBalance=
+         ClampValue(
+            50.0+(pressure-opposition)*0.5,
+            0.0,
+            100.0
+         );
+
+      double health=
+         momentumScore*0.20+
+         primaryTrend*0.15+
+         m5Trend*0.10+
+         m15Trend*0.10+
+         pressureBalance*0.15+
+         state.movementWeight*0.10+
+         state.marketScore*0.10+
+         state.dataQualityScore*0.10;
+
+      health-=state.reversalRisk*0.10;
+
+      if(state.phase==GOLD_PHASE_EXHAUSTION)
+         health-=10.0;
+
+      if(state.phase==GOLD_PHASE_UNSTABLE)
+         health-=15.0;
+
+      if(state.phase==GOLD_PHASE_ACCELERATION &&
+         momentum>0.0)
+         health+=5.0;
+
+      return ClampValue(health,0.0,100.0);
+   }
 
    bool StrongMomentumSupports(
       SMarketState &state,
       ENUM_POSITION_TYPE direction
    )
    {
-      if(!state.dataValid || state.atr <= 0.0)
+      if(!state.dataValid)
          return false;
 
-      double normalized = market.NormalizedMomentum(state);
+      double momentum=DirectionalMomentum(state,direction);
 
-      if(direction == POSITION_TYPE_BUY)
-      {
-         return (
-            normalized >= 0.60 &&
-            state.trend >= 0
+      if(momentum<0.60)
+         return false;
+
+      bool primaryAligned=
+         IsBuy(direction)
+         ? state.trend>=0
+         : state.trend<=0;
+
+      if(!primaryAligned)
+         return false;
+
+      bool higherTimeframeAligned=
+         (
+            IsBuy(direction) &&
+            (state.trendM5>0 || state.trendM15>0)
+         )
+         ||
+         (
+            !IsBuy(direction) &&
+            (state.trendM5<0 || state.trendM15<0)
          );
-      }
 
-      if(direction == POSITION_TYPE_SELL)
-      {
-         return (
-            normalized <= -0.60 &&
-            state.trend <= 0
-         );
-      }
-
-      return false;
+      return higherTimeframeAligned &&
+             state.movementWeight>=35.0 &&
+             state.dataQualityScore>=50.0;
    }
 
    bool StrongOppositeThesis(
@@ -739,384 +666,801 @@ private:
       ENUM_POSITION_TYPE direction
    )
    {
-      if(!state.dataValid || state.atr <= 0.0)
+      if(!state.dataValid)
          return false;
 
-      if(!state.momentumStrengthening)
+      double momentum=DirectionalMomentum(state,direction);
+
+      if(momentum>-0.80)
          return false;
 
-      double normalized = market.NormalizedMomentum(state);
+      bool primaryOpposite=
+         IsBuy(direction)
+         ? state.trend<0
+         : state.trend>0;
 
-      if(direction == POSITION_TYPE_BUY)
-      {
-         return (
-            normalized <= -0.80 &&
-            state.trend < 0
+      bool higherTimeframeOpposite=
+         (
+            IsBuy(direction) &&
+            (state.trendM5<0 || state.trendM15<0)
+         )
+         ||
+         (
+            !IsBuy(direction) &&
+            (state.trendM5>0 || state.trendM15>0)
          );
-      }
 
-      if(direction == POSITION_TYPE_SELL)
-      {
-         return (
-            normalized >= 0.80 &&
-            state.trend > 0
-         );
-      }
-
-      return false;
+      return primaryOpposite &&
+             higherTimeframeOpposite &&
+             state.reversalRisk>=55.0 &&
+             state.dataQualityScore>=50.0;
    }
 
-   // ---------------------------------------------------------
-   // PARTIAL PROFIT
-   // ---------------------------------------------------------
+   // ---------------------------------------------------------------
+   // CLOSED-CANDLE OPPOSING-EVIDENCE HYSTERESIS
+   // ---------------------------------------------------------------
 
-   void TryPartialProfit(
+   int UpdateOpposingEvidence(
+      SMarketState &state,
+      SManagedPositionSnapshot &snapshot,
+      long accountId
+   )
+   {
+      if(!state.dataValid)
+         return (int)LoadNumber(
+            accountId,
+            snapshot.identifier,
+            "OPP",
+            0.0
+         );
+
+      datetime closedBar=iTime(
+         snapshot.symbol,
+         PERIOD_M1,
+         1
+      );
+
+      if(closedBar<=0)
+         return (int)LoadNumber(
+            accountId,
+            snapshot.identifier,
+            "OPP",
+            0.0
+         );
+
+      datetime previousBar=(datetime)LoadNumber(
+         accountId,
+         snapshot.identifier,
+         "LASTBAR",
+         0.0
+      );
+
+      // Do not count the same completed candle on every timer call.
+      if(closedBar<=previousBar)
+      {
+         return (int)LoadNumber(
+            accountId,
+            snapshot.identifier,
+            "OPP",
+            0.0
+         );
+      }
+
+      SaveNumber(
+         accountId,
+         snapshot.identifier,
+         "LASTBAR",
+         (double)closedBar
+      );
+
+      int count=(int)LoadNumber(
+         accountId,
+         snapshot.identifier,
+         "OPP",
+         0.0
+      );
+
+      if(StrongOppositeThesis(state,snapshot.direction))
+      {
+         count++;
+      }
+      else
+      {
+         // Gradual decay prevents one neutral candle from erasing
+         // all evidence, while allowing recovery to reduce the count.
+         count=MathMax(0,count-1);
+      }
+
+      count=(int)ClampValue(count,0.0,10.0);
+
+      SaveNumber(
+         accountId,
+         snapshot.identifier,
+         "OPP",
+         (double)count
+      );
+
+      return count;
+   }
+
+   // ---------------------------------------------------------------
+   // PEAK-PROFIT PROTECTION
+   // ---------------------------------------------------------------
+
+   bool ProtectPeakProfit(
       CTrade &trade,
-      ulong ticket,
-      string symbol,
-      long accountId,
-      ulong identifier,
-      ENUM_POSITION_TYPE direction,
+      SManagedPositionSnapshot &snapshot,
+      SOriginalEntryContext &context,
+      double initialRisk,
+      double peakPrice,
+      double currentR,
+      double peakR,
       SMarketState &state
    )
    {
-      // Partial close is restricted to hedging accounts.
+      if(initialRisk<=0.0 || peakR<0.75)
+         return false;
+
+      double giveback=peakR-currentR;
+
+      bool momentumDeteriorating=
+         state.dataValid &&
+         (
+            state.momentumWeakening ||
+            state.reversalRisk>=65.0 ||
+            state.phase==GOLD_PHASE_EXHAUSTION ||
+            state.phase==GOLD_PHASE_UNSTABLE
+         );
+
+      if(giveback<0.20 && !momentumDeteriorating)
+         return false;
+
+      double lockDistance=
+         MathMax(
+            initialRisk*0.10,
+            FavorableDistance(snapshot,context,peakPrice)*0.60
+         );
+
+      double candidate=
+         IsBuy(snapshot.direction)
+         ? context.entryPrice+lockDistance
+         : context.entryPrice-lockDistance;
+
+      return ImproveStop(
+         trade,
+         snapshot,
+         candidate
+      );
+   }
+
+   // ---------------------------------------------------------------
+   // PARTIAL PROFIT MANAGEMENT
+   // ---------------------------------------------------------------
+
+   double PartialVolume(
+      string symbol,
+      double currentVolume
+   )
+   {
+      double minimum=SymbolInfoDouble(
+         symbol,
+         SYMBOL_VOLUME_MIN
+      );
+
+      double step=SymbolInfoDouble(
+         symbol,
+         SYMBOL_VOLUME_STEP
+      );
+
       if(
-         AccountInfoInteger(ACCOUNT_MARGIN_MODE) !=
-         ACCOUNT_MARGIN_MODE_RETAIL_HEDGING
+         minimum<=0.0 ||
+         step<=0.0 ||
+         currentVolume<=minimum
       )
-      {
-         return;
-      }
+         return 0.0;
+
+      double requested=currentVolume*0.50;
+
+      double closeVolume=
+         MathFloor(requested/step)*step;
+
+      closeVolume=NormalizeDouble(
+         closeVolume,
+         VolumePrecision(symbol)
+      );
+
+      double remaining=currentVolume-closeVolume;
+
+      if(
+         closeVolume<minimum ||
+         remaining<minimum
+      )
+         return 0.0;
+
+      return closeVolume;
+   }
+
+   bool TryPartialProfit(
+      CTrade &trade,
+      SManagedPositionSnapshot &snapshot,
+      long accountId,
+      double currentR,
+      SMarketState &state
+   )
+   {
+      if(!IsHedgingAccount())
+         return false;
+
+      if(currentR<1.0)
+         return false;
+
+      if(LoadFlag(
+         accountId,
+         snapshot.identifier,
+         "PART"
+      ))
+         return false;
 
       if(!state.dataValid)
-         return;
+         return false;
 
-      if(!market.SupportsDirection(state, direction))
-         return;
+      if(!StrongMomentumSupports(state,snapshot.direction))
+         return false;
 
-      if(StateDone(
-         "PartialDone",
-         accountId,
-         identifier
-      ))
-      {
-         return;
-      }
+      if(state.spreadScore<35.0)
+         return false;
 
-      if(!PositionSelectByTicket(ticket))
-         return;
-
-      double currentVolume = PositionGetDouble(
-         POSITION_VOLUME
+      double closeVolume=PartialVolume(
+         snapshot.symbol,
+         snapshot.currentVolume
       );
 
-      double closeVolume = PartialVolume(
-         symbol,
-         currentVolume
-      );
+      if(closeVolume<=0.0)
+         return false;
 
-      if(closeVolume <= 0.0)
-         return;
-
-      bool requested = trade.PositionClosePartial(
-         ticket,
+      bool requestOK=trade.PositionClosePartial(
+         snapshot.ticket,
          closeVolume
       );
 
-      if(!requested)
+      uint retcode=trade.ResultRetcode();
+
+      if(
+         !requestOK ||
+         (
+            retcode!=TRADE_RETCODE_DONE &&
+            retcode!=TRADE_RETCODE_DONE_PARTIAL
+         )
+      )
       {
          Print(
-            "Partial close rejected. Ticket=",
-            ticket,
-            " Retcode=",
-            trade.ResultRetcode(),
-            " ",
-            trade.ResultRetcodeDescription()
+            "PositionManager: partial close rejected. Ticket=",
+            snapshot.ticket,
+            " Retcode=",retcode,
+            " ",trade.ResultRetcodeDescription()
          );
 
-         return;
+         return false;
       }
 
-      if(!PositionSelectByTicket(ticket))
+      // Verify the actual broker volume after the close.
+      if(!PositionSelectByTicket(snapshot.ticket))
       {
-         SaveState(
-            "PartialDone",
-            accountId,
-            identifier
-         );
-
          Print(
-            "Position disappeared after partial close. Ticket=",
-            ticket
+            "PositionManager: position disappeared after partial close. Ticket=",
+            snapshot.ticket
          );
 
-         return;
+         return false;
       }
 
-      double remaining = PositionGetDouble(
-         POSITION_VOLUME
+      double remaining=PositionGetDouble(POSITION_VOLUME);
+
+      double tolerance=
+         SymbolInfoDouble(
+            snapshot.symbol,
+            SYMBOL_VOLUME_STEP
+         )*0.5;
+
+      if(
+         remaining<=0.0 ||
+         remaining>=snapshot.currentVolume-tolerance
+      )
+      {
+         Print(
+            "PositionManager: partial close volume not confirmed. Ticket=",
+            snapshot.ticket
+         );
+
+         return false;
+      }
+
+      SaveFlag(
+         accountId,
+         snapshot.identifier,
+         "PART",
+         true
       );
 
-      if(remaining < currentVolume - 0.00000001)
-      {
-         SaveState(
-            "PartialDone",
-            accountId,
-            identifier
-         );
+      snapshot.currentVolume=remaining;
 
-         Print(
-            "Partial close confirmed. Ticket=",
-            ticket,
-            " Previous volume=",
-            currentVolume,
-            " Remaining volume=",
-            remaining
-         );
-      }
-      else
-      {
-         Print(
-            "Partial close not confirmed by broker. Ticket=",
-            ticket
-         );
-      }
+      Print(
+         "PositionManager: partial profit confirmed. Ticket=",
+         snapshot.ticket,
+         " Closed=",DoubleToString(
+            closeVolume,
+            VolumePrecision(snapshot.symbol)
+         ),
+         " Remaining=",DoubleToString(
+            remaining,
+            VolumePrecision(snapshot.symbol)
+         )
+      );
+
+      return true;
    }
 
-   // ---------------------------------------------------------
-   // TAKE-PROFIT EXTENSION
-   // ---------------------------------------------------------
+   // ---------------------------------------------------------------
+   // CONTINUATION / RUNNER MANAGEMENT
+   // ---------------------------------------------------------------
 
-   void TryExtendTarget(
+   bool TryExtendTakeProfit(
       CTrade &trade,
-      ulong ticket,
-      string symbol,
+      SManagedPositionSnapshot &snapshot,
+      SOriginalEntryContext &context,
       long accountId,
-      ulong identifier,
-      ENUM_POSITION_TYPE direction,
       double initialRisk,
+      double currentR,
       SMarketState &state
    )
    {
-      if(initialRisk <= 0.0)
-         return;
+      if(initialRisk<=0.0 || currentR<1.0)
+         return false;
 
-      if(!StrongMomentumSupports(state, direction))
-         return;
+      if(snapshot.takeProfit<=0.0)
+         return false;
 
-      if(StateDone(
-         "TargetExtended",
+      if(LoadFlag(
          accountId,
-         identifier
+         snapshot.identifier,
+         "EXT"
       ))
-      {
-         return;
-      }
+         return false;
 
-      if(!PositionSelectByTicket(ticket))
-         return;
+      if(!state.dataValid)
+         return false;
 
-      double currentTP = PositionGetDouble(POSITION_TP);
-      double currentSL = PositionGetDouble(POSITION_SL);
+      if(!StrongMomentumSupports(state,snapshot.direction))
+         return false;
 
-      if(currentTP <= 0.0)
-         return;
+      if(
+         state.phase!=GOLD_PHASE_TRENDING &&
+         state.phase!=GOLD_PHASE_ACCELERATION
+      )
+         return false;
 
-      double point = SymbolInfoDouble(
-         symbol,
-         SYMBOL_POINT
-      );
+      if(state.reversalRisk>=55.0 || state.spreadScore<40.0)
+         return false;
 
-      int digits = (int)SymbolInfoInteger(
-         symbol,
+      int digits=(int)SymbolInfoInteger(
+         snapshot.symbol,
          SYMBOL_DIGITS
       );
 
-      if(point <= 0.0)
-         return;
+      double newTP=
+         IsBuy(snapshot.direction)
+         ? snapshot.takeProfit+initialRisk*0.50
+         : snapshot.takeProfit-initialRisk*0.50;
 
-      double extension = initialRisk * 0.50;
-
-      double candidate = IsBuy(direction)
-         ? currentTP + extension
-         : currentTP - extension;
-
-      candidate = NormalizeDouble(candidate, digits);
+      newTP=NormalizeDouble(newTP,digits);
 
       MqlTick tick;
 
-      if(!SymbolInfoTick(symbol, tick))
-         return;
+      if(!SymbolInfoTick(snapshot.symbol,tick))
+         return false;
 
-      double minimumDistance = MinimumStopDistance(symbol);
+      double minimumDistance=MinimumStopDistance(snapshot.symbol);
 
-      if(IsBuy(direction))
+      if(IsBuy(snapshot.direction))
       {
-         if(
-            candidate <= currentTP + point ||
-            candidate - tick.ask < minimumDistance
-         )
-         {
-            return;
-         }
+         if(newTP<=tick.ask+minimumDistance)
+            return false;
       }
       else
       {
-         if(
-            candidate >= currentTP - point ||
-            tick.bid - candidate < minimumDistance
-         )
-         {
-            return;
-         }
+         if(newTP>=tick.bid-minimumDistance)
+            return false;
       }
 
-      bool requested = trade.PositionModify(
-         ticket,
-         currentSL,
-         candidate
+      bool requestOK=trade.PositionModify(
+         snapshot.ticket,
+         snapshot.stopLoss,
+         newTP
       );
 
-      if(!requested)
+      uint retcode=trade.ResultRetcode();
+
+      if(
+         !requestOK ||
+         (
+            retcode!=TRADE_RETCODE_DONE &&
+            retcode!=TRADE_RETCODE_NO_CHANGES
+         )
+      )
       {
          Print(
-            "TP extension rejected. Ticket=",
-            ticket,
-            " Retcode=",
-            trade.ResultRetcode(),
-            " ",
-            trade.ResultRetcodeDescription()
+            "PositionManager: TP extension rejected. Ticket=",
+            snapshot.ticket,
+            " Retcode=",retcode
          );
 
-         return;
+         return false;
       }
 
       if(!ConfirmPositionModification(
-         ticket,
-         direction,
-         currentSL,
-         candidate,
-         false,
-         true
+         snapshot.ticket,
+         snapshot.stopLoss,
+         newTP,
+         snapshot.symbol
       ))
       {
          Print(
-            "TP extension not confirmed. Ticket=",
-            ticket,
-            " Requested=",
-            candidate
+            "PositionManager: TP extension not broker-confirmed. Ticket=",
+            snapshot.ticket
          );
 
-         return;
+         return false;
       }
 
-      SaveState(
-         "TargetExtended",
+      SaveFlag(
          accountId,
-         identifier
+         snapshot.identifier,
+         "EXT",
+         true
       );
 
+      snapshot.takeProfit=newTP;
+
       Print(
-         "TP extension confirmed. Ticket=",
-         ticket,
-         " New TP=",
+         "PositionManager: continuation TP extension confirmed. Ticket=",
+         snapshot.ticket,
+         " New TP=",DoubleToString(newTP,digits)
+      );
+
+      return true;
+   }
+
+   // ---------------------------------------------------------------
+   // ADAPTIVE ATR TRAILING
+   // ---------------------------------------------------------------
+
+   void ApplyAdaptiveTrailing(
+      CTrade &trade,
+      SManagedPositionSnapshot &snapshot,
+      SOriginalEntryContext &context,
+      double initialRisk,
+      double currentR,
+      SMarketState &state
+   )
+   {
+      if(initialRisk<=0.0 || currentR<0.50)
+         return;
+
+      if(!state.dataValid || state.atr<=0.0)
+         return;
+
+      double distance=trailing.AdaptiveDistance(
+         snapshot.symbol,
+         state.atr,
+         state.volatilityRatio
+      );
+
+      if(distance<=0.0)
+         return;
+
+      // Allow more room during healthy acceleration.
+      // Tighten when the market becomes exhausted or unstable.
+      if(state.phase==GOLD_PHASE_ACCELERATION)
+         distance*=1.20;
+
+      if(state.phase==GOLD_PHASE_EXHAUSTION)
+         distance*=0.75;
+
+      if(state.phase==GOLD_PHASE_UNSTABLE)
+         distance*=0.60;
+
+      if(state.reversalRisk>=70.0)
+         distance*=0.75;
+
+      double point=SymbolInfoDouble(
+         snapshot.symbol,
+         SYMBOL_POINT
+      );
+
+      int digits=(int)SymbolInfoInteger(
+         snapshot.symbol,
+         SYMBOL_DIGITS
+      );
+
+      if(point<=0.0)
+         return;
+
+      double candidate=trailing.ImprovedStop(
+         snapshot.direction,
+         snapshot.currentPrice,
+         snapshot.stopLoss,
+         distance,
+         point,
+         digits
+      );
+
+      // Do not allow this trailing stage to put the stop behind
+      // the original entry once the position has earned +0.5R.
+      if(IsBuy(snapshot.direction))
+      {
+         double minimumLock=
+            context.entryPrice+initialRisk*0.05;
+
+         candidate=MathMax(candidate,minimumLock);
+      }
+      else
+      {
+         double maximumLock=
+            context.entryPrice-initialRisk*0.05;
+
+         if(candidate<=0.0)
+            candidate=maximumLock;
+         else
+            candidate=MathMin(candidate,maximumLock);
+      }
+
+      ImproveStop(
+         trade,
+         snapshot,
          candidate
       );
    }
 
-   // ---------------------------------------------------------
-   // INVALIDATED TRADE THESIS
-   // ---------------------------------------------------------
+   // ---------------------------------------------------------------
+   // INVALIDATION / GRADUATED EXIT
+   // ---------------------------------------------------------------
 
-   bool CloseInvalidatedPosition(
+   bool ClosePositionConfirmed(
       CTrade &trade,
-      ulong ticket,
-      long accountId,
-      ulong identifier,
-      SManagedPositionSnapshot &snapshot,
-      SMarketState &state
+      SManagedPositionSnapshot &snapshot
    )
    {
-      if(!StrongOppositeThesis(
-         state,
-         snapshot.direction
-      ))
-      {
-         return false;
-      }
+      double oldVolume=snapshot.currentVolume;
 
-      if(snapshot.floatingProfit >= 0.0)
-         return false;
+      bool requestOK=trade.PositionClose(snapshot.ticket);
 
-      if(StateDone(
-         "ThesisExit",
-         accountId,
-         identifier
-      ))
-      {
-         return false;
-      }
+      uint retcode=trade.ResultRetcode();
 
-      if(!PositionSelectByTicket(ticket))
-         return false;
-
-      bool requested = trade.PositionClose(ticket);
-
-      if(!requested)
+      if(
+         !requestOK ||
+         (
+            retcode!=TRADE_RETCODE_DONE &&
+            retcode!=TRADE_RETCODE_DONE_PARTIAL
+         )
+      )
       {
          Print(
-            "Thesis exit rejected. Ticket=",
-            ticket,
-            " Retcode=",
-            trade.ResultRetcode(),
-            " ",
-            trade.ResultRetcodeDescription()
+            "PositionManager: invalidation close rejected. Ticket=",
+            snapshot.ticket,
+            " Retcode=",retcode,
+            " ",trade.ResultRetcodeDescription()
          );
 
          return false;
       }
 
-      if(!PositionSelectByTicket(ticket))
+      if(!PositionSelectByTicket(snapshot.ticket))
       {
-         SaveState(
-            "ThesisExit",
-            accountId,
-            identifier
-         );
-
          Print(
-            "Thesis invalidation close confirmed. Ticket=",
-            ticket
+            "PositionManager: position closure confirmed. Ticket=",
+            snapshot.ticket
          );
 
          return true;
       }
 
+      double remaining=PositionGetDouble(POSITION_VOLUME);
+
+      if(remaining<oldVolume)
+      {
+         Print(
+            "PositionManager: close reduced position volume but did not ",
+            "fully close it. Ticket=",snapshot.ticket,
+            " Remaining=",DoubleToString(remaining,2)
+         );
+
+         return false;
+      }
+
       Print(
-         "Thesis exit not confirmed. Ticket=",
-         ticket,
-         " Remaining volume=",
-         PositionGetDouble(POSITION_VOLUME)
+         "PositionManager: broker did not confirm position closure. Ticket=",
+         snapshot.ticket
       );
 
       return false;
    }
 
-   // ---------------------------------------------------------
-   // MANAGE ONE POSITION
-   // ---------------------------------------------------------
+   bool CloseInvalidatedPosition(
+      CTrade &trade,
+      SManagedPositionSnapshot &snapshot,
+      SOriginalEntryContext &context,
+      double currentR,
+      double peakR,
+      int opposingCandles,
+      SMarketState &state
+   )
+   {
+      if(!state.dataValid)
+         return false;
+
+      if(opposingCandles<3)
+         return false;
+
+      if(!StrongOppositeThesis(state,snapshot.direction))
+         return false;
+
+      // A losing position can be exited after persistent, strong
+      // invalidation. One opposing tick or one candle is insufficient.
+      if(currentR<0.0)
+      {
+         Print(
+            "PositionManager: persistent thesis invalidation. ",
+            "Closing losing position. Ticket=",snapshot.ticket,
+            " R=",DoubleToString(currentR,2),
+            " Opposing candles=",opposingCandles
+         );
+
+         return ClosePositionConfirmed(trade,snapshot);
+      }
+
+      // For winners, require substantially stronger evidence:
+      // a meaningful peak-profit giveback, exhausted/unstable market,
+      // and at least three completed candles of opposing evidence.
+      bool severeMarket=
+         state.reversalRisk>=75.0 &&
+         (
+            state.phase==GOLD_PHASE_EXHAUSTION ||
+            state.phase==GOLD_PHASE_UNSTABLE
+         );
+
+      bool meaningfulGiveback=
+         peakR>=0.75 &&
+         (peakR-currentR)>=0.50;
+
+      if(severeMarket && meaningfulGiveback && currentR>0.0)
+      {
+         Print(
+            "PositionManager: severe persistent reversal in winner. ",
+            "Protecting remaining profit by closing. Ticket=",
+            snapshot.ticket,
+            " Current R=",DoubleToString(currentR,2),
+            " Peak R=",DoubleToString(peakR,2)
+         );
+
+         return ClosePositionConfirmed(trade,snapshot);
+      }
+
+      // Otherwise, keep the position alive and let protective
+      // stop management handle the deterioration.
+      return false;
+   }
+
+   // ---------------------------------------------------------------
+   // CONSERVATIVE MANAGEMENT WHEN ENTRY CONTEXT IS MISSING
+   // ---------------------------------------------------------------
+
+   void ManageWithoutOriginalContext(
+      CTrade &trade,
+      SManagedPositionSnapshot &snapshot,
+      SMarketState &state
+   )
+   {
+      // No original SL means no trustworthy initial R.
+      // Do not fabricate R, partial-close thresholds, or TP extensions.
+      if(
+         !state.dataValid ||
+         state.atr<=0.0 ||
+         snapshot.openPrice<=0.0 ||
+         snapshot.currentPrice<=0.0
+      )
+         return;
+
+      double favorableMove=
+         IsBuy(snapshot.direction)
+         ? snapshot.currentPrice-snapshot.openPrice
+         : snapshot.openPrice-snapshot.currentPrice;
+
+      // Only begin fallback protection after price has moved at least
+      // 0.75 ATR in favor. This is ATR-based, not an invented R value.
+      if(favorableMove<state.atr*0.75)
+         return;
+
+      double point=SymbolInfoDouble(
+         snapshot.symbol,
+         SYMBOL_POINT
+      );
+
+      int digits=(int)SymbolInfoInteger(
+         snapshot.symbol,
+         SYMBOL_DIGITS
+      );
+
+      if(point<=0.0)
+         return;
+
+      double distance=trailing.AdaptiveDistance(
+         snapshot.symbol,
+         state.atr,
+         state.volatilityRatio
+      );
+
+      if(distance<=0.0)
+         return;
+
+      if(state.phase==GOLD_PHASE_EXHAUSTION)
+         distance*=0.75;
+
+      if(state.phase==GOLD_PHASE_UNSTABLE)
+         distance*=0.60;
+
+      double candidate=trailing.ImprovedStop(
+         snapshot.direction,
+         snapshot.currentPrice,
+         snapshot.stopLoss,
+         distance,
+         point,
+         digits
+      );
+
+      // Once fallback management has a meaningful favorable move,
+      // lock a small ATR-based amount without claiming it is 0.1R.
+      double lockDistance=state.atr*0.10;
+
+      if(IsBuy(snapshot.direction))
+      {
+         candidate=MathMax(
+            candidate,
+            snapshot.openPrice+lockDistance
+         );
+      }
+      else
+      {
+         double lockPrice=snapshot.openPrice-lockDistance;
+
+         if(candidate<=0.0)
+            candidate=lockPrice;
+         else
+            candidate=MathMin(candidate,lockPrice);
+      }
+
+      ImproveStop(
+         trade,
+         snapshot,
+         candidate
+      );
+   }
+
+   // ---------------------------------------------------------------
+   // SINGLE-POSITION SUPERVISOR
+   // ---------------------------------------------------------------
 
    void ManageOne(
       CTrade &trade,
+      ulong ticket,
       string symbol,
       long magic,
       long accountId,
-      ulong ticket,
       SMarketState &state
    )
    {
       SManagedPositionSnapshot snapshot;
+
+      ZeroMemory(snapshot);
 
       if(!tracker.ReadSnapshot(
          ticket,
@@ -1124,296 +1468,168 @@ private:
          magic,
          snapshot
       ))
-      {
          return;
-      }
 
       if(!snapshot.valid)
          return;
 
+      if(snapshot.ticket==0 || snapshot.identifier==0)
+         return;
+
+      if(snapshot.currentVolume<=0.0)
+         return;
+
+      if(snapshot.openPrice<=0.0 || snapshot.currentPrice<=0.0)
+         return;
+
       SOriginalEntryContext context;
 
-      bool hasContext = recovery.LoadEntryContext(
+      ZeroMemory(context);
+
+      bool contextAvailable=LoadVerifiedContext(
          accountId,
-         snapshot.identifier,
+         snapshot,
          context
       );
 
-      // ------------------------------------------------------
-      // NEW: RECOVER MISSING CONTEXT FROM BROKER HISTORY
-      // ------------------------------------------------------
-
-      if(!hasContext)
-      {
-         hasContext = recovery.RecoverEntryContextFromHistory(
-            accountId,
-            snapshot.identifier,
-            magic,
-            symbol,
-            context
-         );
-
-         if(hasContext)
-         {
-            Print(
-               "Position manager restored entry context. ",
-               "Ticket=",
-               ticket,
-               " Identifier=",
-               snapshot.identifier,
-               " Recovered=",
-               context.historyRecovered,
-               " Signal context available=",
-               context.signalContextAvailable
-            );
-         }
-      }
-
-      if(
-         hasContext &&
-         !ContextMatchesPosition(
-            context,
-            snapshot.direction
-         )
-      )
-      {
-         hasContext = false;
-         context.valid = false;
-
-         Print(
-            "Entry context direction mismatch. ",
-            "R-based management disabled. Identifier=",
-            snapshot.identifier
-         );
-      }
-
-      if(!hasContext)
+      // Missing or unrecoverable context does not disable all
+      // protection. It only disables actions requiring original R.
+      if(!contextAvailable)
       {
          Print(
-            "Original entry context unavailable. ",
-            "Existing broker SL/TP remain active. ",
-            "Identifier=",
+            "PositionManager: original entry context unavailable. ",
+            "Using conservative ATR fallback. Position ID=",
             snapshot.identifier
          );
 
-         return;
-      }
-
-      double initialRisk = InitialRisk(context);
-
-      if(initialRisk <= 0.0)
-      {
-         Print(
-            "Invalid original risk. R-based management ",
-            "disabled. Ticket=",
-            ticket
-         );
-
-         return;
-      }
-
-      double entryPrice = context.entryPrice;
-
-      double favorableMovement = FavorableDistance(
-         snapshot.direction,
-         entryPrice,
-         snapshot.currentPrice
-      );
-
-      double rMultiple = favorableMovement / initialRisk;
-
-      // ------------------------------------------------------
-      // UPDATE PEAK PRICE EVERY MANAGEMENT CYCLE
-      // ------------------------------------------------------
-
-      double peakPrice = 0.0;
-
-      if(!UpdatePeakPrice(
-         accountId,
-         snapshot.identifier,
-         snapshot.direction,
-         snapshot.currentPrice,
-         peakPrice
-      ))
-      {
-         Print(
-            "Could not update peak-price state. Ticket=",
-            ticket
-         );
-      }
-
-      // ------------------------------------------------------
-      // INVALIDATED TRADE THESIS
-      // ------------------------------------------------------
-
-      if(state.dataValid)
-      {
-         if(CloseInvalidatedPosition(
+         ManageWithoutOriginalContext(
             trade,
-            ticket,
-            accountId,
-            snapshot.identifier,
             snapshot,
             state
-         ))
-         {
-            return;
-         }
-      }
-
-      // ------------------------------------------------------
-      // +1R PROFIT PROTECTION
-      // ------------------------------------------------------
-
-      if(rMultiple >= 1.0)
-      {
-         double protectedPrice = IsBuy(snapshot.direction)
-            ? entryPrice + initialRisk * 0.10
-            : entryPrice - initialRisk * 0.10;
-
-         ImproveStop(
-            trade,
-            ticket,
-            symbol,
-            snapshot.direction,
-            protectedPrice,
-            snapshot.stopLoss,
-            snapshot.takeProfit
          );
 
-         if(!PositionSelectByTicket(ticket))
-            return;
-
-         if(state.dataValid)
-         {
-            TryPartialProfit(
-               trade,
-               ticket,
-               symbol,
-               accountId,
-               snapshot.identifier,
-               snapshot.direction,
-               state
-            );
-
-            TryExtendTarget(
-               trade,
-               ticket,
-               symbol,
-               accountId,
-               snapshot.identifier,
-               snapshot.direction,
-               initialRisk,
-               state
-            );
-         }
+         return;
       }
 
-      // ------------------------------------------------------
-      // PEAK-PROFIT PROTECTION
-      //
-      // IMPORTANT:
-      // This is evaluated even if current R has fallen below
-      // +0.5R. A previously profitable position can therefore
-      // still trigger protection after a retracement.
-      // ------------------------------------------------------
+      double initialRisk=InitialRisk(context);
 
-      if(!PositionSelectByTicket(ticket))
+      if(initialRisk<=0.0)
+      {
+         Print(
+            "PositionManager: original risk is unavailable. ",
+            "Using conservative ATR fallback. Position ID=",
+            snapshot.identifier
+         );
+
+         ManageWithoutOriginalContext(
+            trade,
+            snapshot,
+            state
+         );
+
          return;
+      }
 
-      double latestSL = PositionGetDouble(POSITION_SL);
-      double latestTP = PositionGetDouble(POSITION_TP);
+      double peakPrice=UpdatePeakPrice(
+         snapshot,
+         accountId
+      );
 
+      double currentR=CurrentProfitR(
+         snapshot,
+         context,
+         initialRisk
+      );
+
+      double peakR=PeakProfitR(
+         snapshot,
+         context,
+         initialRisk,
+         peakPrice
+      );
+
+      // Persistent opposing evidence is updated only once per
+      // newly completed M1 candle.
+      int opposingCandles=UpdateOpposingEvidence(
+         state,
+         snapshot,
+         accountId
+      );
+
+      double health=PositionHealthScore(
+         state,
+         snapshot.direction
+      );
+
+      Print(
+         "PositionManager: ticket=",snapshot.ticket,
+         " ID=",snapshot.identifier,
+         " R=",DoubleToString(currentR,2),
+         " PeakR=",DoubleToString(peakR,2),
+         " Health=",DoubleToString(health,1),
+         " Market=",market.GradeLabel(state.marketGrade),
+         " Phase=",(int)state.phase,
+         " OpposingBars=",opposingCandles
+      );
+
+      // First protect already-earned profit.
       ProtectPeakProfit(
          trade,
-         ticket,
-         symbol,
-         accountId,
-         snapshot.identifier,
-         snapshot.direction,
-         entryPrice,
+         snapshot,
+         context,
          initialRisk,
-         snapshot.currentPrice,
-         latestSL,
-         latestTP,
+         peakPrice,
+         currentR,
+         peakR,
          state
       );
 
-      // ------------------------------------------------------
-      // VOLATILITY-AWARE TRAILING AFTER +0.5R
-      // ------------------------------------------------------
-
-      if(
-         rMultiple < 0.50 ||
-         !state.dataValid ||
-         state.atr <= 0.0
-      )
-      {
-         return;
-      }
-
-      if(!PositionSelectByTicket(ticket))
-         return;
-
-      double currentSL = PositionGetDouble(POSITION_SL);
-      double currentTP = PositionGetDouble(POSITION_TP);
-
-      double point = SymbolInfoDouble(
-         symbol,
-         SYMBOL_POINT
-      );
-
-      int digits = (int)SymbolInfoInteger(
-         symbol,
-         SYMBOL_DIGITS
-      );
-
-      if(point <= 0.0)
-         return;
-
-      double distance = trailing.AdaptiveDistance(
-         symbol,
-         state.atr,
-         state.volatilityRatio
-      );
-
-      if(distance <= 0.0)
-         return;
-
-      if(state.momentumWeakening)
-      {
-         distance = MathMax(
-            MinimumStopDistance(symbol),
-            distance * 0.80
-         );
-      }
-
-      double candidate = trailing.ImprovedStop(
-         snapshot.direction,
-         snapshot.currentPrice,
-         currentSL,
-         distance,
-         point,
-         digits
-      );
-
-      if(candidate <= 0.0)
-         return;
-
-      ImproveStop(
+      // A persistent thesis failure may close a losing position.
+      // A winning position requires much stronger reversal evidence.
+      if(CloseInvalidatedPosition(
          trade,
-         ticket,
-         symbol,
-         snapshot.direction,
-         candidate,
-         currentSL,
-         currentTP
+         snapshot,
+         context,
+         currentR,
+         peakR,
+         opposingCandles,
+         state
+      ))
+         return;
+
+      // Partial profits and runner extension are independent actions.
+      TryPartialProfit(
+         trade,
+         snapshot,
+         accountId,
+         currentR,
+         state
+      );
+
+      TryExtendTakeProfit(
+         trade,
+         snapshot,
+         context,
+         accountId,
+         initialRisk,
+         currentR,
+         state
+      );
+
+      // ATR trailing starts after +0.5R. It never loosens an SL.
+      ApplyAdaptiveTrailing(
+         trade,
+         snapshot,
+         context,
+         initialRisk,
+         currentR,
+         state
       );
    }
 
-   // ---------------------------------------------------------
-   // MANAGE ALL POSITIONS
-   // ---------------------------------------------------------
+   // ---------------------------------------------------------------
+   // ALL-POSITION SUPERVISOR
+   // ---------------------------------------------------------------
 
    void ManageAll(
       CTrade &trade,
@@ -1423,79 +1639,69 @@ private:
    )
    {
       if(
-         symbol == "" ||
-         magic <= 0 ||
-         accountId <= 0
+         symbol=="" ||
+         magic<=0 ||
+         accountId<=0
       )
-      {
          return;
-      }
 
       SMarketState state;
 
-      state.atr = 0.0;
-      state.averageRange = 0.0;
-      state.volatilityRatio = 0.0;
-      state.momentum = 0.0;
-      state.previousMomentum = 0.0;
-      state.trend = 0;
-      state.momentumStrengthening = false;
-      state.momentumWeakening = false;
-      state.dataValid = false;
+      ZeroMemory(state);
 
-      bool analysisAvailable = market.Analyze(
+      bool marketAvailable=market.Analyze(
          symbol,
          PERIOD_M1,
          state
       );
 
-      if(!analysisAvailable)
+      if(!marketAvailable)
       {
-         state.dataValid = false;
-
          Print(
-            "Market analysis unavailable for ",
-            symbol,
-            ". Continuing basic position protection."
+            "PositionManager: market analysis unavailable. ",
+            "R-based context protection remains active; ",
+            "market-dependent actions are skipped."
          );
       }
 
+      int total=tracker.Count(symbol,magic);
+
+      if(total<=0)
+         return;
+
+      // Snapshot ticket list before management. Partial closes or
+      // broker-side changes can otherwise alter position indexing.
       ulong tickets[];
 
-      int total = PositionsTotal();
+      ArrayResize(tickets,total);
 
-      ArrayResize(tickets, total);
+      int collected=0;
 
-      int used = 0;
-
-      for(int i = total - 1; i >= 0; i--)
+      for(int i=0;i<total;i++)
       {
-         ulong ticket = PositionGetTicket(i);
+         ulong ticket=tracker.TicketAt(
+            symbol,
+            magic,
+            i
+         );
 
-         if(ticket == 0)
+         if(ticket==0)
             continue;
 
-         if(tracker.IsManagedPosition(
-            ticket,
-            symbol,
-            magic
-         ))
-         {
-            tickets[used] = ticket;
-            used++;
-         }
+         tickets[collected]=ticket;
+         collected++;
       }
 
-      ArrayResize(tickets, used);
+      ArrayResize(tickets,collected);
 
-      for(int j = 0; j < used; j++)
+      for(int i=0;i<collected;i++)
       {
          ManageOne(
             trade,
+            tickets[i],
             symbol,
             magic,
             accountId,
-            tickets[j],
             state
          );
       }
@@ -1503,7 +1709,11 @@ private:
 
 public:
 
-   // Existing interface used by GoldScalperEA.mq5.
+   // ---------------------------------------------------------------
+   // PRIMARY EA INTERFACE
+   // Preserved exactly for GoldScalperEA.mq5.
+   // ---------------------------------------------------------------
+
    void Manage(
       CTrade &trade,
       string symbol,
@@ -1512,6 +1722,9 @@ public:
       CSignalEngine &signalEngine
    )
    {
+      // signalEngine is intentionally not used to change entries.
+      // The post-entry supervisor relies on saved entry context and
+      // completed-candle market evidence.
       ManageAll(
          trade,
          symbol,
@@ -1520,7 +1733,10 @@ public:
       );
    }
 
-   // Compatibility interface for existing callers.
+   // ---------------------------------------------------------------
+   // LEGACY COMPATIBILITY OVERLOAD
+   // ---------------------------------------------------------------
+
    void Manage(
       CTrade &trade,
       string symbol,
@@ -1528,13 +1744,14 @@ public:
       CSignalEngine &signalEngine
    )
    {
-      long login = AccountInfoInteger(ACCOUNT_LOGIN);
+      long accountId=
+         (long)AccountInfoInteger(ACCOUNT_LOGIN);
 
       ManageAll(
          trade,
          symbol,
          magic,
-         login
+         accountId
       );
    }
 };
