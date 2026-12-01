@@ -1,4 +1,6 @@
 
+"""EA authentication, commands, telemetry and entry permission routes."""
+
 import hashlib
 import hmac
 from datetime import datetime, timedelta, timezone
@@ -22,25 +24,60 @@ def utcnow():
     return datetime.now(timezone.utc)
 
 
+def _safe_int(value):
+    """Convert an integer value without accepting booleans or floats."""
+
+    if isinstance(value, bool):
+        raise ValueError("invalid_integer")
+
+    if isinstance(value, int):
+        return value
+
+    if isinstance(value, str):
+        value = value.strip()
+
+        if not value or not value.lstrip("-").isdigit():
+            raise ValueError("invalid_integer")
+
+        return int(value)
+
+    raise ValueError("invalid_integer")
+
+
 def get_account(account_id):
-    if not account_id:
+    if account_id is None or isinstance(account_id, bool):
         return None
 
     try:
-        account_id = int(account_id)
-    except (TypeError, ValueError):
+        account_id = _safe_int(account_id)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+    if account_id <= 0:
         return None
 
     return db.session.get(TradingAccount, account_id)
 
 
 def authorized(account):
+    """Authenticate an EA using its account-specific token hash."""
+
     if account is None:
         return False
 
-    supplied = request.headers.get("X-EA-Token", "").strip()
+    supplied = request.headers.get("X-EA-Token", "")
 
-    if not supplied or not account.ea_token_hash:
+    if not isinstance(supplied, str):
+        return False
+
+    supplied = supplied.strip()
+
+    stored_hash = account.ea_token_hash
+
+    if not supplied or not stored_hash:
+        return False
+
+    if len(supplied) > 512:
         return False
 
     candidate = hashlib.sha256(
@@ -49,33 +86,35 @@ def authorized(account):
 
     return hmac.compare_digest(
         candidate,
-        account.ea_token_hash
+        str(stored_hash)
     )
 
 
 def json_body():
     data = request.get_json(silent=True)
-
     return data if isinstance(data, dict) else {}
 
 
 def permission_result(account):
     """
-    Fail-closed entry permission.
+    Determine whether this account may open NEW positions.
 
-    Demo accounts still require the normal account, licence and
-    desired-state checks.
+    This check does not stop the EA from:
+    - Managing existing positions.
+    - Updating stop-loss or take-profit.
+    - Reporting telemetry.
+    - Receiving close or emergency commands.
 
-    Live accounts additionally require the global server switch.
-
-    This endpoint does not override the EA's own live-trading
-    confirmation inputs.
+    Live accounts additionally require the server live-trading switch.
     """
 
     mode = str(account.mode or "").strip().lower()
 
     live_enabled = bool(
-        current_app.config.get("ALLOW_LIVE_TRADING", False)
+        current_app.config.get(
+            "ALLOW_LIVE_TRADING",
+            False
+        )
     )
 
     if account.is_deleted:
@@ -99,14 +138,37 @@ def permission_result(account):
         current_app.logger.exception(
             "EA licence permission check failed"
         )
+
         db.session.rollback()
+
         return False, "licence_check_failed"
 
     if not entitled:
-        return False, "licence_or_subscription_required"
+        return False, "licence_required"
 
     return True, "authorized"
 
+
+def _decimal_value(value, field):
+    try:
+        result = Decimal(str(value if value is not None else 0))
+    except (
+        InvalidOperation,
+        TypeError,
+        ValueError,
+        OverflowError,
+    ):
+        raise ValueError(field)
+
+    if not result.is_finite():
+        raise ValueError(field)
+
+    return result
+
+
+# ============================================================
+# COMMAND QUEUE
+# ============================================================
 
 @bp.get("/next")
 def next_command():
@@ -116,52 +178,71 @@ def next_command():
     if not account or not authorized(account):
         return jsonify(error="unauthorized"), 401
 
-    # An EA that temporarily disconnects must be able to receive
-    # its command again after an abandoned claim expires.
-    stale_before = utcnow() - timedelta(minutes=2)
+    try:
+        now = utcnow()
+        stale_before = now - timedelta(minutes=2)
 
-    stale_commands = Command.query.filter_by(
-        account_id=account.id,
-        status="CLAIMED"
-    ).filter(
-        Command.claimed_at < stale_before
-    ).all()
-
-    for item in stale_commands:
-        item.status = "PENDING"
-        item.claimed_at = None
-
-    if stale_commands:
-        db.session.flush()
-
-    row = (
-        Command.query
-        .filter_by(
-            account_id=account.id,
-            status="PENDING"
+        # Lock stale claims before returning them to the queue.
+        stale_commands = (
+            Command.query
+            .filter_by(
+                account_id=account.id,
+                status="CLAIMED",
+            )
+            .filter(
+                Command.claimed_at < stale_before
+            )
+            .with_for_update()
+            .all()
         )
-        .order_by(Command.id.asc())
-        .with_for_update(skip_locked=True)
-        .first()
-    )
 
-    if row is None:
-        db.session.commit()
-        return jsonify(command=None), 200
+        for item in stale_commands:
+            item.status = "PENDING"
+            item.claimed_at = None
 
-    row.status = "CLAIMED"
-    row.claimed_at = utcnow()
+        row = (
+            Command.query
+            .filter_by(
+                account_id=account.id,
+                status="PENDING",
+            )
+            .order_by(Command.id.asc())
+            .with_for_update(skip_locked=True)
+            .first()
+        )
 
-    db.session.commit()
+        if row is None:
+            db.session.commit()
+            return jsonify(command=None), 200
 
-    return jsonify(
-        command={
+        row.status = "CLAIMED"
+        row.claimed_at = now
+
+        response = {
             "id": row.id,
             "command": row.command,
-            "payload": row.payload or {}
+            "payload": row.payload or {},
         }
-    ), 200
 
+        db.session.commit()
+
+        return jsonify(command=response), 200
+
+    except Exception:
+        db.session.rollback()
+
+        current_app.logger.exception(
+            "EA command retrieval failed"
+        )
+
+        return jsonify(
+            error="command_retrieval_failed"
+        ), 500
+
+
+# ============================================================
+# EA EVENTS AND HEARTBEATS
+# ============================================================
 
 @bp.post("/events")
 def event():
@@ -176,112 +257,175 @@ def event():
         data.get("event_type", "telemetry")
     ).strip()[:40]
 
-    payload = data.get("payload") or {}
+    if not kind:
+        return jsonify(error="invalid_event_type"), 400
+
+    payload = data.get("payload")
+
+    if payload is None:
+        payload = {}
 
     if not isinstance(payload, dict):
         return jsonify(
             error="event_payload_must_be_object"
         ), 400
 
-    if kind == "heartbeat":
-        account.last_seen = utcnow()
+    try:
+        # ----------------------------------------------------
+        # HEARTBEAT
+        # ----------------------------------------------------
 
-        row = AccountTelemetry.query.filter_by(
-            account_id=account.id
-        ).first()
+        if kind == "heartbeat":
+            amounts = {}
 
-        if row is None:
-            row = AccountTelemetry(
-                account_id=account.id
+            for field in (
+                "balance",
+                "equity",
+                "free_margin",
+                "floating_pnl",
+            ):
+                try:
+                    amounts[field] = _decimal_value(
+                        payload.get(field, 0),
+                        field,
+                    )
+                except ValueError:
+                    return jsonify(
+                        error="invalid_heartbeat_telemetry",
+                        field=field,
+                    ), 400
+
+            try:
+                positions = _safe_int(
+                    payload.get("open_positions_count", 0)
+                )
+            except (TypeError, ValueError, OverflowError):
+                return jsonify(
+                    error="invalid_heartbeat_telemetry",
+                    field="open_positions_count",
+                ), 400
+
+            entries_enabled = payload.get(
+                "entries_enabled",
+                False,
             )
 
-        amounts = {}
+            connected = payload.get(
+                "connected_to_broker",
+                False,
+            )
 
-        for field in (
-            "balance",
-            "equity",
-            "free_margin",
-            "floating_pnl"
-        ):
-            try:
-                value = Decimal(
-                    str(payload.get(field, 0) or 0)
-                )
-            except (
-                InvalidOperation,
-                TypeError,
-                ValueError
+            if (
+                not isinstance(entries_enabled, bool)
+                or not isinstance(connected, bool)
+                or positions < 0
+                or positions > 1000
             ):
                 return jsonify(
-                    error="invalid_heartbeat_telemetry",
-                    field=field
+                    error="invalid_heartbeat_telemetry"
                 ), 400
 
-            if not value.is_finite():
-                return jsonify(
-                    error="invalid_heartbeat_telemetry",
-                    field=field
-                ), 400
-
-            amounts[field] = value
-
-        try:
-            positions = int(
-                payload.get("open_positions_count", 0) or 0
+            # Lock the existing telemetry row when available.
+            row = (
+                AccountTelemetry.query
+                .filter_by(account_id=account.id)
+                .with_for_update()
+                .first()
             )
-        except (TypeError, ValueError):
-            return jsonify(
-                error="invalid_heartbeat_telemetry",
-                field="open_positions_count"
-            ), 400
 
-        entries_enabled = payload.get(
-            "entries_enabled", False
-        )
+            if row is None:
+                row = AccountTelemetry(
+                    account_id=account.id
+                )
 
-        connected = payload.get(
-            "connected_to_broker", False
-        )
+            row.balance = amounts["balance"]
+            row.equity = amounts["equity"]
+            row.free_margin = amounts["free_margin"]
+            row.floating_pnl = amounts["floating_pnl"]
 
-        if (
-            not isinstance(entries_enabled, bool)
-            or not isinstance(connected, bool)
-            or positions < 0
-            or positions > 1000
-        ):
-            return jsonify(
-                error="invalid_heartbeat_telemetry"
-            ), 400
+            row.open_positions_count = positions
 
-        row.balance = amounts["balance"]
-        row.equity = amounts["equity"]
-        row.free_margin = amounts["free_margin"]
-        row.floating_pnl = amounts["floating_pnl"]
+            row.active_symbol = str(
+                payload.get("symbol", "")
+            )[:40]
 
-        row.open_positions_count = positions
-        row.active_symbol = str(
-            payload.get("symbol", "")
-        )[:40]
+            row.entries_enabled = entries_enabled
+            row.connected_to_broker = connected
+            row.updated_at = utcnow()
 
-        row.entries_enabled = entries_enabled
-        row.connected_to_broker = connected
-        row.updated_at = utcnow()
+            account.last_seen = utcnow()
 
-        account.actual_state = (
-            "CONNECTED" if connected else "DISCONNECTED"
-        )
+            account.actual_state = (
+                "CONNECTED" if connected else "DISCONNECTED"
+            )
 
-        db.session.add(row)
+            db.session.add(row)
 
-    else:
-        event_key = None
+        # ----------------------------------------------------
+        # OTHER EVENTS
+        # ----------------------------------------------------
 
-        if (
-            kind == "trade_deal"
-            and str(payload.get("deal_id", "")).isdigit()
-        ):
+        else:
+            event_key = None
+
+            if kind == "trade_deal":
+                deal_id = str(
+                    payload.get("deal_id", "")
+                )
+
+                if not deal_id.isdigit() or len(deal_id) > 32:
+                    return jsonify(
+                        error="invalid_deal_id"
+                    ), 400
+
+                event_key = (
+                    f"{account.id}:deal:{deal_id}"
+                )
+
+                existing = AccountEvent.query.filter_by(
+                    event_key=event_key
+                ).first()
+
+                if existing:
+                    return jsonify(
+                        ok=True,
+                        duplicate=True,
+                    ), 200
+
+            row = AccountEvent(
+                account_id=account.id,
+                event_type=kind,
+                payload=payload,
+                event_key=event_key,
+            )
+
+            db.session.add(row)
+
+            if kind == "status":
+                state = str(
+                    payload.get("state", "UNKNOWN")
+                ).strip().upper()
+
+                if not state or len(state) > 20:
+                    return jsonify(
+                        error="invalid_account_status"
+                    ), 400
+
+                account.actual_state = state
+
+        db.session.commit()
+
+        return jsonify(ok=True), 200
+
+    except IntegrityError:
+        db.session.rollback()
+
+        # A concurrent duplicate deal event is harmless.
+        if kind == "trade_deal":
+            deal_id = str(payload.get("deal_id", ""))
+
             event_key = (
-                f"{account.id}:deal:{payload.get('deal_id')}"
+                f"{account.id}:deal:{deal_id}"
             )
 
             existing = AccountEvent.query.filter_by(
@@ -291,29 +435,32 @@ def event():
             if existing:
                 return jsonify(
                     ok=True,
-                    duplicate=True
+                    duplicate=True,
                 ), 200
 
-        row = AccountEvent(
-            account_id=account.id,
-            event_type=kind,
-            payload=payload,
-            event_key=event_key
+        current_app.logger.exception(
+            "EA event database conflict"
         )
 
-        db.session.add(row)
+        return jsonify(
+            error="event_conflict_retry"
+        ), 409
 
-    if kind == "status":
-        state = str(
-            payload.get("state", "UNKNOWN")
-        ).strip().upper()
+    except Exception:
+        db.session.rollback()
 
-        account.actual_state = state[:20]
+        current_app.logger.exception(
+            "EA event processing failed"
+        )
 
-    db.session.commit()
+        return jsonify(
+            error="event_processing_failed"
+        ), 500
 
-    return jsonify(ok=True), 200
 
+# ============================================================
+# COMMAND ACKNOWLEDGEMENT
+# ============================================================
 
 @bp.post("/ack")
 def acknowledge_command():
@@ -325,49 +472,82 @@ def acknowledge_command():
         return jsonify(error="unauthorized"), 401
 
     try:
-        command_id = int(data.get("command_id"))
-    except (TypeError, ValueError):
+        command_id = _safe_int(
+            data.get("command_id")
+        )
+    except (TypeError, ValueError, OverflowError):
         return jsonify(
             error="invalid_command_id"
         ), 400
 
-    row = Command.query.filter_by(
-        id=command_id,
-        account_id=account.id
-    ).first()
-
-    if row is None:
+    if command_id <= 0:
         return jsonify(
-            error="command_not_found"
-        ), 404
+            error="invalid_command_id"
+        ), 400
 
-    if row.status == "DONE":
+    try:
+        row = (
+            Command.query
+            .filter_by(
+                id=command_id,
+                account_id=account.id,
+            )
+            .with_for_update()
+            .first()
+        )
+
+        if row is None:
+            return jsonify(
+                error="command_not_found"
+            ), 404
+
+        if row.status == "DONE":
+            return jsonify(
+                ok=True,
+                duplicate=True,
+            ), 200
+
+        if row.status != "CLAIMED":
+            return jsonify(
+                error="command_not_claimed"
+            ), 409
+
+        result = data.get("result")
+
+        if result is None:
+            result = {}
+
+        if not isinstance(result, dict):
+            return jsonify(
+                error="result_must_be_object"
+            ), 400
+
+        row.status = "DONE"
+        row.completed_at = utcnow()
+        row.result = result
+
+        db.session.commit()
+
         return jsonify(
             ok=True,
-            duplicate=True
+            status=row.status,
         ), 200
 
-    if row.status != "CLAIMED":
+    except Exception:
+        db.session.rollback()
+
+        current_app.logger.exception(
+            "EA command acknowledgement failed"
+        )
+
         return jsonify(
-            error="command_not_claimed"
-        ), 409
+            error="acknowledgement_failed"
+        ), 500
 
-    result = data.get("result")
 
-    if not isinstance(result, dict):
-        result = {}
-
-    row.status = "DONE"
-    row.completed_at = utcnow()
-    row.result = result
-
-    db.session.commit()
-
-    return jsonify(
-        ok=True,
-        status=row.status
-    ), 200
-
+# ============================================================
+# NEW-ENTRY PERMISSION
+# ============================================================
 
 @bp.get("/permission")
 def permission():
@@ -388,11 +568,15 @@ def permission():
         server_live_trading_enabled=bool(
             current_app.config.get(
                 "ALLOW_LIVE_TRADING",
-                False
+                False,
             )
-        )
+        ),
     ), 200
 
+
+# ============================================================
+# BATCH TRADE DEAL TELEMETRY
+# ============================================================
 
 @bp.post("/deals/batch")
 def deals_batch():
@@ -421,7 +605,9 @@ def deals_batch():
                 error="invalid_deal_record"
             ), 400
 
-        deal_id = str(item.get("deal_id", ""))
+        deal_id = str(
+            item.get("deal_id", "")
+        )
 
         if not deal_id.isdigit() or len(deal_id) > 32:
             return jsonify(
@@ -438,32 +624,41 @@ def deals_batch():
         keys.append(key)
 
         try:
-            volume = Decimal(
-                str(item.get("volume", 0))
+            volume = _decimal_value(
+                item.get("volume", 0),
+                "volume",
             )
 
-            profit = Decimal(
-                str(item.get("profit", 0))
+            profit = _decimal_value(
+                item.get("profit", 0),
+                "profit",
             )
 
-            magic = int(item.get("magic", 0))
-            entry = int(item.get("entry", 0))
-            deal_time = int(item.get("time", 0))
+            magic = _safe_int(
+                item.get("magic", 0)
+            )
 
-        except (
-            InvalidOperation,
-            TypeError,
-            ValueError
-        ):
+            entry = _safe_int(
+                item.get("entry", 0)
+            )
+
+            deal_time = _safe_int(
+                item.get("time", 0)
+            )
+
+        except (ValueError, TypeError, OverflowError):
             return jsonify(
                 error="invalid_deal_values"
             ), 400
 
         if (
-            not volume.is_finite()
-            or not profit.is_finite()
-            or volume < 0
+            volume < 0
+            or volume > Decimal("1000000")
             or abs(profit) > Decimal("1000000000")
+            or magic < 0
+            or entry < 0
+            or entry > 3
+            or deal_time < 0
         ):
             return jsonify(
                 error="invalid_deal_values"
@@ -471,7 +666,7 @@ def deals_batch():
 
         side = str(
             item.get("side", "OTHER")
-        ).upper()
+        ).strip().upper()
 
         if side not in {"BUY", "SELL", "OTHER"}:
             return jsonify(
@@ -480,7 +675,7 @@ def deals_batch():
 
         symbol = str(
             item.get("symbol", "")
-        )[:40]
+        ).strip()[:40]
 
         normalized.append((
             key,
@@ -492,21 +687,22 @@ def deals_batch():
                 "volume": str(volume),
                 "profit": str(profit),
                 "entry": entry,
-                "time": deal_time
-            }
+                "time": deal_time,
+            },
         ))
 
     existing = set()
 
     if keys:
-        existing = set(
+        existing = {
             row[0]
-            for row in AccountEvent.query.filter(
-                AccountEvent.event_key.in_(keys)
-            ).with_entities(
-                AccountEvent.event_key
-            ).all()
-        )
+            for row in (
+                AccountEvent.query
+                .filter(AccountEvent.event_key.in_(keys))
+                .with_entities(AccountEvent.event_key)
+                .all()
+            )
+        }
 
     rows = []
 
@@ -520,7 +716,7 @@ def deals_batch():
                 account_id=account.id,
                 event_type="trade_deal",
                 payload=payload,
-                event_key=key
+                event_key=key,
             )
         )
 
@@ -529,31 +725,56 @@ def deals_batch():
             db.session.add_all(rows)
             db.session.commit()
 
+        return jsonify(
+            ok=True,
+            inserted=len(rows),
+            duplicates=duplicates,
+        ), 200
+
     except IntegrityError:
         db.session.rollback()
 
-        # A concurrent duplicate upload is safe only if all
-        # submitted deal identifiers now exist.
-        missing = [
-            key
-            for key, _ in normalized
-            if not AccountEvent.query.filter_by(
-                event_key=key
-            ).first()
+        # Another request may have inserted the same deal IDs.
+        # Only treat this as success if every submitted deal now
+        # exists in the database.
+        submitted_keys = [
+            key for key, _ in normalized
         ]
 
-        if missing:
+        existing_after_conflict = set()
+
+        if submitted_keys:
+            existing_after_conflict = {
+                row[0]
+                for row in (
+                    AccountEvent.query
+                    .filter(
+                        AccountEvent.event_key.in_(submitted_keys)
+                    )
+                    .with_entities(AccountEvent.event_key)
+                    .all()
+                )
+            }
+
+        if set(submitted_keys).issubset(
+            existing_after_conflict
+        ):
             return jsonify(
-                error="batch_conflict_retry"
-            ), 409
+                ok=True,
+                duplicate=True,
+            ), 200
 
         return jsonify(
-            ok=True,
-            duplicate=True
-        ), 200
+            error="batch_conflict_retry"
+        ), 409
 
-    return jsonify(
-        ok=True,
-        inserted=len(rows),
-        duplicates=duplicates
-    ), 200
+    except Exception:
+        db.session.rollback()
+
+        current_app.logger.exception(
+            "EA batch deal processing failed"
+        )
+
+        return jsonify(
+            error="batch_processing_failed"
+        ), 500
