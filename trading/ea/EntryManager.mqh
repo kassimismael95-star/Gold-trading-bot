@@ -1,17 +1,23 @@
-
 #ifndef GOLD_ENTRY_MANAGER
 #define GOLD_ENTRY_MANAGER
 
 class CEntryManager
 {
+private:
+
+   // Absolute system limit.
+   static const int HARD_MAX_POSITIONS = 18;
+
 public:
 
    CEntryManager()
    {
    }
 
-   // Original entry authorization.
-   // The intelligence supervisor must not filter or delay entries.
+   // =====================================================
+   // ORIGINAL ENTRY AUTHORIZATION
+   // =====================================================
+
    bool CanEnter(
       int currentPositions,
       int maximumPositions,
@@ -20,22 +26,36 @@ public:
       bool riskLocked
    )
    {
-      // Manual start/stop and emergency controls remain authoritative.
-      if(!enabled || emergency)
+      // Respect existing manual controls.
+      if(!enabled)
          return false;
 
-      // Preserve the existing position-capacity rule.
-      if(maximumPositions <= 0)
+      if(emergency)
          return false;
 
+      if(riskLocked)
+         return false;
+
+      // Reject invalid position counts.
       if(currentPositions < 0)
          return false;
 
-      if(currentPositions >= maximumPositions)
+      // Reject invalid configured limits.
+      if(maximumPositions <= 0)
          return false;
 
-      // Retained for compatibility with GoldScalperEA.mq5.
-      // No additional intelligence-based entry filter.
+      // Enforce the absolute 18-position ceiling.
+      int effectiveMaximum = maximumPositions;
+
+      if(effectiveMaximum > HARD_MAX_POSITIONS)
+         effectiveMaximum = HARD_MAX_POSITIONS;
+
+      // Do not authorize entries beyond available capacity.
+      if(currentPositions >= effectiveMaximum)
+         return false;
+
+      // No additional signal, timeframe, spread,
+      // market-phase, or intelligence-based entry filters.
       return true;
    }
 };
