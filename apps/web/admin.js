@@ -1,18 +1,222 @@
-async function checkAdmin(){const panel=document.getElementById("adminPanel");if(!panel)return;try{const r=await api("/api/admin/overview");panel.hidden=!r.ok}catch{panel.hidden=true}}
-async function adminLoad(kind){const routes={customers:"/api/admin/customers",payments:"/api/admin/payments",accounts:"/api/admin/accounts",agents:"/api/admin/agents",audit:"/api/admin/audit",wallet:"/api/wallet/summary",reconciliations:"/api/wallet/reconciliations",snapshots:"/api/wallet/snapshots",disputes:"/api/admin/disputes",refunds:"/api/admin/refunds",subscriptions:"/api/admin/subscriptions"};const out=document.getElementById("adminData");if(!routes[kind])return;out.textContent="Loading…";try{const r=await api(routes[kind]);const j=await r.json();out.textContent=r.ok?JSON.stringify(j,null,2):(j.error||"Request failed")}catch{out.textContent="API unavailable"}}
 
-async function adminAssignVip(){const r=await api("/api/admin/vip/assign",{method:"POST",body:JSON.stringify({email:vipEmail.value,code:vipCode.value})});const j=await r.json();alert(r.ok?"VIP assignment created.":(j.error||"Failed"))}
-async function adminRevokeVip(){const r=await api("/api/admin/vip/revoke",{method:"POST",body:JSON.stringify({user_id:revokeUserId.value,code:revokeVipCode.value})});const j=await r.json();alert(r.ok?"VIP revoked.":(j.error||"Failed"))}
-async function adminRefund(){const id=Number(refundPaymentId.value);const r=await api(`/api/admin/payments/${id}/refund`,{method:"POST",body:JSON.stringify({amount:refundAmount.value,currency:refundCurrency.value,comments:refundComment.value})});const j=await r.json();alert(r.ok?JSON.stringify(j.refund):(j.error||"Refund failed"))}
-async function adminRotateAgent(){const r=await api("/api/admin/agents/rotate-secret",{method:"POST",body:JSON.stringify({agent_id:agentIdRotate.value})});const j=await r.json();if(r.ok)prompt("One-time agent secret. Update AGENT_SECRET on the Oracle host.",j.agent_secret);else alert(j.error||"Failed")}
+async function checkAdmin() {
+  const panel = document.getElementById("adminPanel");
+  if (!panel) return;
 
-async function adminReassignAccount(){const id=Number(reassignAccountId.value);const agentId=reassignAgentId.value.trim();const r=await api(`/api/admin/accounts/${id}/reassign`,{method:"POST",body:JSON.stringify({agent_id:agentId})});const j=await r.json();if(r.ok)prompt("New EA token was generated. It is deployed by the new agent; keep this copy secure.",j.ea_token);else alert(j.error||"Failed")}
-async function adminRiskUnlock(){const id=Number(reassignAccountId.value);const r=await api(`/api/admin/accounts/${id}/risk-unlock`,{method:"POST",body:"{}"});const j=await r.json();alert(r.ok?j.notice:(j.error||"Failed"))}
-async function adminSyncWallet(){const r=await api("/api/wallet/sync",{method:"POST",body:"{}"});const j=await r.json();alert(r.ok?"Balance synchronization completed.":(j.error||"Sync failed"));if(r.ok)adminLoad("wallet")}
+  try {
+    const response = await api("/api/admin/overview");
+    panel.hidden = !response.ok;
+  } catch {
+    panel.hidden = true;
+  }
+}
 
-async function adminSetCapacity(){const id=agentIdRotate.value.trim();const capacity=Number(agentCapacity.value);const r=await api(`/api/admin/agents/${encodeURIComponent(id)}/capacity`,{method:"PUT",body:JSON.stringify({capacity})});const j=await r.json();alert(r.ok?`Capacity set to ${j.capacity}`:(j.error||"Failed"))}
+async function adminLoad(kind) {
+  const routes = {
+    customers: "/api/admin/customers",
+    accounts: "/api/admin/accounts",
+    agents: "/api/admin/agents",
+    audit: "/api/admin/audit"
+  };
 
-async function adminExtendSubscription(){const id=Number(subscriptionId.value);const days=Number(subscriptionDays.value);const r=await api(`/api/admin/subscriptions/${id}/extend`,{method:"POST",body:JSON.stringify({days})});const j=await r.json();alert(r.ok?`Subscription extended to ${j.expires_at}`:(j.error||"Failed"))}
-async function adminRevokeSubscription(){const id=Number(subscriptionId.value);if(!confirm("Revoke this subscription and stop new entries for its accounts?"))return;const r=await api(`/api/admin/subscriptions/${id}/revoke`,{method:"POST",body:"{}"});const j=await r.json();alert(r.ok?"Subscription revoked; existing positions remain managed.":(j.error||"Failed"))}
+  const output = document.getElementById("adminData");
 
-async function adminResolveReconciliation(){const id=Number(reconciliationId.value);const note=reconciliationNote.value.trim();const r=await api(`/api/wallet/reconciliations/${id}/resolve`,{method:"POST",body:JSON.stringify({note})});const j=await r.json();alert(r.ok?"Reconciliation marked resolved.":(j.error||"Failed"))}
+  if (!output || !routes[kind]) return;
+
+  output.textContent = "Loading…";
+
+  try {
+    const response = await api(routes[kind]);
+    const data = await response.json();
+
+    output.textContent = response.ok
+      ? JSON.stringify(data, null, 2)
+      : (data.error || "Request failed");
+  } catch {
+    output.textContent = "API unavailable";
+  }
+}
+
+async function adminAssignVip() {
+  const email = document.getElementById("vipEmail")?.value?.trim();
+  const code = document.getElementById("vipCode")?.value?.trim();
+
+  if (!email || !["BOSSMODE98", "BOSSMODE99"].includes(code)) {
+    alert("Enter a customer email and a valid VIP code.");
+    return;
+  }
+
+  try {
+    const response = await api("/api/admin/vip/assign", {
+      method: "POST",
+      body: JSON.stringify({ email, code })
+    });
+
+    const data = await response.json();
+
+    alert(
+      response.ok
+        ? "VIP assignment created."
+        : (data.error || "VIP assignment failed.")
+    );
+  } catch {
+    alert("API unavailable.");
+  }
+}
+
+async function adminRevokeVip() {
+  const userId = document.getElementById("revokeUserId")?.value?.trim();
+  const code = document.getElementById("revokeVipCode")?.value?.trim();
+
+  if (!userId || !["BOSSMODE98", "BOSSMODE99"].includes(code)) {
+    alert("Enter the user ID and a valid VIP code.");
+    return;
+  }
+
+  try {
+    const response = await api("/api/admin/vip/revoke", {
+      method: "POST",
+      body: JSON.stringify({
+        user_id: userId,
+        code
+      })
+    });
+
+    const data = await response.json();
+
+    alert(
+      response.ok
+        ? "VIP revoked."
+        : (data.error || "VIP revocation failed.")
+    );
+  } catch {
+    alert("API unavailable.");
+  }
+}
+
+async function adminRotateAgent() {
+  const agentId = document.getElementById("agentIdRotate")?.value?.trim();
+
+  if (!agentId) {
+    alert("Enter an agent ID.");
+    return;
+  }
+
+  try {
+    const response = await api("/api/admin/agents/rotate-secret", {
+      method: "POST",
+      body: JSON.stringify({ agent_id: agentId })
+    });
+
+    const data = await response.json();
+
+    if (response.ok) {
+      prompt(
+        "One-time agent secret. Update AGENT_SECRET on the Oracle host.",
+        data.agent_secret
+      );
+    } else {
+      alert(data.error || "Secret rotation failed.");
+    }
+  } catch {
+    alert("API unavailable.");
+  }
+}
+
+async function adminReassignAccount() {
+  const accountId = Number(
+    document.getElementById("reassignAccountId")?.value
+  );
+  const agentId = document.getElementById("reassignAgentId")?.value?.trim();
+
+  if (!Number.isInteger(accountId) || accountId <= 0 || !agentId) {
+    alert("Enter a valid account ID and agent ID.");
+    return;
+  }
+
+  try {
+    const response = await api(
+      `/api/admin/accounts/${accountId}/reassign`,
+      {
+        method: "POST",
+        body: JSON.stringify({ agent_id: agentId })
+      }
+    );
+
+    const data = await response.json();
+
+    if (response.ok) {
+      prompt(
+        "New EA token generated. Keep this copy secure.",
+        data.ea_token
+      );
+    } else {
+      alert(data.error || "Account reassignment failed.");
+    }
+  } catch {
+    alert("API unavailable.");
+  }
+}
+
+async function adminRiskUnlock() {
+  const accountId = Number(
+    document.getElementById("reassignAccountId")?.value
+  );
+
+  if (!Number.isInteger(accountId) || accountId <= 0) {
+    alert("Enter a valid account ID.");
+    return;
+  }
+
+  try {
+    const response = await api(
+      `/api/admin/accounts/${accountId}/risk-unlock`,
+      {
+        method: "POST",
+        body: "{}"
+      }
+    );
+
+    const data = await response.json();
+
+    alert(
+      response.ok
+        ? (data.notice || "Risk lock cleared.")
+        : (data.error || "Risk unlock failed.")
+    );
+  } catch {
+    alert("API unavailable.");
+  }
+}
+
+async function adminSetCapacity() {
+  const agentId = document.getElementById("agentIdRotate")?.value?.trim();
+  const capacity = Number(
+    document.getElementById("agentCapacity")?.value
+  );
+
+  if (!agentId || !Number.isInteger(capacity) || capacity < 1) {
+    alert("Enter a valid agent ID and capacity.");
+    return;
+  }
+
+  try {
+    const response = await api(
+      `/api/admin/agents/${encodeURIComponent(agentId)}/capacity`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ capacity })
+      }
+    );
+
+    const data = await response.json();
+
+    alert(
+      response.ok
+        ? `Capacity set to ${data.capacity}.`
+        : (data.error || "Capacity update failed.")
+    );
+  } catch {
+    alert("API unavailable.");
+  }
+}
