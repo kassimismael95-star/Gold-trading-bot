@@ -15,6 +15,7 @@ def create_app(settings=None):
 
     if s.app_env == "production":
         from .config import validate_production_settings
+
         validate_production_settings(s)
 
     database_url = s.database_url
@@ -51,12 +52,7 @@ def create_app(settings=None):
         JWT_REFRESH_TOKEN_EXPIRES=timedelta(days=14),
         JWT_TOKEN_LOCATION=["headers"],
 
-        AGENT_SHARED_SECRET=s.agent_shared_secret,
-
-        FLW_PUBLIC_KEY=s.flw_public_key,
-        FLW_SECRET_KEY=s.flw_secret_key,
-        FLW_WEBHOOK_HASH=s.flw_webhook_hash,
-        FLW_REDIRECT_URL=s.flw_redirect_url
+        AGENT_SHARED_SECRET=s.agent_shared_secret
     )
 
     origins = [
@@ -140,7 +136,7 @@ def create_app(settings=None):
     # Import models before registering application blueprints
     from . import models
 
-    # Application blueprints
+    # Core application blueprints
     from .auth.routes import bp as auth_bp
     from .accounts.routes import bp as accounts_bp
 
@@ -150,10 +146,10 @@ def create_app(settings=None):
     # Oracle agent registration and management
     from .agent.routes import bp as agent_control_bp
 
+    # Licence activation: VIP and trial only
     from .licences.routes import bp as licences_bp
-    from .subscriptions.routes import bp as subscriptions_bp
-    from .payments.routes import bp as payments_bp
-    from .payments.wallet_routes import bp as wallet_bp
+
+    # Dashboard, administration, and EA endpoints
     from .dashboard.routes import bp as dashboard_bp
     from .admin.routes import bp as admin_bp
     from .ea.routes import bp as ea_bp
@@ -164,9 +160,6 @@ def create_app(settings=None):
         agent_bp,
         agent_control_bp,
         licences_bp,
-        subscriptions_bp,
-        payments_bp,
-        wallet_bp,
         dashboard_bp,
         admin_bp,
         ea_bp
@@ -243,9 +236,9 @@ def create_app(settings=None):
         if s.app_env != "production" or auto_create:
             db.create_all()
 
-        # Production schema changes are applied only through the numbered
-        # PostgreSQL migrations. Do not mutate the production schema silently
-        # during API startup.
+        # Production schema changes are applied only through numbered
+        # PostgreSQL migrations. Do not mutate the production schema
+        # silently during API startup.
 
         email = s.bootstrap_admin_email
         password = s.bootstrap_admin_password
@@ -269,30 +262,6 @@ def create_app(settings=None):
 
                 db.session.add(user)
                 db.session.commit()
-
-    # Optional periodic wallet balance synchronization
-    if (
-        s.app_env == "production"
-        and str(
-            os.getenv(
-                "ENABLE_BALANCE_SYNC_LOOP",
-                "false"
-            )
-        ).lower() in {"1", "true", "yes"}
-    ):
-        from .payments.payment_scheduler import (
-            start_periodic_balance_sync
-        )
-
-        start_periodic_balance_sync(
-            app,
-            int(
-                os.getenv(
-                    "BALANCE_SYNC_INTERVAL_SECONDS",
-                    "3600"
-                )
-            )
-        )
 
     return app
 
