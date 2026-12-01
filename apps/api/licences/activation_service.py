@@ -2,13 +2,15 @@
 """Single entry point for direct licence activation policy.
 
 Supported activation:
-- BOSSMODE98 and BOSSMODE99: assigned VIP activation.
+- BOSSMODE98 and BOSSMODE99: administrator-assigned VIP activation.
 - BOSSMODE01D: controlled trial activation.
 
 Trial duration, cooldown and activation limits are enforced by
-trial_service.py. VIP assignment rules are enforced by vip_service.py.
+trial_service.py.
 
-No payment or paid-subscription activation is supported here.
+VIP assignment and activation rules are enforced by vip_service.py.
+
+No payment or paid-subscription activation is supported.
 """
 
 from .trial_service import activate_trial
@@ -21,7 +23,7 @@ from .service import (
 
 
 def activate_trial_for_user(user_id, now=None):
-    """Activate a trial after validating the user identifier."""
+    """Activate a controlled trial for a validated customer."""
 
     validated_user_id = validate_user_id(user_id)
 
@@ -32,7 +34,7 @@ def activate_trial_for_user(user_id, now=None):
 
 
 def activate_vip_for_user(user_id, code):
-    """Activate a VIP code assigned to the specified user."""
+    """Activate a VIP licence previously assigned to the customer."""
 
     validated_user_id = validate_user_id(user_id)
 
