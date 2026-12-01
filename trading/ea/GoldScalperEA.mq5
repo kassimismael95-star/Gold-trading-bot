@@ -1,6 +1,5 @@
-
 #property strict
-#property version "1.06"
+#property version "1.07"
 #property description "Gold Scalper EA - original entries; independent post-entry intelligence; demo and authorized live"
 
 #include <Trade/Trade.mqh>
@@ -73,6 +72,8 @@ int g_maxPositions=0;
 bool g_oneEntryPerBar=false;
 
 datetime g_lastEntryBar=0;
+datetime g_lastConfirmedEntryTime=0;
+
 bool g_restartEntryBlock=false;
 datetime g_lastDealSync=0;
 
@@ -235,6 +236,16 @@ int OnInit()
          currentBar
       );
 
+   // Restore confirmed-entry cooldown after restart.
+   string cooldownKey=
+      "GoldLastEntryTime_"+(string)InpAccountId;
+
+   if(GlobalVariableCheck(cooldownKey))
+   {
+      g_lastConfirmedEntryTime=
+         (datetime)GlobalVariableGet(cooldownKey);
+   }
+
    string riskLockKey="GoldRiskLock_"+(string)InpAccountId;
    string emergencyKey="GoldEmergency_"+(string)InpAccountId;
    string closeKey="GoldCloseAll_"+(string)InpAccountId;
@@ -263,10 +274,8 @@ int OnInit()
    // Never assume a previous START request survived a restart.
    g_startRequested=InpStartEnabled;
 
-   // Fail closed during startup. Even when InpStartEnabled is true,
-   // new entries remain disabled until the backend has successfully
-   // confirmed permission in PollCommands(). Existing positions are
-   // still managed by OnTimer while permission is pending or unavailable.
+   // Fail closed during startup.
+   // Existing positions remain managed while permission is pending.
    g_enabled=false;
 
    int timerSeconds=(int)MathMax(1,InpPollSeconds);
@@ -396,6 +405,13 @@ void OnTick()
    )
       return;
 
+   // Three-second cooldown after a broker-confirmed entry.
+   if(
+      g_lastConfirmedEntryTime>0 &&
+      TimeCurrent()-g_lastConfirmedEntryTime<3
+   )
+      return;
+
    int positions=positionTracker.Count(g_symbol,InpMagic);
 
    double equity=AccountInfoDouble(ACCOUNT_EQUITY);
@@ -403,8 +419,10 @@ void OnTick()
    int allowedPositions=riskManager.MaxPositions(equity);
 
    if(g_maxPositions>0)
+   {
       allowedPositions=
          (int)MathMin(allowedPositions,g_maxPositions);
+   }
 
    if(
       !entryManager.CanEnter(
@@ -551,6 +569,14 @@ void OnTick()
 
    if(confirmedFill)
    {
+      // Persist cooldown only after a confirmed broker fill.
+      g_lastConfirmedEntryTime=TimeCurrent();
+
+      GlobalVariableSet(
+         "GoldLastEntryTime_"+(string)InpAccountId,
+         (double)g_lastConfirmedEntryTime
+      );
+
       if(currentBar>0)
       {
          tradeRecovery.RecordEntry(
@@ -901,7 +927,11 @@ bool SaveConfirmedEntryContext(
 
       if(!foundPosition)
       {
-         Print("Position not found after confirmed fill. ID=",positionId);
+         Print(
+            "Position not found after confirmed fill. ID=",
+            positionId
+         );
+
          continue;
       }
 
@@ -1291,8 +1321,9 @@ void PollCommands()
       }
       else if(commandName=="EMERGENCY_RESET")
       {
-         // Reset never starts trading. It only clears the emergency
-         // latch when no CLOSE_ALL operation remains pending.
+         // Reset never starts trading.
+         // It only clears the emergency latch when no CLOSE_ALL
+         // operation remains pending.
          string closeKey="GoldCloseAll_"+(string)InpAccountId;
          bool closeAllLatched=g_closeAllRequested;
 
@@ -1446,6 +1477,10 @@ void SyncRecentDeals()
          continue;
 
       if(HistoryDealGetInteger(deal,DEAL_MAGIC)!=InpMagic)
+         continue;
+
+      // Only synchronize deals belonging to this EA's symbol.
+      if(HistoryDealGetString(deal,DEAL_SYMBOL)!=g_symbol)
          continue;
 
       long entryType=
