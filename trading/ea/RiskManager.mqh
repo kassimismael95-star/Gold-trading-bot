@@ -41,7 +41,8 @@ private:
       if(tickSize <= 0.0)
          tickSize = point;
 
-      if(tickSize <= 0.0 || price <= 0.0)
+      if(tickSize <= 0.0 || price <= 0.0 ||
+         !MathIsValidNumber(price))
          return 0.0;
 
       double units = MathFloor(price / tickSize + 0.000000001);
@@ -63,7 +64,8 @@ private:
       if(tickSize <= 0.0)
          tickSize = point;
 
-      if(tickSize <= 0.0 || price <= 0.0)
+      if(tickSize <= 0.0 || price <= 0.0 ||
+         !MathIsValidNumber(price))
          return 0.0;
 
       double units = MathCeil(price / tickSize - 0.000000001);
@@ -95,9 +97,6 @@ public:
       return 18;
    }
 
-   // Original equity-based lot tier preserved.
-   // Intelligence, confidence and position count do not
-   // increase the requested lot size.
    double VolumeForPosition(
       string symbol,
       double equity,
@@ -115,8 +114,6 @@ public:
       return money.NormalizeVolume(symbol, volume);
    }
 
-   // Reduce volume only when necessary to fit available margin.
-   // Never increase the requested volume to meet broker minimum.
    double FitVolumeToMargin(
       string symbol,
       ENUM_ORDER_TYPE side,
@@ -137,118 +134,70 @@ public:
          volume <= 0.0 ||
          price <= 0.0 ||
          freeMargin <= 0.0)
-      {
-         return 0.0;
-      }
-
-      double step = 0.0;
-      double minimum = 0.0;
-      double maximum = 0.0;
-
-      if(!SymbolInfoDouble(symbol, SYMBOL_VOLUME_STEP, step))
          return 0.0;
 
-      if(!SymbolInfoDouble(symbol, SYMBOL_VOLUME_MIN, minimum))
+      double candidate = money.NormalizeVolume(symbol, volume);
+
+      if(candidate <= 0.0)
          return 0.0;
 
-      if(!SymbolInfoDouble(symbol, SYMBOL_VOLUME_MAX, maximum))
+      double step = SymbolInfoDouble(symbol, SYMBOL_VOLUME_STEP);
+      double minimum = SymbolInfoDouble(symbol, SYMBOL_VOLUME_MIN);
+
+      if(step <= 0.0 || minimum <= 0.0)
          return 0.0;
-
-      if(!MathIsValidNumber(step) ||
-         !MathIsValidNumber(minimum) ||
-         !MathIsValidNumber(maximum) ||
-         step <= 0.0 ||
-         minimum <= 0.0 ||
-         maximum < minimum)
-      {
-         return 0.0;
-      }
-
-      long minimumUnits =
-         (long)MathCeil(minimum / step - 0.00000001);
-
-      long maximumUnits =
-         (long)MathFloor(maximum / step + 0.00000001);
-
-      if(minimumUnits <= 0 || maximumUnits < minimumUnits)
-         return 0.0;
-
-      // Floor requested volume to a valid broker step.
-      long requestedUnits =
-         (long)MathFloor(volume / step + 0.00000001);
-
-      if(requestedUnits < minimumUnits)
-         return 0.0;
-
-      if(requestedUnits > maximumUnits)
-         requestedUnits = maximumUnits;
 
       int digits = VolumeDigits(symbol);
 
-      // Test the requested volume, then reduce by broker steps
-      // until a valid margin requirement is found.
-      for(long units = requestedUnits;
-          units >= minimumUnits;
-          units--)
-      {
-         double candidate =
-            NormalizeDouble((double)units * step, digits);
+      long units = (long)MathFloor(candidate / step + 0.00000001);
+      long minimumUnits =
+         (long)MathCeil(minimum / step - 0.00000001);
 
-         if(candidate < minimum - 0.00000001 ||
-            candidate > maximum + 0.00000001 ||
-            candidate > volume + 0.00000001)
-         {
+      if(units < minimumUnits)
+         return 0.0;
+
+      for(long current = units;
+          current >= minimumUnits;
+          current--)
+      {
+         double testVolume =
+            NormalizeDouble((double)current * step, digits);
+
+         if(testVolume <= 0.0 ||
+            testVolume > candidate + 0.00000001)
             continue;
-         }
 
          double requiredMargin = 0.0;
 
          if(!OrderCalcMargin(
                side,
                symbol,
-               candidate,
+               testVolume,
                price,
-               requiredMargin
-            ))
-         {
+               requiredMargin))
             continue;
-         }
 
          if(!MathIsValidNumber(requiredMargin) ||
-            requiredMargin <= 0.0)
-         {
+            requiredMargin < 0.0)
             continue;
-         }
 
          if(requiredMargin <= freeMargin)
-            return candidate;
+            return testVolume;
       }
 
       return 0.0;
    }
 
+   // Compatibility method: automatic percentage shutdown disabled.
    bool DrawdownExceeded(
       double equity,
       double balance,
       double limit
    )
    {
-      if(!MathIsValidNumber(equity) ||
-         !MathIsValidNumber(balance) ||
-         !MathIsValidNumber(limit) ||
-         balance <= 0.0 ||
-         limit <= 0.0)
-      {
-         return false;
-      }
-
-      double drawdown =
-         ((balance - equity) / balance) * 100.0;
-
-      return drawdown >= limit;
+      return false;
    }
 
-   // Compatibility overload for existing callers.
    bool BuildStops(
       string symbol,
       ENUM_ORDER_TYPE side,
@@ -273,7 +222,6 @@ public:
       );
    }
 
-   // Original dynamic TP/SL distance calculations preserved.
    bool BuildStops(
       string symbol,
       ENUM_ORDER_TYPE side,
@@ -293,9 +241,6 @@ public:
       double point =
          SymbolInfoDouble(symbol, SYMBOL_POINT);
 
-      int digits =
-         (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS);
-
       if(StringLen(symbol) <= 0 ||
          point <= 0.0 ||
          entry <= 0.0 ||
@@ -306,9 +251,7 @@ public:
          !MathIsValidNumber(recentMovement) ||
          spreadPips < 0.0 ||
          recentMovement < 0.0)
-      {
          return false;
-      }
 
       if(side != ORDER_TYPE_BUY && side != ORDER_TYPE_SELL)
          return false;
@@ -316,10 +259,8 @@ public:
       if(positionNumber < 1)
          positionNumber = 1;
 
-      // Original spread conversion.
       double spreadUsd = spreadPips * 0.10;
 
-      // Original movement multiplier.
       double movementMultiplier = 1.00;
 
       if(recentMovement > 0.50)
@@ -329,7 +270,6 @@ public:
       else if(recentMovement > 0.10)
          movementMultiplier = 1.05;
 
-      // Original confidence multiplier.
       double confidenceMultiplier = 1.00;
 
       if(confidence >= 8)
@@ -339,37 +279,30 @@ public:
       else if(confidence <= 2)
          confidenceMultiplier = 0.90;
 
-      // Original position-number adjustment.
       double positionAdjustment =
          (double)(positionNumber - 1) * 0.08;
 
-      // Original stop-loss distance.
       double slDistance =
          (2.00 + spreadUsd * 0.50 + positionAdjustment)
          * movementMultiplier;
 
-      // Original take-profit distance.
       double tpDistance =
          (2.20 + spreadUsd * 0.30 + positionAdjustment)
          * movementMultiplier
          * confidenceMultiplier;
 
-      // Original SL boundaries.
       slDistance = MathMax(
          1.50,
          MathMin(3.00, slDistance)
       );
 
-      // Original TP boundaries.
       tpDistance = MathMax(
          1.80,
          MathMin(3.50, tpDistance)
       );
 
-      // Original rule: TP must be at least as far as SL.
       tpDistance = MathMax(tpDistance, slDistance);
 
-      // Broker minimum stop distance.
       long stopLevel =
          SymbolInfoInteger(symbol, SYMBOL_TRADE_STOPS_LEVEL);
 
@@ -385,7 +318,6 @@ public:
 
       if(side == ORDER_TYPE_BUY)
       {
-         // BUY SL rounds downward; BUY TP rounds upward.
          sl = NormalizePriceDown(symbol, entry - slDistance);
          tp = NormalizePriceUp(symbol, entry + tpDistance);
 
@@ -399,7 +331,6 @@ public:
 
       if(side == ORDER_TYPE_SELL)
       {
-         // SELL SL rounds upward; SELL TP rounds downward.
          sl = NormalizePriceUp(symbol, entry + slDistance);
          tp = NormalizePriceDown(symbol, entry - tpDistance);
 
