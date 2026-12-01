@@ -4,16 +4,8 @@
 
 // ============================================================
 // GOLD SCALPER AI - ADAPTIVE PERFORMANCE TRACKER
-// ============================================================
-// Records historical trading outcomes for performance
-// monitoring and future controlled research.
-//
-// IMPORTANT:
-// - Does not change the original entry strategy.
-// - Does not change confidence calculations.
-// - Does not change original lot sizing.
-// - Does not block, delay or filter entries.
-// - Does not independently manage open positions.
+// Observational statistics only.
+// Never changes entries, confidence, lot sizing or exits.
 // ============================================================
 
 class CAdaptiveManager
@@ -36,6 +28,13 @@ private:
              (string)accountId + "_" + suffix;
    }
 
+   string DealMarker(ulong dealId)
+   {
+      return "GoldAdaptiveDeal_" +
+             (string)accountId + "_" +
+             (string)dealId;
+   }
+
    void ResetStatistics()
    {
       winStreak = 0;
@@ -49,7 +48,11 @@ private:
 
    bool ValidNumber(double value)
    {
-      return MathIsValidNumber(value);
+      return (
+         MathIsValidNumber(value) &&
+         value < DBL_MAX &&
+         value > -DBL_MAX
+      );
    }
 
    int ReadCounter(string suffix)
@@ -66,9 +69,7 @@ private:
          value < 0.0 ||
          value > 2147483647.0
       )
-      {
          return 0;
-      }
 
       return (int)value;
    }
@@ -88,43 +89,34 @@ private:
       return value;
    }
 
-   void Persist()
+   bool Persist()
    {
       if(accountId <= 0)
-         return;
+         return false;
 
-      GlobalVariableSet(
-         Key("wins"),
-         (double)winStreak
-      );
+      bool success = true;
 
-      GlobalVariableSet(
-         Key("losses"),
-         (double)lossStreak
-      );
+      if(GlobalVariableSet(Key("wins"),(double)winStreak) == 0)
+         success = false;
 
-      GlobalVariableSet(
-         Key("total_wins"),
-         (double)totalWins
-      );
+      if(GlobalVariableSet(Key("losses"),(double)lossStreak) == 0)
+         success = false;
 
-      GlobalVariableSet(
-         Key("total_losses"),
-         (double)totalLosses
-      );
+      if(GlobalVariableSet(Key("total_wins"),(double)totalWins) == 0)
+         success = false;
 
-      GlobalVariableSet(
-         Key("winning_profit"),
-         totalWinningProfit
-      );
+      if(GlobalVariableSet(Key("total_losses"),(double)totalLosses) == 0)
+         success = false;
 
-      GlobalVariableSet(
-         Key("losing_profit"),
-         totalLosingProfit
-      );
+      if(GlobalVariableSet(Key("winning_profit"),totalWinningProfit) == 0)
+         success = false;
 
-      // Request persistence of terminal global variables.
+      if(GlobalVariableSet(Key("losing_profit"),totalLosingProfit) == 0)
+         success = false;
+
       GlobalVariablesFlush();
+
+      return success;
    }
 
 public:
@@ -135,7 +127,6 @@ public:
       ResetStatistics();
    }
 
-   // Initialize and recover account-specific statistics.
    void Init(long id)
    {
       accountId = id;
@@ -151,41 +142,39 @@ public:
       totalWins = ReadCounter("total_wins");
       totalLosses = ReadCounter("total_losses");
 
-      totalWinningProfit =
-         ReadProfit("winning_profit");
-
-      totalLosingProfit =
-         ReadProfit("losing_profit");
+      totalWinningProfit = ReadProfit("winning_profit");
+      totalLosingProfit = ReadProfit("losing_profit");
    }
 
    // Records each closing deal once.
-   //
-   // Learning remains observational and never changes
-   // original entries, confidence or lot sizing.
+   // Statistics are observational only.
    void RecordOutcome(
       long id,
       ulong dealId,
       double pnl
    )
    {
-      if(id != accountId || accountId <= 0)
+      if(
+         id != accountId ||
+         accountId <= 0 ||
+         dealId == 0 ||
+         !ValidNumber(pnl)
+      )
          return;
 
-      if(dealId == 0 || !ValidNumber(pnl))
-         return;
+      string marker = DealMarker(dealId);
 
-      string marker =
-         "GoldAdaptiveDeal_" +
-         (string)id + "_" +
-         (string)dealId;
-
-      // Prevent processing the same deal twice.
       if(GlobalVariableCheck(marker))
          return;
 
-      // Claim this deal before updating statistics.
-      // This provides at-most-once processing across restarts.
-      GlobalVariableSet(marker, 1.0);
+      // Preserve the previous state in case persistence fails.
+      int oldWinStreak = winStreak;
+      int oldLossStreak = lossStreak;
+      int oldTotalWins = totalWins;
+      int oldTotalLosses = totalLosses;
+
+      double oldWinningProfit = totalWinningProfit;
+      double oldLosingProfit = totalLosingProfit;
 
       if(pnl > 0.0)
       {
@@ -211,11 +200,54 @@ public:
 
          totalLosingProfit += MathAbs(pnl);
       }
+      else
+      {
+         // A zero-PnL deal is not a win or loss.
+         return;
+      }
 
-      Persist();
+      if(
+         !ValidNumber(totalWinningProfit) ||
+         !ValidNumber(totalLosingProfit)
+      )
+      {
+         winStreak = oldWinStreak;
+         lossStreak = oldLossStreak;
+         totalWins = oldTotalWins;
+         totalLosses = oldTotalLosses;
+         totalWinningProfit = oldWinningProfit;
+         totalLosingProfit = oldLosingProfit;
+         return;
+      }
+
+      // Save statistics first.
+      if(!Persist())
+      {
+         winStreak = oldWinStreak;
+         lossStreak = oldLossStreak;
+         totalWins = oldTotalWins;
+         totalLosses = oldTotalLosses;
+         totalWinningProfit = oldWinningProfit;
+         totalLosingProfit = oldLosingProfit;
+         return;
+      }
+
+      // Publish the deal marker only after statistics persist.
+      if(GlobalVariableSet(marker,1.0) == 0)
+      {
+         // If marker publication fails, a future replay may
+         // count this deal again. Do not silently hide that risk.
+         Print(
+            "GoldAdaptive: failed to save deal marker ",
+            (string)dealId
+         );
+         return;
+      }
+
+      GlobalVariablesFlush();
    }
 
-   // Learning must never change the original lot size.
+   // Learning never changes original lot size.
    double VolumeMultiplier()
    {
       return 1.0;
@@ -259,8 +291,7 @@ public:
 
    double NetRecordedProfit()
    {
-      return totalWinningProfit -
-             totalLosingProfit;
+      return totalWinningProfit - totalLosingProfit;
    }
 
    double WinRate()
