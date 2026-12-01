@@ -1,5 +1,13 @@
 
-"""Customer dashboard summary, payment history, and trade history."""
+"""Customer dashboard summary and trade history.
+
+Only VIP and trial licences are supported:
+- BOSSMODE98
+- BOSSMODE99
+- BOSSMODE01D
+
+Payment history and paid subscription handling have been removed.
+"""
 
 from datetime import datetime, timezone
 
@@ -9,16 +17,13 @@ from flask_jwt_extended import jwt_required
 from ..security import current_user
 from ..models import (
     TradingAccount,
-    Payment,
     AccountTelemetry,
     AccountEvent,
 )
 from ..licences.service import (
     VIP_CODES,
-    PAID_CODE,
     TRIAL_CODE,
     _valid_entitlements,
-    _valid_paid_subscriptions,
     _utc,
     can_start_new_entries,
 )
@@ -45,31 +50,21 @@ def _authenticated_user():
 
 
 def _entitlement_summary(user_id, now):
-    """Determine the strongest currently valid customer entitlement."""
+    """Return the strongest currently valid VIP or trial entitlement."""
     entitlements = _valid_entitlements(user_id, now)
-    subscriptions = _valid_paid_subscriptions(user_id, now)
 
     vip = next(
         (row for row in entitlements if row.code in VIP_CODES),
         None,
     )
-    paid = next(
-        (row for row in entitlements if row.code == PAID_CODE),
-        None,
-    )
+
     trial = next(
         (row for row in entitlements if row.code == TRIAL_CODE),
         None,
     )
 
     if vip:
-        return vip.code, None
-
-    if subscriptions:
-        return PAID_CODE, _utc(subscriptions[0].expires_at)
-
-    if paid:
-        return PAID_CODE, _utc(paid.expires_at)
+        return vip.code, _utc(vip.expires_at)
 
     if trial:
         return TRIAL_CODE, _utc(trial.expires_at)
@@ -78,6 +73,7 @@ def _entitlement_summary(user_id, now):
 
 
 def _serialize_telemetry(row):
+    """Convert account telemetry into JSON-safe values."""
     if row is None:
         return None
 
@@ -103,6 +99,7 @@ def _serialize_telemetry(row):
 @bp.get("/summary")
 @jwt_required()
 def summary():
+    """Return the customer's accounts and current licence status."""
     user, error = _authenticated_user()
 
     if error:
@@ -134,7 +131,7 @@ def summary():
     serialized_accounts = []
 
     for account in accounts:
-        row = telemetry.get(account.id)
+        telemetry_row = telemetry.get(account.id)
 
         serialized_accounts.append({
             "id": account.id,
@@ -143,7 +140,7 @@ def summary():
             "mode": account.mode,
             "desired_state": account.desired_state,
             "risk_settings": account.risk_settings or {},
-            "telemetry": _serialize_telemetry(row),
+            "telemetry": _serialize_telemetry(telemetry_row),
         })
 
     return jsonify(
@@ -159,46 +156,10 @@ def summary():
     ), 200
 
 
-@bp.get("/payments")
-@jwt_required()
-def payment_history():
-    user, error = _authenticated_user()
-
-    if error:
-        return error
-
-    rows = (
-        Payment.query
-        .filter_by(user_id=user.id)
-        .order_by(Payment.id.desc())
-        .limit(100)
-        .all()
-    )
-
-    payments = []
-
-    for row in rows:
-        created_at = _utc(row.created_at)
-
-        payments.append({
-            "tx_ref": row.tx_ref,
-            "plan_code": row.plan_code,
-            "amount": str(row.amount),
-            "currency": row.currency,
-            "status": row.status,
-            "created_at": (
-                created_at.isoformat()
-                if created_at
-                else None
-            ),
-        })
-
-    return jsonify(payments=payments), 200
-
-
 @bp.get("/trades")
 @jwt_required()
 def trade_history():
+    """Return recent trade events belonging to the customer's accounts."""
     user, error = _authenticated_user()
 
     if error:
