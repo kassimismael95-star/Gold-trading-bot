@@ -6,16 +6,8 @@
 
 // ============================================================
 // GOLD SCALPER AI - POSITION EXIT MANAGER
-// ============================================================
-// Responsibilities:
-// - Close a specific managed broker position.
-// - Close all matching positions when explicitly requested.
-// - Verify ownership before every close request.
-// - Reconcile closure against broker-side position state.
-//
-// This class does not independently generate exit signals.
-// CPositionManager and the intelligence supervisor decide
-// when an individual position should be closed.
+// Broker-confirmed position closure only.
+// No independent exit-signal generation.
 // ============================================================
 
 class CExitManager
@@ -28,27 +20,18 @@ private:
       long magic
    )
    {
-      if(
-         ticket == 0 ||
-         symbol == ""
-      )
-      {
+      if(ticket == 0 || symbol == "")
          return false;
-      }
 
       if(!PositionSelectByTicket(ticket))
          return false;
 
-      if(PositionGetString(POSITION_SYMBOL) != symbol)
-         return false;
-
-      if(PositionGetInteger(POSITION_MAGIC) != magic)
-         return false;
-
-      return true;
+      return (
+         PositionGetString(POSITION_SYMBOL) == symbol &&
+         PositionGetInteger(POSITION_MAGIC) == magic
+      );
    }
 
-   // Broker-side confirmation that the ticket is no longer open.
    bool IsClosed(ulong ticket)
    {
       if(ticket == 0)
@@ -66,41 +49,35 @@ private:
       );
    }
 
-   // Collect matching tickets before closing.
-   // This prevents position-index changes from causing skips.
    int CollectManagedTickets(
       string symbol,
       long magic,
       ulong &tickets[]
    )
    {
-      ArrayResize(tickets, 0);
+      ArrayResize(tickets,0);
 
       if(symbol == "")
          return 0;
 
-      int total = PositionsTotal();
-
-      for(int i = total - 1; i >= 0; i--)
+      for(int i = PositionsTotal()-1; i >= 0; i--)
       {
          ulong ticket = PositionGetTicket(i);
 
          if(ticket == 0)
             continue;
 
-         if(!IsOurPosition(ticket, symbol, magic))
+         if(!IsOurPosition(ticket,symbol,magic))
             continue;
 
          int size = ArraySize(tickets);
 
-         if(ArrayResize(tickets, size + 1) != size + 1)
+         if(ArrayResize(tickets,size+1) != size+1)
          {
             Print(
-               "Unable to expand exit ticket collection. ",
-               "Symbol=",
-               symbol
+               "ExitManager: unable to expand ticket collection. ",
+               "Symbol=",symbol
             );
-
             break;
          }
 
@@ -110,7 +87,6 @@ private:
       return ArraySize(tickets);
    }
 
-   // Final reconciliation against current broker positions.
    bool NoManagedPositionsRemain(
       string symbol,
       long magic
@@ -119,14 +95,12 @@ private:
       if(symbol == "")
          return false;
 
-      for(int i = PositionsTotal() - 1; i >= 0; i--)
+      for(int i = PositionsTotal()-1; i >= 0; i--)
       {
          ulong ticket = PositionGetTicket(i);
 
-         if(ticket == 0)
-            continue;
-
-         if(IsOurPosition(ticket, symbol, magic))
+         if(ticket != 0 &&
+            IsOurPosition(ticket,symbol,magic))
             return false;
       }
 
@@ -135,7 +109,6 @@ private:
 
 public:
 
-   // Close one specific broker position.
    bool ClosePosition(
       CTrade &trade,
       ulong ticket,
@@ -146,44 +119,83 @@ public:
       if(ticket == 0 || symbol == "")
          return false;
 
-      // If the position disappeared before this request,
-      // closure is already confirmed.
       if(IsClosed(ticket))
       {
          Print(
-            "Position already closed. Ticket=",
+            "ExitManager: position already closed. Ticket=",
             ticket
          );
-
          return true;
       }
 
-      // Never close a position belonging to another symbol
-      // or magic number.
-      if(!IsOurPosition(ticket, symbol, magic))
+      if(!IsOurPosition(ticket,symbol,magic))
          return false;
 
-      bool requestAccepted =
-         trade.PositionClose(ticket);
+      // Capture stable identity before sending the request.
+      ulong expectedIdentifier =
+         (ulong)PositionGetInteger(POSITION_IDENTIFIER);
 
-      uint retcode =
-         trade.ResultRetcode();
+      if(expectedIdentifier == 0)
+         return false;
 
-      // Broker-side state is authoritative.
-      if(IsClosed(ticket))
+      // Re-select and verify immediately before the request.
+      if(!PositionSelectByTicket(ticket))
+         return true;
+
+      if(
+         (ulong)PositionGetInteger(POSITION_IDENTIFIER)
+            != expectedIdentifier ||
+         PositionGetString(POSITION_SYMBOL) != symbol ||
+         PositionGetInteger(POSITION_MAGIC) != magic
+      )
       {
          Print(
-            "Position closure confirmed. Ticket=",
+            "ExitManager: position identity changed. Ticket=",
+            ticket
+         );
+         return false;
+      }
+
+      bool requestAccepted = trade.PositionClose(ticket);
+
+      uint retcode = trade.ResultRetcode();
+
+      // Broker state, not the request return value,
+      // determines whether the position has closed.
+      if(!PositionSelectByTicket(ticket))
+      {
+         Print(
+            "ExitManager: closure confirmed. Ticket=",
             ticket,
+            " Identifier=",
+            expectedIdentifier,
             " Retcode=",
             retcode
          );
+         return true;
+      }
 
+      // Confirm that the remaining ticket is still the
+      // same position. Never act on a different position.
+      ulong remainingIdentifier =
+         (ulong)PositionGetInteger(POSITION_IDENTIFIER);
+
+      if(
+         remainingIdentifier != expectedIdentifier ||
+         PositionGetString(POSITION_SYMBOL) != symbol ||
+         PositionGetInteger(POSITION_MAGIC) != magic
+      )
+      {
+         Print(
+            "ExitManager: original position no longer matches. ",
+            "Ticket=",
+            ticket
+         );
          return true;
       }
 
       Print(
-         "Position remains open after close request. ",
+         "ExitManager: position remains open. ",
          "Ticket=",
          ticket,
          " RequestAccepted=",
@@ -199,7 +211,6 @@ public:
       return false;
    }
 
-   // Close every position belonging to this EA and symbol.
    bool CloseAll(
       CTrade &trade,
       string symbol,
@@ -211,22 +222,17 @@ public:
 
       ulong tickets[];
 
-      int count =
-         CollectManagedTickets(
-            symbol,
-            magic,
-            tickets
-         );
+      int count = CollectManagedTickets(
+         symbol,
+         magic,
+         tickets
+      );
 
       bool allClosed = true;
 
-      // Work from the collected ticket list rather than
-      // repeatedly relying on changing position indexes.
       for(int i = 0; i < count; i++)
       {
-         ulong ticket = tickets[i];
-
-         if(ticket == 0)
+         if(tickets[i] == 0)
          {
             allClosed = false;
             continue;
@@ -234,7 +240,7 @@ public:
 
          if(!ClosePosition(
             trade,
-            ticket,
+            tickets[i],
             symbol,
             magic
          ))
@@ -243,17 +249,16 @@ public:
          }
       }
 
-      // Final broker-side reconciliation.
-      // A successful request is not treated as proof of closure.
       bool reconciled =
-         NoManagedPositionsRemain(symbol, magic);
+         NoManagedPositionsRemain(symbol,magic);
 
       if(!reconciled)
       {
          allClosed = false;
 
          Print(
-            "CloseAll incomplete. Some matching positions remain open. ",
+            "ExitManager: CloseAll incomplete. ",
+            "Matching positions remain open. ",
             "Symbol=",
             symbol,
             " Magic=",
@@ -264,17 +269,15 @@ public:
       return allClosed && reconciled;
    }
 
-   // Check whether a specific position still belongs to this EA.
    bool PositionIsManaged(
       ulong ticket,
       string symbol,
       long magic
    )
    {
-      return IsOurPosition(ticket, symbol, magic);
+      return IsOurPosition(ticket,symbol,magic);
    }
 
-   // Close a position only when its identity still matches.
    bool CloseIfManaged(
       CTrade &trade,
       ulong ticket,
@@ -288,7 +291,7 @@ public:
       if(IsClosed(ticket))
          return true;
 
-      if(!IsOurPosition(ticket, symbol, magic))
+      if(!IsOurPosition(ticket,symbol,magic))
          return false;
 
       return ClosePosition(
