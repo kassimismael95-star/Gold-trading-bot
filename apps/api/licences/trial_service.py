@@ -1,7 +1,19 @@
 
-"""Trial lifecycle: 24-hour access, 96-hour cooldown, two activations."""
+"""Trial lifecycle: 24-hour access, 96-hour cooldown, two activations.
+
+Rules:
+- Each trial lasts 24 hours.
+- The second trial becomes eligible 96 hours after the first expires.
+- Each customer can activate at most two trials.
+- Active VIP access prevents trial activation.
+- Expired trials remain in the customer's activation history.
+
+All trial activation changes use the shared per-user entitlement lock.
+"""
 
 from datetime import datetime, timezone, timedelta
+
+from sqlalchemy import func
 
 from ..extensions import db
 from ..models import Entitlement
@@ -18,47 +30,68 @@ from .service import (
 
 
 def activate_trial(user_id, now=None):
-    """Return (entitlement, error, eligible_at) for a trial request.
+    """Return (entitlement, error, eligible_at) for a trial request."""
 
-    Rules:
-    - Each trial lasts TRIAL_HOURS.
-    - The next trial becomes eligible TRIAL_COOLDOWN_HOURS after expiry.
-    - A user can activate at most MAX_TRIALS trials.
-    - Existing valid VIP access prevents trial activation.
-    """
+    # --------------------------------------------------------
+    # Validate user and activation time
+    # --------------------------------------------------------
 
     try:
         user_id = lock_user_entitlements(user_id)
-    except ValueError:
+    except (TypeError, ValueError, OverflowError):
+        db.session.rollback()
         return None, "user_id_required", None
 
-    now = _utc(now or datetime.now(timezone.utc))
+    try:
+        now = _utc(
+            now if now is not None else datetime.now(timezone.utc)
+        )
 
-    if now is None:
+        if now is None:
+            db.session.rollback()
+            return None, "invalid_activation_time", None
+
+    except (TypeError, ValueError, OverflowError):
+        db.session.rollback()
         return None, "invalid_activation_time", None
 
     try:
-        # VIP access and trial activation share the same user lock.
+        # ----------------------------------------------------
+        # An active VIP licence prevents trial activation.
+        # VIP and trial operations use the same advisory lock.
+        # ----------------------------------------------------
+
         if has_valid_vip_entitlement(user_id, now):
             db.session.rollback()
             return None, "active_vip_access", None
 
-        # Lock existing trial records while checking activation history.
+        # ----------------------------------------------------
+        # Retrieve and lock all historical trial records.
+        # Count expired trials too.
+        # ----------------------------------------------------
+
         trials = (
             Entitlement.query
-            .filter_by(
-                user_id=user_id,
-                code=TRIAL_CODE,
+            .filter(
+                Entitlement.user_id == user_id,
+                func.upper(func.trim(Entitlement.code)) == TRIAL_CODE,
             )
             .order_by(Entitlement.id.asc())
             .with_for_update()
             .all()
         )
 
-        # Count every historical trial, including expired trials.
+        # ----------------------------------------------------
+        # Enforce the maximum number of trial activations.
+        # ----------------------------------------------------
+
         if len(trials) >= MAX_TRIALS:
             db.session.rollback()
             return None, "trial_limit_reached", None
+
+        # ----------------------------------------------------
+        # Enforce cooldown after the previous trial expires.
+        # ----------------------------------------------------
 
         if trials:
             previous_trial = trials[-1]
@@ -75,20 +108,22 @@ def activate_trial(user_id, now=None):
 
             if now < eligible_at:
                 db.session.rollback()
+
                 return (
                     None,
                     "trial_cooldown_active",
                     eligible_at,
                 )
 
-        # Create the next trial only after all checks pass.
+        # ----------------------------------------------------
+        # Create the new 24-hour trial.
+        # ----------------------------------------------------
+
         row = Entitlement(
             user_id=user_id,
             code=TRIAL_CODE,
             status="ACTIVE",
-            expires_at=(
-                now + timedelta(hours=TRIAL_HOURS)
-            ),
+            expires_at=now + timedelta(hours=TRIAL_HOURS),
         )
 
         db.session.add(row)
