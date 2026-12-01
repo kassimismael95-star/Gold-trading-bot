@@ -2,24 +2,36 @@
 #ifndef GOLD_BASKET_MANAGER
 #define GOLD_BASKET_MANAGER
 
-// Gold Scalper AI basket reporting and compatibility utilities.
-//
-// IMPORTANT:
-// - This class calculates combined floating profit.
-// - It preserves the original equity-based target tiers.
-// - It does not close, modify, or manage positions.
-// - Individual positions remain under CPositionManager.
+// ============================================================
+// GOLD SCALPER AI - BASKET REPORTING
+// ============================================================
+// Calculates combined floating profit and reports targets.
+// Never closes, modifies or manages positions.
+// ============================================================
 
 class CBasketManager
 {
+private:
+
+   bool ValidNumber(double value)
+   {
+      return (
+         MathIsValidNumber(value) &&
+         value < DBL_MAX &&
+         value > -DBL_MAX
+      );
+   }
+
 public:
 
-   // Calculate combined floating profit for this EA's positions.
    double Profit(string symbol, long magic)
    {
+      if(symbol == "")
+         return 0.0;
+
       double total = 0.0;
 
-      for(int i = PositionsTotal() - 1; i >= 0; i--)
+      for(int i = PositionsTotal()-1; i >= 0; i--)
       {
          ulong ticket = PositionGetTicket(i);
 
@@ -35,16 +47,36 @@ public:
          if(PositionGetInteger(POSITION_MAGIC) != magic)
             continue;
 
-         total += PositionGetDouble(POSITION_PROFIT);
-         total += PositionGetDouble(POSITION_SWAP);
+         double profit =
+            PositionGetDouble(POSITION_PROFIT);
+
+         double swap =
+            PositionGetDouble(POSITION_SWAP);
+
+         if(!ValidNumber(profit) || !ValidNumber(swap))
+            continue;
+
+         double positionProfit = profit + swap;
+
+         if(!ValidNumber(positionProfit))
+            continue;
+
+         total += positionProfit;
+
+         if(!ValidNumber(total))
+            return 0.0;
       }
 
       return total;
    }
 
-   // Preserve original equity-based basket profit targets.
+   // Original equity-based reporting targets.
+   // These values do not trigger automatic closure.
    double TargetForEquity(double equity)
    {
+      if(!ValidNumber(equity) || equity < 0.0)
+         return 0.0;
+
       if(equity < 4.0)       return 0.35;
       if(equity < 10.0)      return 0.50;
       if(equity < 25.0)      return 1.00;
@@ -61,16 +93,23 @@ public:
       return 1500.00;
    }
 
-   // Compatibility calculation only.
+   // Reporting compatibility only.
    bool TargetReached(double profit, double target)
    {
-      return target > 0.0 && profit >= target;
+      if(!ValidNumber(profit) ||
+         !ValidNumber(target) ||
+         target <= 0.0)
+         return false;
+
+      return profit >= target;
    }
 
-   // Check whether matching positions remain open.
    bool HasOpenPositions(string symbol, long magic)
    {
-      for(int i = PositionsTotal() - 1; i >= 0; i--)
+      if(symbol == "")
+         return false;
+
+      for(int i = PositionsTotal()-1; i >= 0; i--)
       {
          ulong ticket = PositionGetTicket(i);
 
@@ -80,8 +119,10 @@ public:
          if(!PositionSelectByTicket(ticket))
             continue;
 
-         if(PositionGetString(POSITION_SYMBOL) == symbol &&
-            PositionGetInteger(POSITION_MAGIC) == magic)
+         if(
+            PositionGetString(POSITION_SYMBOL) == symbol &&
+            PositionGetInteger(POSITION_MAGIC) == magic
+         )
          {
             return true;
          }
