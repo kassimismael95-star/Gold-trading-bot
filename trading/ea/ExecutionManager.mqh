@@ -1,10 +1,11 @@
-
 #ifndef GOLD_EXECUTION_MANAGER
 #define GOLD_EXECUTION_MANAGER
 
 class CExecutionManager
 {
 private:
+
+   string initializedSymbol;
 
    bool ValidSide(ENUM_ORDER_TYPE side)
    {
@@ -27,28 +28,57 @@ public:
 
    CExecutionManager()
    {
+      initializedSymbol = "";
    }
+
+   // =====================================================
+   // INITIALIZATION
+   // =====================================================
 
    void Init(string symbol)
    {
-      // Symbol and broker configuration remain handled
-      // by BrokerSpecification.mqh.
+      initializedSymbol = symbol;
+
+      if(symbol == "")
+      {
+         Print("ExecutionManager: empty symbol supplied.");
+         return;
+      }
+
+      if(!SymbolSelect(symbol,true))
+      {
+         Print(
+            "ExecutionManager: could not select symbol ",
+            symbol,
+            ". Error=",
+            GetLastError()
+         );
+         return;
+      }
+
+      Print("ExecutionManager initialized for ",symbol);
    }
 
    void Release()
    {
+      initializedSymbol = "";
    }
 
-   // Validate that a usable broker quote is available.
-   // No arbitrary quote-age or spread threshold is introduced.
+   // =====================================================
+   // BROKER QUOTE VALIDATION
+   // =====================================================
+
    bool QuoteAvailable(string symbol)
    {
       if(symbol == "")
          return false;
 
+      if(!SymbolSelect(symbol,true))
+         return false;
+
       MqlTick tick;
 
-      if(!SymbolInfoTick(symbol, tick))
+      if(!SymbolInfoTick(symbol,tick))
          return false;
 
       if(
@@ -66,9 +96,10 @@ public:
       return true;
    }
 
-   // Preserve the original entry-cost behavior.
-   // No arbitrary spread ceiling.
-   // No confidence-based entry rejection.
+   // =====================================================
+   // ORIGINAL ENTRY-COST CHECK
+   // =====================================================
+
    bool EntryCostOK(
       string symbol,
       ENUM_ORDER_TYPE side,
@@ -81,9 +112,29 @@ public:
       if(!QuoteAvailable(symbol))
          return false;
 
-      // Confidence remains available to the original
-      // strategy but is not used as a new entry filter.
+      // Keep the original strategy's confidence calculation.
+      // Do not introduce spread ceilings or extra filters.
+      // Market intelligence remains post-entry only.
+
       return true;
+   }
+
+   // =====================================================
+   // EXECUTION READINESS
+   // =====================================================
+
+   bool Ready(string symbol)
+   {
+      if(symbol == "")
+         return false;
+
+      if(
+         initializedSymbol != "" &&
+         initializedSymbol != symbol
+      )
+         return false;
+
+      return QuoteAvailable(symbol);
    }
 };
 
