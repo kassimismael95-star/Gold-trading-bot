@@ -1,6 +1,7 @@
 
 import asyncio
 import inspect
+import math
 from typing import Any, Callable, Dict, Optional
 
 from trading.position_manager import PositionManager, get_position_value
@@ -10,16 +11,12 @@ class MasterLiveMarketController:
     """
     Coordinates independent management of broker-confirmed positions.
 
-    Responsibilities:
-    - Keep positions isolated by account.
-    - Receive live market snapshots.
-    - Request decisions from the intelligence evaluator.
-    - Prepare individual position-management plans.
-    - Execute plans through an injected broker adapter.
-    - Verify changes against actual broker positions.
-
-    This controller does not open new trades.
-    It does not invent trading thresholds or strategy rules.
+    This controller is strictly post-entry:
+    - It does not open trades.
+    - It does not approve, reject, delay, or filter entries.
+    - It manages only positions confirmed by the broker.
+    - It keeps position identity scoped to the account.
+    - It changes internal broker-state records only after verification.
     """
 
     def __init__(
@@ -39,10 +36,34 @@ class MasterLiveMarketController:
         self.last_market_snapshots: Dict[str, Dict[str, Any]] = {}
 
         self.running = False
-        self.last_errors = {}
+        self.last_errors: Dict[str, str] = {}
+
+    @staticmethod
+    def _normalise_account_id(account_id):
+        if account_id is None:
+            raise ValueError("account_id is required")
+
+        account_id = str(account_id).strip()
+
+        if not account_id:
+            raise ValueError("account_id cannot be empty")
+
+        return account_id
+
+    @staticmethod
+    def _normalise_position_id(position_id):
+        if position_id is None:
+            raise ValueError("Broker position ID is required")
+
+        position_id = str(position_id).strip()
+
+        if not position_id:
+            raise ValueError("Broker position ID cannot be empty")
+
+        return position_id
 
     def _account_lock(self, account_id):
-        account_id = str(account_id)
+        account_id = self._normalise_account_id(account_id)
 
         if account_id not in self.account_locks:
             self.account_locks[account_id] = asyncio.Lock()
@@ -53,6 +74,7 @@ class MasterLiveMarketController:
     async def _resolve(value):
         if inspect.isawaitable(value):
             return await value
+
         return value
 
     @staticmethod
@@ -62,12 +84,145 @@ class MasterLiveMarketController:
         if value is None:
             return None
 
-        return float(value)
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(
+                f"Invalid numeric broker field: {names[0]}"
+            )
+
+        if not math.isfinite(number):
+            raise ValueError(
+                f"Non-finite broker field: {names[0]}"
+            )
+
+        return number
+
+    @staticmethod
+    def _validate_position_collection(positions):
+        if positions is None:
+            raise RuntimeError(
+                "Broker did not provide a position snapshot"
+            )
+
+        if isinstance(positions, (str, bytes, dict)):
+            raise TypeError(
+                "Broker positions must be a list or tuple of positions"
+            )
+
+        try:
+            return list(positions)
+        except TypeError as exc:
+            raise TypeError(
+                "Broker positions must be iterable"
+            ) from exc
+
+    @staticmethod
+    def _action_was_rejected(result):
+        """
+        Detect explicit broker/API rejection.
+
+        A response that merely lacks a success field is not treated
+        as proof of execution. Broker-state verification is still
+        mandatory after this check.
+        """
+        if result is False:
+            return True
+
+        if isinstance(result, dict):
+            if result.get("success") is False:
+                return True
+
+            if result.get("accepted") is False:
+                return True
+
+            if result.get("rejected") is True:
+                return True
+
+            status = str(result.get("status", "")).strip().lower()
+
+            if status in {
+                "failed",
+                "failure",
+                "rejected",
+                "error",
+                "cancelled"
+            }:
+                return True
+
+        return False
+
+    @staticmethod
+    def _validate_decision(decision):
+        if not isinstance(decision, dict):
+            raise TypeError(
+                "Intelligence evaluator must return a dictionary"
+            )
+
+        allowed = {
+            "momentum_state",
+            "reversal_state",
+            "stop_loss",
+            "take_profit",
+            "partial_close_volume",
+            "close_position",
+            "reason"
+        }
+
+        unknown = set(decision) - allowed
+
+        if unknown:
+            raise ValueError(
+                "Intelligence evaluator returned unsupported fields: "
+                + ", ".join(sorted(str(item) for item in unknown))
+            )
+
+        if "close_position" in decision:
+            if not isinstance(decision["close_position"], bool):
+                raise TypeError("close_position must be a boolean")
+
+        for field in (
+            "stop_loss",
+            "take_profit",
+            "partial_close_volume"
+        ):
+            value = decision.get(field)
+
+            if value is None:
+                continue
+
+            try:
+                number = float(value)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(
+                    f"{field} must be numeric"
+                ) from exc
+
+            if not math.isfinite(number) or number <= 0:
+                raise ValueError(
+                    f"{field} must be a finite positive number"
+                )
+
+        return decision
 
     def register_confirmed_position(self, account_id, broker_position):
         """
         Register a position only after it exists at the broker.
         """
+        account_id = self._normalise_account_id(account_id)
+
+        if broker_position is None:
+            raise ValueError("Broker position is required")
+
+        position_id = get_position_value(
+            broker_position,
+            "id",
+            "position_id",
+            "ticket"
+        )
+
+        self._normalise_position_id(position_id)
+
         return self.position_manager.register_broker_position(
             account_id,
             broker_position
@@ -75,31 +230,40 @@ class MasterLiveMarketController:
 
     def reconcile_account_positions(self, account_id, broker_positions):
         """
-        Reconcile the account's internal position records against
-        the positions currently reported by the broker.
+        Reconcile internal records against a successfully obtained
+        broker snapshot.
 
-        Existing position history is preserved.
-        Newly discovered positions are registered.
-        Positions missing from the broker are marked closed only
-        after the broker snapshot has been successfully obtained.
+        The complete snapshot is validated before any missing
+        positions are marked closed. Invalid or duplicate IDs cause
+        reconciliation to stop rather than risking false closures.
         """
-        account_id = str(account_id)
-
-        broker_positions = list(broker_positions)
+        account_id = self._normalise_account_id(account_id)
+        broker_positions = self._validate_position_collection(
+            broker_positions
+        )
 
         broker_ids = set()
 
+        # Validate every identity before changing internal state.
         for broker_position in broker_positions:
             position_id = get_position_value(
-                broker_position, "id", "position_id", "ticket"
+                broker_position,
+                "id",
+                "position_id",
+                "ticket"
             )
 
-            if position_id is None:
-                continue
+            position_id = self._normalise_position_id(position_id)
 
-            position_id = str(position_id)
+            if position_id in broker_ids:
+                raise RuntimeError(
+                    f"Duplicate broker position ID in snapshot: {position_id}"
+                )
+
             broker_ids.add(position_id)
 
+        # Register or refresh all broker-confirmed positions.
+        for broker_position in broker_positions:
             self.position_manager.register_broker_position(
                 account_id,
                 broker_position
@@ -109,33 +273,39 @@ class MasterLiveMarketController:
             account_id
         )
 
-        for position_id, state in tracked.items():
-            if position_id not in broker_ids:
+        closed_count = 0
+
+        for position_id in list(tracked.keys()):
+            if str(position_id) not in broker_ids:
                 self.position_manager.mark_closed(
                     position_id,
-                    "position_absent_from_successful_broker_snapshot"
+                    "position_absent_from_successful_broker_snapshot",
+                    account_id=account_id
                 )
+                closed_count += 1
+
+        remaining = self.position_manager.get_account_positions(
+            account_id
+        )
 
         return {
             "account_id": account_id,
             "broker_position_count": len(broker_ids),
-            "tracked_position_count": len(
-                self.position_manager.get_account_positions(account_id)
-            ),
+            "tracked_position_count": len(remaining),
+            "positions_marked_closed": closed_count,
             "reconciled": True
         }
 
     async def publish_market_snapshot(self, account_id, snapshot):
         """
-        Store the latest live market information for an account.
-
-        Expected snapshot fields depend on the intelligence evaluator.
-        No entry or exit decisions are made here.
+        Store market data for post-entry position supervision only.
         """
-        account_id = str(account_id)
+        account_id = self._normalise_account_id(account_id)
 
         if not isinstance(snapshot, dict):
-            raise TypeError("Market snapshot must be a dictionary")
+            raise TypeError(
+                "Market snapshot must be a dictionary"
+            )
 
         self.last_market_snapshots[account_id] = dict(snapshot)
 
@@ -146,21 +316,29 @@ class MasterLiveMarketController:
 
     async def evaluate_account(self, account_id, market_snapshot=None):
         """
-        Evaluate every tracked position belonging to one account.
+        Evaluate and manage broker-confirmed positions for one account.
 
-        The intelligence evaluator must return a dictionary containing
-        any requested management changes.
+        This method does not participate in the entry process.
         """
-        account_id = str(account_id)
+        account_id = self._normalise_account_id(account_id)
 
         if self.intelligence_evaluator is None:
-            raise RuntimeError("Intelligence evaluator is not configured")
+            raise RuntimeError(
+                "Intelligence evaluator is not configured"
+            )
 
         if market_snapshot is None:
             market_snapshot = self.last_market_snapshots.get(account_id)
 
         if market_snapshot is None:
-            raise RuntimeError("No market snapshot is available")
+            raise RuntimeError(
+                "No market snapshot is available"
+            )
+
+        if not isinstance(market_snapshot, dict):
+            raise TypeError(
+                "Market snapshot must be a dictionary"
+            )
 
         results = []
 
@@ -170,6 +348,8 @@ class MasterLiveMarketController:
             )
 
             for position_id, state in list(positions.items()):
+                position_id = self._normalise_position_id(position_id)
+
                 try:
                     decision = await self._resolve(
                         self.intelligence_evaluator(
@@ -178,27 +358,23 @@ class MasterLiveMarketController:
                         )
                     )
 
-                    if not isinstance(decision, dict):
-                        raise TypeError(
-                            "Intelligence evaluator must return a dictionary"
+                    decision = self._validate_decision(decision)
+
+                    # These are observational management states.
+                    # They do not control or alter entry decisions.
+                    if decision.get("momentum_state") is not None:
+                        state.momentum_state = str(
+                            decision["momentum_state"]
                         )
 
-                    state.momentum_state = str(
-                        decision.get(
-                            "momentum_state",
-                            state.momentum_state
+                    if decision.get("reversal_state") is not None:
+                        state.reversal_state = str(
+                            decision["reversal_state"]
                         )
-                    )
-
-                    state.reversal_state = str(
-                        decision.get(
-                            "reversal_state",
-                            state.reversal_state
-                        )
-                    )
 
                     plan = self.position_manager.create_management_plan(
                         position_id=position_id,
+                        account_id=account_id,
                         new_stop_loss=decision.get("stop_loss"),
                         new_take_profit=decision.get("take_profit"),
                         partial_close_volume=decision.get(
@@ -211,9 +387,18 @@ class MasterLiveMarketController:
                         reason=decision.get("reason")
                     )
 
+                    if not isinstance(plan, dict):
+                        raise TypeError(
+                            "PositionManager returned an invalid plan"
+                        )
+
+                    # Enforce the account and position identity from
+                    # the current account-scoped evaluation.
+                    plan["account_id"] = account_id
+                    plan["position_id"] = position_id
+
                     if self._plan_has_actions(plan):
                         execution_result = await self.execute_plan(plan)
-
                     else:
                         execution_result = {
                             "executed": False,
@@ -227,8 +412,14 @@ class MasterLiveMarketController:
                         "execution": execution_result
                     })
 
+                    self.last_errors.pop(
+                        f"{account_id}:{position_id}",
+                        None
+                    )
+
                 except Exception as exc:
-                    self.last_errors[position_id] = str(exc)
+                    error_key = f"{account_id}:{position_id}"
+                    self.last_errors[error_key] = str(exc)
 
                     results.append({
                         "position_id": position_id,
@@ -245,7 +436,7 @@ class MasterLiveMarketController:
     @staticmethod
     def _plan_has_actions(plan):
         return any((
-            plan.get("close_position"),
+            bool(plan.get("close_position")),
             plan.get("partial_close_volume") is not None,
             plan.get("stop_loss") is not None,
             plan.get("take_profit") is not None
@@ -253,32 +444,42 @@ class MasterLiveMarketController:
 
     async def execute_plan(self, plan):
         """
-        Execute a management plan using the configured broker adapter.
+        Execute one account-scoped position-management action.
 
-        Required broker_action signature:
+        Broker confirmation is obtained from a fresh account snapshot.
+        Internal position state is updated only after verification.
+        """
+        if not isinstance(plan, dict):
+            raise TypeError("Management plan must be a dictionary")
 
-            broker_action(
-                account_id,
-                position_id,
-                action,
-                payload
+        if self.broker_action is None:
+            raise RuntimeError(
+                "Broker action adapter is not configured"
             )
 
-        Required broker_snapshot signature:
-
-            broker_snapshot(account_id)
-
-        The broker snapshot must return the account's current
-        open positions after execution.
-        """
-        if self.broker_action is None:
-            raise RuntimeError("Broker action adapter is not configured")
-
         if self.broker_snapshot is None:
-            raise RuntimeError("Broker snapshot adapter is not configured")
+            raise RuntimeError(
+                "Broker snapshot adapter is not configured"
+            )
 
-        account_id = str(plan["account_id"])
-        position_id = str(plan["position_id"])
+        account_id = self._normalise_account_id(
+            plan.get("account_id")
+        )
+
+        position_id = self._normalise_position_id(
+            plan.get("position_id")
+        )
+
+        # Capture the pre-action state using both account and ticket.
+        original = self.position_manager.get_position(
+            position_id,
+            account_id=account_id
+        )
+
+        if original is None:
+            raise RuntimeError(
+                "Position is no longer tracked for this account"
+            )
 
         if plan.get("close_position"):
             action = "close"
@@ -286,8 +487,23 @@ class MasterLiveMarketController:
 
         elif plan.get("partial_close_volume") is not None:
             action = "partial_close"
+
+            requested_volume = float(
+                plan["partial_close_volume"]
+            )
+
+            if (
+                not math.isfinite(requested_volume)
+                or requested_volume <= 0
+                or requested_volume >= float(original.volume)
+            ):
+                raise ValueError(
+                    "Partial-close volume must be positive and "
+                    "smaller than the current position volume"
+                )
+
             payload = {
-                "volume": plan["partial_close_volume"]
+                "volume": requested_volume
             }
 
         else:
@@ -296,6 +512,15 @@ class MasterLiveMarketController:
                 "stop_loss": plan.get("stop_loss"),
                 "take_profit": plan.get("take_profit")
             }
+
+            if (
+                payload["stop_loss"] is None
+                and payload["take_profit"] is None
+            ):
+                return {
+                    "executed": False,
+                    "reason": "no_modification_requested"
+                }
 
         action_result = await self._resolve(
             self.broker_action(
@@ -306,29 +531,43 @@ class MasterLiveMarketController:
             )
         )
 
-        # An API response alone does not prove that the broker
-        # completed the requested operation.
+        if self._action_was_rejected(action_result):
+            raise RuntimeError(
+                f"Broker explicitly rejected the {action} action"
+            )
+
+        # An API acknowledgement is not sufficient. Obtain a fresh
+        # broker snapshot to verify the actual position state.
         broker_positions = await self._resolve(
             self.broker_snapshot(account_id)
         )
 
-        if broker_positions is None:
-            raise RuntimeError(
-                "Broker verification returned no position snapshot"
-            )
-
-        broker_positions = list(broker_positions)
+        broker_positions = self._validate_position_collection(
+            broker_positions
+        )
 
         confirmed_position = None
+        seen_ids = set()
 
         for position in broker_positions:
             broker_id = get_position_value(
-                position, "id", "position_id", "ticket"
+                position,
+                "id",
+                "position_id",
+                "ticket"
             )
 
-            if broker_id is not None and str(broker_id) == position_id:
+            broker_id = self._normalise_position_id(broker_id)
+
+            if broker_id in seen_ids:
+                raise RuntimeError(
+                    "Broker verification snapshot contains duplicate IDs"
+                )
+
+            seen_ids.add(broker_id)
+
+            if broker_id == position_id:
                 confirmed_position = position
-                break
 
         if action == "close":
             if confirmed_position is not None:
@@ -338,7 +577,8 @@ class MasterLiveMarketController:
 
             self.position_manager.mark_closed(
                 position_id,
-                plan.get("reason") or "controller_close"
+                plan.get("reason") or "controller_close",
+                account_id=account_id
             )
 
             return {
@@ -351,47 +591,86 @@ class MasterLiveMarketController:
         if confirmed_position is None:
             raise RuntimeError(
                 "Position disappeared during verification; "
-                "requested modification was not confirmed"
+                "the requested modification was not confirmed"
             )
 
         actual_sl = self._read_number(
-            confirmed_position, "stop_loss", "sl"
+            confirmed_position,
+            "stop_loss",
+            "sl"
         )
 
         actual_tp = self._read_number(
-            confirmed_position, "take_profit", "tp"
+            confirmed_position,
+            "take_profit",
+            "tp"
         )
 
         actual_volume = self._read_number(
-            confirmed_position, "volume", "lots"
+            confirmed_position,
+            "volume",
+            "lots"
         )
+
+        if actual_volume is None or actual_volume <= 0:
+            raise RuntimeError(
+                "Broker returned an invalid remaining position volume"
+            )
 
         if action == "modify":
             requested_sl = plan.get("stop_loss")
             requested_tp = plan.get("take_profit")
 
             if requested_sl is not None:
-                if actual_sl is None or abs(actual_sl - requested_sl) > 1e-8:
+                requested_sl = float(requested_sl)
+
+                if (
+                    actual_sl is None
+                    or abs(actual_sl - requested_sl) > 1e-8
+                ):
                     raise RuntimeError(
                         "Broker stop-loss change was not verified"
                     )
 
             if requested_tp is not None:
-                if actual_tp is None or abs(actual_tp - requested_tp) > 1e-8:
+                requested_tp = float(requested_tp)
+
+                if (
+                    actual_tp is None
+                    or abs(actual_tp - requested_tp) > 1e-8
+                ):
                     raise RuntimeError(
                         "Broker take-profit change was not verified"
                     )
 
         if action == "partial_close":
-            original = self.position_manager.get_position(position_id)
+            original_volume = float(original.volume)
 
-            if actual_volume is None or actual_volume >= original.volume:
+            requested_reduction = float(
+                payload["volume"]
+            )
+
+            actual_reduction = original_volume - actual_volume
+
+            tolerance = max(
+                1e-8,
+                abs(original_volume) * 1e-6
+            )
+
+            if actual_reduction <= tolerance:
                 raise RuntimeError(
                     "Partial close was not verified by broker volume"
                 )
 
+            if actual_reduction + tolerance < requested_reduction:
+                raise RuntimeError(
+                    "Broker-reported volume reduction is smaller "
+                    "than the requested partial close"
+                )
+
         self.position_manager.confirm_broker_update(
             position_id=position_id,
+            account_id=account_id,
             stop_loss=actual_sl,
             take_profit=actual_tp,
             remaining_volume=actual_volume,
@@ -410,12 +689,12 @@ class MasterLiveMarketController:
 
     async def run_account_cycle(self, account_id, market_snapshot):
         """
-        One management cycle for one account.
+        Run one post-entry management cycle for an account.
 
-        The calling application supplies the latest market snapshot.
-        This method does not start an independent infinite loop.
+        The caller supplies the latest market snapshot. This method
+        does not start an independent infinite loop or open trades.
         """
-        account_id = str(account_id)
+        account_id = self._normalise_account_id(account_id)
 
         await self.publish_market_snapshot(
             account_id,
@@ -428,7 +707,7 @@ class MasterLiveMarketController:
         )
 
     def get_account_status(self, account_id):
-        account_id = str(account_id)
+        account_id = self._normalise_account_id(account_id)
 
         positions = self.position_manager.get_account_positions(
             account_id
