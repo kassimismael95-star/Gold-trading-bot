@@ -1,4 +1,17 @@
 
+"""Authentication routes for Gold Scalper AI.
+
+Supports:
+- Registration and email verification
+- Login and JWT refresh
+- Password reset
+- Access and refresh token revocation
+- Database-backed rate limiting
+
+Licence activation is deliberately handled by the licence service,
+not by these authentication routes.
+"""
+
 from datetime import datetime, timezone, timedelta
 import secrets
 
@@ -11,10 +24,16 @@ from flask_jwt_extended import (
 )
 
 from ..extensions import db
-from ..models import User, EmailChallenge
-from .otp_service import generate_otp, hash_otp, verify_otp
+from ..models import User, EmailChallenge, TokenBlocklist
+
+from .otp_service import (
+    generate_otp,
+    hash_otp,
+    verify_otp,
+)
 from .email_service import send_email
 from .rate_limiter import RateLimiter
+from .session_service import create_user_tokens
 
 
 bp = Blueprint("auth", __name__, url_prefix="/api/auth")
@@ -23,39 +42,128 @@ _limiter = RateLimiter(limit=8, window=300)
 
 OTP_TTL = timedelta(minutes=10)
 RESET_TTL = timedelta(minutes=30)
-MAX_ATTEMPTS = 5
+RESEND_COOLDOWN = timedelta(seconds=60)
 
-MIN_PASSWORD_LENGTH = 4
+MAX_ATTEMPTS = 5
+MIN_PASSWORD_LENGTH = 8
 MAX_PASSWORD_LENGTH = 512
+MAX_EMAIL_LENGTH = 254
+
+
+def _now():
+    return datetime.now(timezone.utc)
+
+
+def _json():
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else {}
+
+
+def _email(value):
+    if not isinstance(value, str):
+        return ""
+
+    value = value.strip().lower()
+
+    if (
+        not value
+        or len(value) > MAX_EMAIL_LENGTH
+        or "@" not in value
+        or value.startswith("@")
+        or value.endswith("@")
+        or any(character.isspace() for character in value)
+    ):
+        return ""
+
+    local, separator, domain = value.rpartition("@")
+
+    if (
+        not separator
+        or not local
+        or not domain
+        or "." not in domain
+        or domain.startswith(".")
+        or domain.endswith(".")
+    ):
+        return ""
+
+    return value
+
+
+def _client_ip():
+    # Do not trust X-Forwarded-For directly.
+    # Configure Flask ProxyFix only when the deployment proxy is trusted.
+    return request.remote_addr or "unknown"
+
+
+def _rate_key(action, email=None):
+    parts = [
+        action,
+        _client_ip(),
+    ]
+
+    if email:
+        parts.append(email)
+
+    return ":".join(parts)
+
+
+def _password_valid(password):
+    return (
+        isinstance(password, str)
+        and MIN_PASSWORD_LENGTH <= len(password) <= MAX_PASSWORD_LENGTH
+    )
+
+
+def _utc(value):
+    if value is None:
+        return None
+
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+
+    return value.astimezone(timezone.utc)
 
 
 def _issue(user, purpose):
-    now = datetime.now(timezone.utc)
+    """Invalidate outstanding challenges and issue a new challenge."""
 
-    EmailChallenge.query.filter_by(
-        user_id=user.id,
-        purpose=purpose,
-        consumed_at=None,
-    ).update({"consumed_at": now})
+    if purpose not in ("VERIFY", "RESET"):
+        raise ValueError("invalid_challenge_purpose")
 
-    if purpose == "RESET":
-        code = f"{secrets.randbelow(10000):04d}"
-    else:
-        code = generate_otp()
+    now = _now()
 
-    salt = secrets.token_hex(16)
+    (
+        EmailChallenge.query
+        .filter_by(
+            user_id=user.id,
+            purpose=purpose,
+            consumed_at=None,
+        )
+        .update(
+            {"consumed_at": now},
+            synchronize_session=False,
+        )
+    )
 
-    row = EmailChallenge(
+    # Keep the existing OTP service's four-digit format.
+    code = generate_otp()
+
+    salt = secrets.token_hex(32)
+
+    challenge = EmailChallenge(
         user_id=user.id,
         purpose=purpose,
         salt=salt,
         code_hash=hash_otp(code, salt),
-        expires_at=now + (
-            OTP_TTL if purpose == "VERIFY" else RESET_TTL
+        expires_at=(
+            now + OTP_TTL
+            if purpose == "VERIFY"
+            else now + RESET_TTL
         ),
     )
 
-    db.session.add(row)
+    db.session.add(challenge)
     db.session.commit()
 
     return code
@@ -64,68 +172,138 @@ def _issue(user, purpose):
 def _send(user, purpose, code):
     if purpose == "VERIFY":
         subject = "Verify your Gold Scalper AI account"
+
         body = (
-            f"Your email verification code is {code}. "
-            "It expires in 10 minutes."
+            f"Your Gold Scalper AI verification code is {code}.\n\n"
+            "This code expires in 10 minutes.\n"
+            "If you did not create this account, ignore this email."
         )
-    else:
+
+    elif purpose == "RESET":
         subject = "Gold Scalper AI password reset"
+
         body = (
-            f"Your four-digit password reset code is {code}. "
-            "It expires in 30 minutes. "
-            "If you did not request this, ignore this email."
+            f"Your password reset code is {code}.\n\n"
+            "This code expires in 30 minutes.\n"
+            "If you did not request a password reset, ignore this email."
         )
+
+    else:
+        raise ValueError("invalid_email_purpose")
 
     send_email(user.email, subject, body)
 
 
-def _valid_challenge(row, now):
-    if row is None or row.consumed_at is not None:
+def _valid_challenge(row, now=None):
+    if row is None:
         return False
 
-    expires = row.expires_at
+    if row.consumed_at is not None:
+        return False
 
-    if expires.tzinfo is None:
-        expires = expires.replace(tzinfo=timezone.utc)
+    now = now or _now()
+    expires = _utc(row.expires_at)
 
-    return now < expires and row.attempts < MAX_ATTEMPTS
+    if expires is None or now >= expires:
+        return False
 
+    attempts = row.attempts or 0
+
+    if attempts >= MAX_ATTEMPTS:
+        return False
+
+    return True
+
+
+def _latest_challenge(user, purpose):
+    return (
+        EmailChallenge.query
+        .filter_by(
+            user_id=user.id,
+            purpose=purpose,
+            consumed_at=None,
+        )
+        .order_by(EmailChallenge.id.desc())
+        .first()
+    )
+
+
+def _token_response(user, status=200):
+    tokens = create_user_tokens(user)
+
+    return jsonify(
+        **tokens,
+        user={
+            "id": user.id,
+            "email": user.email,
+        },
+    ), status
+
+
+def _block_token(claims, user_id):
+    """Persist token revocation until the token's expiry."""
+
+    jti = claims.get("jti")
+    expiry = claims.get("exp")
+
+    if not jti or not expiry:
+        return
+
+    db.session.merge(
+        TokenBlocklist(
+            jti=jti,
+            user_id=user_id,
+            expires_at=datetime.fromtimestamp(
+                int(expiry),
+                timezone.utc,
+            ),
+        )
+    )
+
+
+# ============================================================
+# REGISTRATION
+# ============================================================
 
 @bp.post("/register")
 def register():
-    data = request.get_json(silent=True) or {}
+    data = _json()
 
-    email = str(data.get("email", "")).strip().lower()
-    password = str(data.get("password", ""))
+    email = _email(data.get("email"))
+    password = data.get("password")
 
-    key = "register:" + (request.remote_addr or "unknown")
-
-    if not _limiter.allow(key):
+    if not _limiter.allow(_rate_key("register")):
         return jsonify(error="rate_limited"), 429
 
-    if (
-        "@" not in email
-        or len(email) > 254
-        or not MIN_PASSWORD_LENGTH <= len(password) <= MAX_PASSWORD_LENGTH
-    ):
+    if not email or not _password_valid(password):
         return jsonify(
-            error="valid_email_and_password_min_4_chars_required"
+            error="valid_email_and_password_min_8_chars_required"
         ), 400
 
     if User.query.filter_by(email=email).first():
-        return jsonify(error="email_already_registered"), 409
+        return jsonify(
+            error="email_already_registered"
+        ), 409
 
     user = User(email=email)
     user.set_password(password)
     user.email_verified = False
 
-    db.session.add(user)
-    db.session.commit()
+    try:
+        db.session.add(user)
+        db.session.commit()
 
-    import os
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception(
+            "Account registration failed"
+        )
+        return jsonify(error="registration_failed"), 500
 
+    # Development-only shortcut when email delivery is not configured.
     smtp_configured = bool(
-        os.getenv("SMTP_HOST") and os.getenv("EMAIL_FROM")
+        current_app.config.get("SMTP_HOST")
+        and current_app.config.get("EMAIL_FROM")
     )
 
     if (
@@ -133,102 +311,121 @@ def register():
         and not smtp_configured
     ):
         user.email_verified = True
-        db.session.commit()
 
-        from .session_service import create_user_tokens
+        try:
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            current_app.logger.exception(
+                "Development email verification shortcut failed"
+            )
+            return jsonify(error="registration_failed"), 500
 
-        return jsonify(
-            **create_user_tokens(user),
-            user={"id": user.id, "email": user.email},
-        ), 201
-
-    code = _issue(user, "VERIFY")
+        return _token_response(user, 201)
 
     try:
+        code = _issue(user, "VERIFY")
         _send(user, "VERIFY", code)
+
     except Exception:
+        db.session.rollback()
+
         current_app.logger.exception(
             "Verification email delivery failed for user_id=%s",
             user.id,
         )
+
         return jsonify(
             error="verification_email_delivery_failed"
         ), 503
 
-    return jsonify(message="verification_code_sent"), 201
+    return jsonify(
+        message="verification_code_sent"
+    ), 201
 
+
+# ============================================================
+# EMAIL VERIFICATION
+# ============================================================
 
 @bp.post("/verify-email")
 def verify_email():
-    data = request.get_json(silent=True) or {}
+    data = _json()
 
-    email = str(data.get("email", "")).strip().lower()
+    email = _email(data.get("email"))
     code = str(data.get("code", "")).strip()
 
-    key = (
-        "verify:"
-        + (request.remote_addr or "unknown")
-        + ":"
-        + email
-    )
+    if not email:
+        return jsonify(
+            error="invalid_or_expired_code"
+        ), 400
 
-    if not _limiter.allow(key):
+    if not _limiter.allow(
+        _rate_key("verify", email)
+    ):
         return jsonify(error="rate_limited"), 429
 
     user = User.query.filter_by(email=email).first()
 
     if not user:
-        return jsonify(error="invalid_or_expired_code"), 400
+        return jsonify(
+            error="invalid_or_expired_code"
+        ), 400
 
-    row = (
-        EmailChallenge.query
-        .filter_by(
-            user_id=user.id,
-            purpose="VERIFY",
-            consumed_at=None,
-        )
-        .order_by(EmailChallenge.id.desc())
-        .first()
-    )
+    if user.email_verified:
+        return jsonify(
+            error="email_already_verified"
+        ), 409
 
-    now = datetime.now(timezone.utc)
+    row = _latest_challenge(user, "VERIFY")
+    now = _now()
 
     if not _valid_challenge(row, now):
-        return jsonify(error="invalid_or_expired_code"), 400
+        return jsonify(
+            error="invalid_or_expired_code"
+        ), 400
 
-    row.attempts += 1
+    row.attempts = (row.attempts or 0) + 1
 
     if not verify_otp(code, row.salt, row.code_hash):
         db.session.commit()
-        return jsonify(error="invalid_or_expired_code"), 400
+
+        return jsonify(
+            error="invalid_or_expired_code"
+        ), 400
 
     row.consumed_at = now
     user.email_verified = True
 
-    db.session.commit()
+    try:
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception(
+            "Email verification database update failed"
+        )
+        return jsonify(error="verification_failed"), 500
 
-    from .session_service import create_user_tokens
+    return _token_response(user)
 
-    return jsonify(
-        **create_user_tokens(user),
-        user={"id": user.id, "email": user.email},
-    ), 200
 
+# ============================================================
+# RESEND VERIFICATION
+# ============================================================
 
 @bp.post("/verification/resend")
 def resend_verification():
-    data = request.get_json(silent=True) or {}
+    data = _json()
+    email = _email(data.get("email"))
 
-    email = str(data.get("email", "")).strip().lower()
+    if not email:
+        return jsonify(
+            message="if_account_requires_verification_code_was_sent"
+        ), 200
 
-    key = (
-        "resend:"
-        + (request.remote_addr or "unknown")
-        + ":"
-        + email
-    )
-
-    if not _limiter.allow(key):
+    if not _limiter.allow(
+        _rate_key("resend", email)
+    ):
         return jsonify(error="rate_limited"), 429
 
     user = User.query.filter_by(email=email).first()
@@ -240,242 +437,319 @@ def resend_verification():
 
     recent = (
         EmailChallenge.query
-        .filter_by(user_id=user.id, purpose="VERIFY")
+        .filter_by(
+            user_id=user.id,
+            purpose="VERIFY",
+        )
         .order_by(EmailChallenge.id.desc())
         .first()
     )
 
-    if recent:
-        created = recent.created_at
+    if recent and recent.created_at:
+        created = _utc(recent.created_at)
 
-        if created.tzinfo is None:
-            created = created.replace(tzinfo=timezone.utc)
-
-        if datetime.now(timezone.utc) - created < timedelta(seconds=60):
-            return jsonify(error="resend_cooldown"), 429
-
-    code = _issue(user, "VERIFY")
+        if _now() - created < RESEND_COOLDOWN:
+            return jsonify(
+                error="resend_cooldown"
+            ), 429
 
     try:
+        code = _issue(user, "VERIFY")
         _send(user, "VERIFY", code)
+
     except Exception:
+        db.session.rollback()
+
         current_app.logger.exception(
             "Verification resend failed for user_id=%s",
             user.id,
         )
+
         return jsonify(
             error="verification_email_delivery_failed"
         ), 503
 
-    return jsonify(message="verification_code_sent"), 200
+    return jsonify(
+        message="verification_code_sent"
+    ), 200
 
+
+# ============================================================
+# LOGIN
+# ============================================================
 
 @bp.post("/login")
 def login():
-    data = request.get_json(silent=True) or {}
+    data = _json()
 
-    email = str(data.get("email", "")).strip().lower()
-    password = str(data.get("password", ""))
+    email = _email(data.get("email"))
+    password = data.get("password")
 
-    key = (
-        "login:"
-        + (request.remote_addr or "unknown")
-        + ":"
-        + email
-    )
-
-    if not _limiter.allow(key):
+    if not _limiter.allow(
+        _rate_key("login", email)
+    ):
         return jsonify(error="rate_limited"), 429
+
+    if not email or not isinstance(password, str):
+        return jsonify(
+            error="invalid_credentials"
+        ), 401
+
+    if len(password) > MAX_PASSWORD_LENGTH:
+        return jsonify(
+            error="invalid_credentials"
+        ), 401
 
     user = User.query.filter_by(email=email).first()
 
-    if (
-        not user
-        or len(password) > MAX_PASSWORD_LENGTH
-        or not user.check_password(password)
-    ):
-        return jsonify(error="invalid_credentials"), 401
+    if not user or not user.check_password(password):
+        return jsonify(
+            error="invalid_credentials"
+        ), 401
 
     if not user.email_verified and user.role != "admin":
-        return jsonify(error="email_verification_required"), 403
+        return jsonify(
+            error="email_verification_required"
+        ), 403
 
-    from .session_service import create_user_tokens
+    return _token_response(user)
 
-    return jsonify(
-        **create_user_tokens(user),
-        user={"id": user.id, "email": user.email},
-    )
 
+# ============================================================
+# PASSWORD RESET REQUEST
+# ============================================================
 
 @bp.post("/password-reset/request")
 def password_reset_request():
-    data = request.get_json(silent=True) or {}
+    data = _json()
+    email = _email(data.get("email"))
 
-    email = str(data.get("email", "")).strip().lower()
-
-    key = "reset:" + (request.remote_addr or "unknown")
-
-    if not _limiter.allow(key):
+    if not _limiter.allow(
+        _rate_key("reset-request", email or "invalid")
+    ):
         return jsonify(error="rate_limited"), 429
 
-    user = User.query.filter_by(email=email).first()
+    user = (
+        User.query.filter_by(email=email).first()
+        if email
+        else None
+    )
 
     if user:
-        code = _issue(user, "RESET")
-
         try:
+            code = _issue(user, "RESET")
             _send(user, "RESET", code)
+
         except Exception:
+            db.session.rollback()
+
             current_app.logger.exception(
                 "Password reset email delivery failed for user_id=%s",
                 user.id,
             )
+
+            # Keep the response generic to avoid account enumeration.
 
     return jsonify(
         message="if_account_exists_reset_code_was_sent"
     ), 200
 
 
+# ============================================================
+# PASSWORD RESET CONFIRMATION
+# ============================================================
+
 @bp.post("/password-reset/confirm")
 def password_reset_confirm():
-    data = request.get_json(silent=True) or {}
+    data = _json()
 
-    email = str(data.get("email", "")).strip().lower()
+    email = _email(data.get("email"))
     code = str(data.get("code", "")).strip()
-    password = str(data.get("new_password", ""))
+    password = data.get("new_password")
 
-    key = (
-        "reset-confirm:"
-        + (request.remote_addr or "unknown")
-        + ":"
-        + email
-    )
-
-    if not _limiter.allow(key):
+    if not _limiter.allow(
+        _rate_key("reset-confirm", email or "invalid")
+    ):
         return jsonify(error="rate_limited"), 429
 
-    if not MIN_PASSWORD_LENGTH <= len(password) <= MAX_PASSWORD_LENGTH:
+    if not email or not _password_valid(password):
         return jsonify(
-            error="password_length_must_be_4_to_512_chars"
+            error="valid_email_and_password_min_8_chars_required"
         ), 400
 
+    # The current otp_service.py generates and verifies four-digit codes.
     if len(code) != 4 or not code.isdigit():
-        return jsonify(error="invalid_or_expired_code"), 400
+        return jsonify(
+            error="invalid_or_expired_code"
+        ), 400
 
     user = User.query.filter_by(email=email).first()
 
-    row = (
-        EmailChallenge.query
-        .filter_by(
-            user_id=user.id,
-            purpose="RESET",
-            consumed_at=None,
-        )
-        .order_by(EmailChallenge.id.desc())
-        .first()
-        if user else None
-    )
+    if not user:
+        return jsonify(
+            error="invalid_or_expired_code"
+        ), 400
 
-    now = datetime.now(timezone.utc)
+    row = _latest_challenge(user, "RESET")
+    now = _now()
 
     if not _valid_challenge(row, now):
-        return jsonify(error="invalid_or_expired_code"), 400
+        return jsonify(
+            error="invalid_or_expired_code"
+        ), 400
 
-    row.attempts += 1
+    row.attempts = (row.attempts or 0) + 1
 
     if not verify_otp(code, row.salt, row.code_hash):
         db.session.commit()
-        return jsonify(error="invalid_or_expired_code"), 400
+
+        return jsonify(
+            error="invalid_or_expired_code"
+        ), 400
 
     row.consumed_at = now
     user.set_password(password)
     user.session_version = (user.session_version or 0) + 1
 
-    db.session.commit()
+    try:
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
 
-    return jsonify(message="password_reset_successful"), 200
+        current_app.logger.exception(
+            "Password reset database update failed"
+        )
 
+        return jsonify(
+            error="password_reset_failed"
+        ), 500
+
+    return jsonify(
+        message="password_reset_successful"
+    ), 200
+
+
+# ============================================================
+# REFRESH ACCESS TOKEN
+# ============================================================
 
 @bp.post("/refresh")
 @jwt_required(refresh=True)
 def refresh_access_token():
-    identity = str(get_jwt_identity())
-    user = User.query.get(int(identity))
+    identity = get_jwt_identity()
+
+    try:
+        user_id = int(identity)
+    except (TypeError, ValueError):
+        return jsonify(error="invalid_token_identity"), 401
+
+    user = db.session.get(User, user_id)
 
     if not user:
         return jsonify(error="user_not_found"), 401
 
-    from .session_service import create_user_tokens
+    if not user.email_verified and user.role != "admin":
+        return jsonify(
+            error="email_verification_required"
+        ), 403
+
+    # Only issue a new access token.
+    # The existing refresh token remains valid until expiry or revocation.
+    from flask_jwt_extended import create_access_token
+
+    access_token = create_access_token(
+        identity=str(user.id),
+        additional_claims={
+            "session_version": int(user.session_version or 0)
+        },
+    )
 
     return jsonify(
-        access_token=create_user_tokens(user)["access_token"]
+        access_token=access_token
     ), 200
 
+
+# ============================================================
+# LOGOUT ACCESS TOKEN
+# ============================================================
 
 @bp.post("/logout")
 @jwt_required()
 def logout():
     claims = get_jwt()
-    user_id = int(get_jwt_identity())
 
-    from ..models import TokenBlocklist
+    try:
+        user_id = int(get_jwt_identity())
+    except (TypeError, ValueError):
+        return jsonify(error="invalid_token_identity"), 401
 
-    access = TokenBlocklist(
-        jti=claims["jti"],
-        user_id=user_id,
-        expires_at=datetime.fromtimestamp(
-            claims["exp"], timezone.utc
-        ),
-    )
+    try:
+        _block_token(claims, user_id)
 
-    db.session.merge(access)
+        data = _json()
+        refresh_token = data.get("refresh_token", "")
 
-    data = request.get_json(silent=True) or {}
-    refresh = str(data.get("refresh_token", ""))
-
-    if refresh:
-        try:
-            refresh_claims = decode_token(refresh)
-
-            if (
-                refresh_claims.get("sub") == str(user_id)
-                and refresh_claims.get("type") == "refresh"
-            ):
-                db.session.merge(
-                    TokenBlocklist(
-                        jti=refresh_claims["jti"],
-                        user_id=user_id,
-                        expires_at=datetime.fromtimestamp(
-                            refresh_claims["exp"], timezone.utc
-                        ),
-                    )
+        if refresh_token:
+            try:
+                refresh_claims = decode_token(
+                    str(refresh_token)
                 )
-        except Exception:
-            pass
 
-    db.session.commit()
+                if (
+                    refresh_claims.get("sub") == str(user_id)
+                    and refresh_claims.get("type") == "refresh"
+                ):
+                    _block_token(
+                        refresh_claims,
+                        user_id,
+                    )
+
+            except Exception:
+                # Invalid, expired or unrelated refresh token.
+                # The authenticated access token is still revoked.
+                pass
+
+        db.session.commit()
+
+    except Exception:
+        db.session.rollback()
+
+        current_app.logger.exception(
+            "Logout token revocation failed for user_id=%s",
+            user_id,
+        )
+
+        return jsonify(error="logout_failed"), 500
 
     return jsonify(ok=True), 200
 
+
+# ============================================================
+# LOGOUT REFRESH TOKEN
+# ============================================================
 
 @bp.post("/logout-refresh")
 @jwt_required(refresh=True)
 def logout_refresh():
     claims = get_jwt()
-    user_id = int(get_jwt_identity())
 
-    from ..models import TokenBlocklist
+    try:
+        user_id = int(get_jwt_identity())
+    except (TypeError, ValueError):
+        return jsonify(error="invalid_token_identity"), 401
 
-    db.session.merge(
-        TokenBlocklist(
-            jti=claims["jti"],
-            user_id=user_id,
-            expires_at=datetime.fromtimestamp(
-                claims["exp"], timezone.utc
-            ),
+    try:
+        _block_token(claims, user_id)
+        db.session.commit()
+
+    except Exception:
+        db.session.rollback()
+
+        current_app.logger.exception(
+            "Refresh token revocation failed for user_id=%s",
+            user_id,
         )
-    )
 
-    db.session.commit()
+        return jsonify(error="logout_failed"), 500
 
     return jsonify(ok=True), 200
