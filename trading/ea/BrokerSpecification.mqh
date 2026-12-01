@@ -8,18 +8,16 @@ private:
 
    int VolumePrecision(double step)
    {
-      if(step <= 0.0)
+      if(!MathIsValidNumber(step) || step <= 0.0)
          return 0;
 
-      int precision = 0;
-
-      while(precision < 8 &&
-            MathAbs(step - NormalizeDouble(step, precision)) > 1e-8)
+      for(int precision = 0; precision <= 8; precision++)
       {
-         precision++;
+         if(MathAbs(step - NormalizeDouble(step, precision)) < 1e-8)
+            return precision;
       }
 
-      return precision;
+      return 8;
    }
 
    bool ValidSymbol(string symbol)
@@ -27,17 +25,15 @@ private:
       if(symbol == "")
          return false;
 
-      if(!SymbolSelect(symbol, true))
-         return false;
-
-      return true;
+      return SymbolSelect(symbol, true);
    }
 
    double GetTickSize(string symbol)
    {
-      double tickSize = SymbolInfoDouble(symbol, SYMBOL_TRADE_TICK_SIZE);
+      double tickSize =
+         SymbolInfoDouble(symbol, SYMBOL_TRADE_TICK_SIZE);
 
-      if(tickSize <= 0.0)
+      if(!MathIsValidNumber(tickSize) || tickSize <= 0.0)
          tickSize = SymbolInfoDouble(symbol, SYMBOL_POINT);
 
       return tickSize;
@@ -45,7 +41,6 @@ private:
 
 public:
 
-   // Validate broker trading specifications for the requested symbol.
    bool Validate(string symbol)
    {
       if(!ValidSymbol(symbol))
@@ -74,7 +69,6 @@ public:
              digits >= 0;
    }
 
-   // Check whether the broker permits the requested direction.
    bool AllowsDirection(string symbol, ENUM_ORDER_TYPE orderType)
    {
       if(!ValidSymbol(symbol))
@@ -104,13 +98,11 @@ public:
       return false;
    }
 
-   // Compatibility with existing EA calls using one argument.
    bool AllowsDirection(ENUM_ORDER_TYPE orderType)
    {
       return AllowsDirection(_Symbol, orderType);
    }
 
-   // Broker minimum stop distance, including a small point allowance.
    double MinimumStopDistance(string symbol)
    {
       if(!ValidSymbol(symbol))
@@ -135,10 +127,11 @@ public:
       return ((double)required + 2.0) * point;
    }
 
-   // Normalize volume downward without exceeding requested volume.
    double NormalizeVolume(string symbol, double requestedVolume)
    {
-      if(!ValidSymbol(symbol) || requestedVolume <= 0.0)
+      if(!ValidSymbol(symbol) ||
+         !MathIsValidNumber(requestedVolume) ||
+         requestedVolume <= 0.0)
          return 0.0;
 
       double minimum = SymbolInfoDouble(symbol, SYMBOL_VOLUME_MIN);
@@ -153,30 +146,24 @@ public:
 
       double capped = MathMin(requestedVolume, maximum);
 
-      // Broker volume steps are measured from the minimum volume.
-      double steps = MathFloor((capped - minimum) / step + 1e-9);
-
-      if(steps < 0.0)
-         return 0.0;
-
-      double volume = minimum + steps * step;
+      // Align volume to broker step increments from zero.
+      double steps = MathFloor(capped / step + 1e-9);
+      double volume = steps * step;
 
       volume = NormalizeDouble(volume, VolumePrecision(step));
 
       if(volume < minimum - 1e-8 ||
          volume > maximum + 1e-8 ||
          volume > requestedVolume + 1e-8)
-      {
          return 0.0;
-      }
 
       return volume;
    }
 
-   // Normalize a price to the nearest valid tick.
    double NormalizePrice(string symbol, double price)
    {
-      if(!ValidSymbol(symbol) || price <= 0.0)
+      if(!ValidSymbol(symbol) ||
+         !MathIsValidNumber(price) || price <= 0.0)
          return 0.0;
 
       double tickSize = GetTickSize(symbol);
@@ -190,10 +177,10 @@ public:
       return NormalizeDouble(normalized, digits);
    }
 
-   // Round downward to a valid tick.
    double NormalizePriceDown(string symbol, double price)
    {
-      if(!ValidSymbol(symbol) || price <= 0.0)
+      if(!ValidSymbol(symbol) ||
+         !MathIsValidNumber(price) || price <= 0.0)
          return 0.0;
 
       double tickSize = GetTickSize(symbol);
@@ -202,15 +189,16 @@ public:
       if(tickSize <= 0.0 || digits < 0)
          return 0.0;
 
-      double normalized = MathFloor(price / tickSize + 1e-9) * tickSize;
+      double normalized =
+         MathFloor(price / tickSize + 1e-9) * tickSize;
 
       return NormalizeDouble(normalized, digits);
    }
 
-   // Round upward to a valid tick.
    double NormalizePriceUp(string symbol, double price)
    {
-      if(!ValidSymbol(symbol) || price <= 0.0)
+      if(!ValidSymbol(symbol) ||
+         !MathIsValidNumber(price) || price <= 0.0)
          return 0.0;
 
       double tickSize = GetTickSize(symbol);
@@ -219,7 +207,8 @@ public:
       if(tickSize <= 0.0 || digits < 0)
          return 0.0;
 
-      double normalized = MathCeil(price / tickSize - 1e-9) * tickSize;
+      double normalized =
+         MathCeil(price / tickSize - 1e-9) * tickSize;
 
       return NormalizeDouble(normalized, digits);
    }
