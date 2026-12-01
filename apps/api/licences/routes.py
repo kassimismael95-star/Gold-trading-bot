@@ -1,21 +1,24 @@
 
 """Customer-facing licence activation and status endpoints.
 
-Only direct VIP and trial licenses are supported:
-- BOSSMODE98
-- BOSSMODE99
-- BOSSMODE01D
+Supported direct licences:
+- BOSSMODE98: VIP access
+- BOSSMODE99: VIP access
+- BOSSMODE01D: limited trial access
 
-Paid subscription activation and payment-plan selection have been removed.
+Paid subscription activation and payment-plan selection are not supported.
+BOSSMODE30D is deliberately rejected.
 """
 
+import logging
 from datetime import datetime, timezone
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, jsonify, request, current_app
 from flask_jwt_extended import jwt_required
 
 from ..models import Entitlement
 from ..security import current_user
+
 from .service import (
     VIP_CODES,
     TRIAL_CODE,
@@ -24,7 +27,14 @@ from .service import (
     _valid_entitlements,
 )
 
-bp = Blueprint("licences", __name__, url_prefix="/api/licences")
+
+bp = Blueprint(
+    "licences",
+    __name__,
+    url_prefix="/api/licences",
+)
+
+logger = logging.getLogger(__name__)
 
 
 def _json_object():
@@ -35,33 +45,102 @@ def _json_object():
 
 def _expiry_value(value):
     """Return an ISO-8601 UTC expiry value, or None."""
-    return _utc(value).isoformat() if value else None
+    if value is None:
+        return None
 
+    normalized = _utc(value)
+
+    if normalized is None:
+        return None
+
+    return normalized.isoformat()
+
+
+def _authenticated_user():
+    """Return the current authenticated user, if available."""
+    try:
+        return current_user()
+    except Exception:
+        current_app.logger.exception(
+            "Unable to resolve authenticated user"
+        )
+        return None
+
+
+def _trial_usage(user_id):
+    """Count all trial entitlement records, including expired trials."""
+    return Entitlement.query.filter_by(
+        user_id=user_id,
+        code=TRIAL_CODE,
+    ).count()
+
+
+# ============================================================
+# DIRECT LICENCE ACTIVATION
+# ============================================================
 
 @bp.post("/activate")
 @jwt_required()
 def activate():
-    """Activate a VIP or trial license directly."""
-    user = current_user()
+    """Activate an eligible VIP or trial licence directly."""
+
+    user = _authenticated_user()
 
     if user is None:
-        return jsonify(error="authentication_required"), 401
+        return jsonify(
+            error="authentication_required"
+        ), 401
 
     data = _json_object()
-    code = str(data.get("code", "")).strip().upper()
-    now = datetime.now(timezone.utc)
+
+    raw_code = data.get("code")
+
+    if not isinstance(raw_code, str):
+        return jsonify(
+            error="licence_code_required"
+        ), 400
+
+    code = raw_code.strip().upper()
 
     if not code:
-        return jsonify(error="licence_code_required"), 400
+        return jsonify(
+            error="licence_code_required"
+        ), 400
 
-    # VIP licenses activate directly without payment.
+    now = datetime.now(timezone.utc)
+
+    # --------------------------------------------------------
+    # VIP: BOSSMODE98 / BOSSMODE99
+    # --------------------------------------------------------
+
     if code in VIP_CODES:
         from .activation_service import activate_vip_for_user
 
         try:
-            row = activate_vip_for_user(user.id, code)
-        except ValueError as exc:
-            return jsonify(error=str(exc)), 403
+            row = activate_vip_for_user(
+                user.id,
+                code,
+            )
+
+        except ValueError:
+            return jsonify(
+                error="vip_licence_activation_not_allowed"
+            ), 403
+
+        except Exception:
+            current_app.logger.exception(
+                "VIP licence activation failed for user_id=%s",
+                user.id,
+            )
+
+            return jsonify(
+                error="licence_activation_failed"
+            ), 500
+
+        if row is None:
+            return jsonify(
+                error="licence_activation_failed"
+            ), 500
 
         return jsonify(
             status="ACTIVE",
@@ -73,20 +152,39 @@ def activate():
             expires_at=None,
         ), 200
 
-    # Trial license activates directly under the existing trial rules.
+    # --------------------------------------------------------
+    # TRIAL: BOSSMODE01D
+    # --------------------------------------------------------
+
     if code == TRIAL_CODE:
         from .activation_service import activate_trial_for_user
 
-        row, error, eligible_at = activate_trial_for_user(
-            user.id,
-            now,
-        )
+        try:
+            row, error, eligible_at = activate_trial_for_user(
+                user.id,
+                now,
+            )
+
+        except Exception:
+            current_app.logger.exception(
+                "Trial licence activation failed for user_id=%s",
+                user.id,
+            )
+
+            return jsonify(
+                error="licence_activation_failed"
+            ), 500
 
         if error:
             return jsonify(
                 error=error,
                 eligible_at=_expiry_value(eligible_at),
             ), 409
+
+        if row is None:
+            return jsonify(
+                error="trial_activation_failed"
+            ), 500
 
         return jsonify(
             status="ACTIVE",
@@ -95,47 +193,82 @@ def activate():
             expires_at=_expiry_value(row.expires_at),
         ), 201
 
-    # BOSSMODE30D and all other codes are not accepted here.
-    return jsonify(error="invalid_licence_code"), 400
+    # --------------------------------------------------------
+    # All other codes are rejected.
+    # No paid activation or payment flow exists here.
+    # --------------------------------------------------------
 
+    return jsonify(
+        error="invalid_licence_code"
+    ), 400
+
+
+# ============================================================
+# LICENCE STATUS
+# ============================================================
 
 @bp.get("/status")
 @jwt_required()
 def status():
-    """Return the user's currently valid direct license status."""
-    user = current_user()
+    """Return the user's currently valid direct licence status."""
+
+    user = _authenticated_user()
 
     if user is None:
-        return jsonify(error="authentication_required"), 401
+        return jsonify(
+            error="authentication_required"
+        ), 401
 
     now = datetime.now(timezone.utc)
-    entitlements = _valid_entitlements(user.id, now)
 
-    vip = next(
-        (row for row in entitlements if row.code in VIP_CODES),
-        None,
-    )
+    try:
+        entitlements = _valid_entitlements(
+            user.id,
+            now,
+        )
 
-    trial = next(
-        (row for row in entitlements if row.code == TRIAL_CODE),
-        None,
-    )
+        vip = next(
+            (
+                row
+                for row in entitlements
+                if row.code in VIP_CODES
+            ),
+            None,
+        )
 
-    # VIP access takes priority over trial access.
-    if vip:
-        active_code = vip.code
-        expires_at = None
-    elif trial:
-        active_code = TRIAL_CODE
-        expires_at = trial.expires_at
-    else:
-        active_code = None
-        expires_at = None
+        trial = next(
+            (
+                row
+                for row in entitlements
+                if row.code == TRIAL_CODE
+            ),
+            None,
+        )
 
-    trial_uses = Entitlement.query.filter_by(
-        user_id=user.id,
-        code=TRIAL_CODE,
-    ).count()
+        # VIP access takes priority over trial access.
+        if vip is not None:
+            active_code = vip.code
+            expires_at = None
+
+        elif trial is not None:
+            active_code = TRIAL_CODE
+            expires_at = trial.expires_at
+
+        else:
+            active_code = None
+            expires_at = None
+
+        trial_uses = _trial_usage(user.id)
+
+    except Exception:
+        current_app.logger.exception(
+            "Licence status lookup failed for user_id=%s",
+            user.id,
+        )
+
+        return jsonify(
+            error="licence_status_unavailable"
+        ), 500
 
     return jsonify(
         active=bool(active_code),
@@ -146,7 +279,6 @@ def status():
             0,
             MAX_TRIALS - trial_uses,
         ),
-        # Kept for compatibility with clients that expect this field.
-        # Paid subscriptions no longer grant access.
+        # Retained for compatibility with existing frontend clients.
         paid_subscription_active=False,
     ), 200
