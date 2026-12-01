@@ -1332,9 +1332,17 @@ private:
       if(favorableDistance<=0.0)
          return;
 
+      // Adaptive lock ratio: protects less during strong continuation
+      // and more when momentum or market structure deteriorates.
+      double lockRatio=AdaptivePeakLockRatio(
+         state,
+         direction,
+         peakR
+      );
+
       double lockedDistance=MathMax(
          initialRisk*0.10,
-         favorableDistance*0.60
+         favorableDistance*lockRatio
       );
 
       double candidate=direction==POSITION_TYPE_BUY
