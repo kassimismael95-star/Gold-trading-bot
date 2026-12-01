@@ -63,8 +63,10 @@ function ensureAccountModeControl() {
 
   if (!el("accountMode")) {
     const grid = section.querySelector(".grid");
+
     if (grid) {
       const wrapper = document.createElement("div");
+
       wrapper.innerHTML = `
         <label for="accountMode">Account type</label>
         <select id="accountMode">
@@ -76,22 +78,30 @@ function ensureAccountModeControl() {
           permission, broker permission and your separate confirmation.
         </p>
       `;
+
       grid.appendChild(wrapper);
     }
   }
 
   const addButton = section.querySelector("button");
-  if (addButton) addButton.textContent = "Register MT5 account";
+
+  if (addButton) {
+    addButton.textContent = "Register MT5 account";
+  }
 }
 
 async function check() {
   try {
     const response = await fetch("/api/health/live");
+
     if (el("apiState")) {
-      el("apiState").textContent = response.ok ? "API online" : "API issue";
+      el("apiState").textContent =
+        response.ok ? "API online" : "API issue";
     }
   } catch {
-    if (el("apiState")) el("apiState").textContent = "API offline";
+    if (el("apiState")) {
+      el("apiState").textContent = "API offline";
+    }
   }
 }
 
@@ -110,7 +120,9 @@ async function auth(kind) {
     el("authMsg").textContent =
       data.error ||
       data.message ||
-      (data.access_token ? "Signed in." : "Check your email for the verification code.");
+      (data.access_token
+        ? "Signed in."
+        : "Check your email for the verification code.");
   }
 
   if (response.ok && data.access_token) {
@@ -118,13 +130,16 @@ async function auth(kind) {
     localStorage.setItem("gold_token", token);
 
     refreshToken = data.refresh_token || refreshToken;
+
     if (refreshToken) {
-      sessionStorage.setItem("gold_refresh_token", refreshToken);
+      sessionStorage.setItem(
+        "gold_refresh_token",
+        refreshToken
+      );
     }
 
     await loadAccounts();
     await loadLicence();
-    await loadSubscriptionStatus();
     await checkAdmin();
   }
 }
@@ -157,7 +172,9 @@ async function addAccount() {
     !data.server ||
     !data.mt5_password
   ) {
-    alert("Complete the account label, MT5 login, server and trading password.");
+    alert(
+      "Complete the account label, MT5 login, server and trading password."
+    );
     return;
   }
 
@@ -169,7 +186,9 @@ async function addAccount() {
   const result = await response.json();
 
   if (response.ok) {
-    if (el("mt5Password")) el("mt5Password").value = "";
+    if (el("mt5Password")) {
+      el("mt5Password").value = "";
+    }
 
     const tokenValue = result.ea_token || "";
 
@@ -316,7 +335,8 @@ async function loadAccounts() {
       `;
     }).join("");
   } catch {
-    box.innerHTML = "<p class='muted'>Could not load accounts. Check the API connection.</p>";
+    box.innerHTML =
+      "<p class='muted'>Could not load accounts. Check the API connection.</p>";
   }
 }
 
@@ -325,7 +345,10 @@ async function command(id, name) {
     const accountsResponse = await api("/api/accounts");
     const accountsData = await accountsResponse.json();
 
-    const account = (accountsData.accounts || []).find(a => a.id === id);
+    const account = (accountsData.accounts || []).find(
+      a => a.id === id
+    );
+
     if (!account) {
       alert("Account not found. Refresh the account list.");
       return;
@@ -351,7 +374,9 @@ async function command(id, name) {
         return;
       }
     } else {
-      if (!confirm("Start trading on this demo account?")) return;
+      if (!confirm("Start trading on this demo account?")) {
+        return;
+      }
     }
   }
 
@@ -374,19 +399,27 @@ async function command(id, name) {
     )) return;
   }
 
-  if (name === "STOP" && !confirm("Stop new entries on this account?")) {
+  if (
+    name === "STOP" &&
+    !confirm("Stop new entries on this account?")
+  ) {
     return;
   }
 
-  const response = await api(`/api/accounts/${id}/commands`, {
-    method: "POST",
-    body: JSON.stringify({ command: name })
-  });
+  const response = await api(
+    `/api/accounts/${id}/commands`,
+    {
+      method: "POST",
+      body: JSON.stringify({ command: name })
+    }
+  );
 
   const result = await response.json();
 
   if (response.ok) {
-    alert(`${name} command queued. The EA must receive and acknowledge it.`);
+    alert(
+      `${name} command queued. The EA must receive and acknowledge it.`
+    );
   } else {
     alert(result.error || `Could not queue ${name}.`);
   }
@@ -430,73 +463,6 @@ function escapeHtml(value) {
   })[character]);
 }
 
-async function plans() {
-  try {
-    const response = await fetch("/api/plans");
-    const result = await response.json();
-    const box = el("plans");
-
-    if (!box) return;
-
-    if (!response.ok || !Array.isArray(result.plans)) {
-      box.textContent = "Plans are currently unavailable.";
-      return;
-    }
-
-    box.innerHTML = result.plans.map(plan => {
-      const code = String(plan.code || "");
-      const safeCode = code.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
-      const currency = escapeHtml(plan.currency || "USD");
-
-      return `
-        <article class="plan">
-          <b>${currency} ${escapeHtml(plan.amount)}</b>
-          <p>${escapeHtml(plan.duration_days)} days access</p>
-          <button type="button" onclick="buy('${safeCode}')">
-            Continue to payment
-          </button>
-        </article>
-      `;
-    }).join("");
-  } catch {
-    if (el("plans")) {
-      el("plans").textContent = "Could not load plans.";
-    }
-  }
-}
-
-async function buy(code) {
-  if (!code) {
-    alert("Select a valid subscription plan.");
-    return;
-  }
-
-  try {
-    const response = await api("/api/payments/flutterwave/initialize", {
-      method: "POST",
-      body: JSON.stringify({
-        plan_code: code,
-        currency: "USD"
-      })
-    });
-
-    const result = await response.json().catch(() => ({}));
-
-    if (
-      response.ok &&
-      typeof result.checkout_url === "string" &&
-      result.checkout_url.startsWith("https://")
-    ) {
-      location.assign(result.checkout_url);
-      return;
-    }
-
-    alert(result.error || "Payment checkout could not be started. Please try again.");
-  } catch {
-    alert("Could not contact the payment service. Check your connection and try again.");
-  }
-}
-
 async function activateLicence() {
   const code = el("licenseCode")?.value.trim().toUpperCase() || "";
   const state = el("licenceState");
@@ -507,7 +473,23 @@ async function activateLicence() {
     return;
   }
 
-  if (state) state.textContent = "Checking licence…";
+  const allowedCodes = [
+    "BOSSMODE98",
+    "BOSSMODE99",
+    "BOSSMODE01D"
+  ];
+
+  if (!allowedCodes.includes(code)) {
+    if (state) {
+      state.textContent =
+        "Invalid licence. Use BOSSMODE98, BOSSMODE99 or BOSSMODE01D.";
+    }
+    return;
+  }
+
+  if (state) {
+    state.textContent = "Activating licence…";
+  }
 
   try {
     const response = await api("/api/licences/activate", {
@@ -517,29 +499,12 @@ async function activateLicence() {
 
     const result = await response.json().catch(() => ({}));
 
-    if (response.ok && result.requires_plan_selection === true) {
-      if (state) {
-        state.textContent =
-          "Paid access selected. Choose a subscription plan below; access activates after Flutterwave verifies payment.";
-      }
-
-      await plans();
-
-      const planBox = el("plans");
-      if (planBox) {
-        planBox.scrollIntoView({
-          behavior: "smooth",
-          block: "center"
-        });
-      }
-
-      return;
-    }
-
     if (!response.ok || result.active === false) {
       if (state) {
         state.textContent =
-          result.message || result.error || "Licence activation failed.";
+          result.message ||
+          result.error ||
+          "Licence activation failed.";
       }
       return;
     }
@@ -551,7 +516,6 @@ async function activateLicence() {
     }
 
     await loadLicence();
-    await loadSubscriptionStatus();
   } catch {
     if (state) {
       state.textContent =
@@ -569,11 +533,13 @@ function useDifferentLicence() {
   }
 
   const state = el("licenceState");
+
   if (state) {
     state.textContent = "Enter another licence or access code.";
   }
 
   const panel = field?.closest("section");
+
   panel?.scrollIntoView({
     behavior: "smooth",
     block: "center"
@@ -588,10 +554,12 @@ function ensureLicenceReturnControl() {
   if (!actions || el("differentLicenceButton")) return;
 
   const button = document.createElement("button");
+
   button.id = "differentLicenceButton";
   button.type = "button";
   button.className = "secondary";
   button.textContent = "Use different licence";
+
   button.addEventListener("click", useDifferentLicence);
 
   actions.appendChild(button);
@@ -608,22 +576,6 @@ async function loadLicence() {
       result.active
         ? `Active: ${result.code}${result.expires_at ? " · expires " + result.expires_at : ""}`
         : `No active licence · trial uses ${result.trial_uses || 0}/2`
-    )
-    : (result.error || "Sign in first.");
-}
-
-async function loadSubscriptionStatus() {
-  const response = await api("/api/subscriptions/status");
-  const result = await response.json();
-  const box = el("subscriptionState");
-
-  if (!box) return;
-
-  box.textContent = response.ok
-    ? (
-      result.active
-        ? `${result.subscription.plan_code} · expires ${result.subscription.expires_at} · ${result.subscription.days_remaining} days left`
-        : "No paid subscription active"
     )
     : (result.error || "Sign in first.");
 }
@@ -665,7 +617,8 @@ async function verifyEmail() {
   const result = await response.json();
 
   if (el("authMsg")) {
-    el("authMsg").textContent = result.error || "Email verified.";
+    el("authMsg").textContent =
+      result.error || "Email verified.";
   }
 
   if (response.ok && result.access_token) {
@@ -673,81 +626,86 @@ async function verifyEmail() {
     localStorage.setItem("gold_token", token);
 
     refreshToken = result.refresh_token || refreshToken;
+
     if (refreshToken) {
-      sessionStorage.setItem("gold_refresh_token", refreshToken);
+      sessionStorage.setItem(
+        "gold_refresh_token",
+        refreshToken
+      );
     }
 
     await loadAccounts();
     await loadLicence();
-    await loadSubscriptionStatus();
     await checkAdmin();
   }
 }
 
 async function resendVerification() {
-  const response = await api("/api/auth/verification/resend", {
-    method: "POST",
-    body: JSON.stringify({
-      email: el("email")?.value || ""
-    })
-  });
+  const response = await api(
+    "/api/auth/verification/resend",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        email: el("email")?.value || ""
+      })
+    }
+  );
 
   const result = await response.json();
 
   if (el("authMsg")) {
-    el("authMsg").textContent = result.error || result.message || "";
+    el("authMsg").textContent =
+      result.error || result.message || "";
   }
 }
 
 async function requestPasswordReset() {
-  const response = await api("/api/auth/password-reset/request", {
-    method: "POST",
-    body: JSON.stringify({
-      email: el("email")?.value || ""
-    })
-  });
+  const response = await api(
+    "/api/auth/password-reset/request",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        email: el("email")?.value || ""
+      })
+    }
+  );
 
   const result = await response.json();
 
   if (el("authMsg")) {
-    el("authMsg").textContent = result.message || result.error || "";
+    el("authMsg").textContent =
+      result.message || result.error || "";
   }
 }
 
 async function confirmPasswordReset() {
-  const response = await api("/api/auth/password-reset/confirm", {
-    method: "POST",
-    body: JSON.stringify({
-      email: el("email")?.value || "",
-      code: el("resetCode")?.value.trim() || "",
-      new_password: el("newPassword")?.value || ""
-    })
-  });
+  const response = await api(
+    "/api/auth/password-reset/confirm",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        email: el("email")?.value || "",
+        code: el("resetCode")?.value.trim() || "",
+        new_password: el("newPassword")?.value || ""
+      })
+    }
+  );
 
   const result = await response.json();
 
   if (el("authMsg")) {
-    el("authMsg").textContent = result.message || result.error || "";
+    el("authMsg").textContent =
+      result.message || result.error || "";
   }
-}
-
-async function loadPaymentsHistory() {
-  const response = await api("/api/dashboard/payments");
-  const result = await response.json();
-  const box = el("paymentHistory");
-
-  if (!box) return;
-
-  box.textContent = response.ok
-    ? JSON.stringify(result, null, 2)
-    : (result.error || "Sign in to view payment history.");
 }
 
 async function logout() {
   try {
     const response = await api("/api/auth/logout", {
       method: "POST",
-      body: JSON.stringify({ refresh_token: refreshToken })
+      body: JSON.stringify({
+        refresh_token: refreshToken
+      })
     });
 
     if (!response.ok && refreshToken) {
@@ -771,7 +729,8 @@ async function logout() {
   sessionStorage.removeItem("gold_refresh_token");
 
   if (el("accounts")) {
-    el("accounts").innerHTML = "<p class='muted'>Signed out.</p>";
+    el("accounts").innerHTML =
+      "<p class='muted'>Signed out.</p>";
   }
 
   if (el("adminPanel")) {
@@ -800,7 +759,9 @@ async function editRisk(id) {
     return;
   }
 
-  const account = (accountsData.accounts || []).find(a => a.id === id);
+  const account = (accountsData.accounts || []).find(
+    a => a.id === id
+  );
 
   if (!account) {
     alert("Account not found.");
@@ -847,7 +808,11 @@ async function editRisk(id) {
     return;
   }
 
-  const allowed = ["max_positions", "one_entry_per_m1_bar"];
+  const allowed = [
+    "max_positions",
+    "one_entry_per_m1_bar"
+  ];
+
   const unsupported = Object.keys(payload).filter(
     key => !allowed.includes(key)
   );
@@ -877,13 +842,16 @@ async function editRisk(id) {
     return;
   }
 
-  const response = await api(`/api/accounts/${id}/commands`, {
-    method: "POST",
-    body: JSON.stringify({
-      command: "SETTINGS",
-      payload
-    })
-  });
+  const response = await api(
+    `/api/accounts/${id}/commands`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        command: "SETTINGS",
+        payload
+      })
+    }
+  );
 
   const result = await response.json();
 
@@ -908,10 +876,15 @@ async function updateCredential(id) {
     return;
   }
 
-  const response = await api(`/api/accounts/${id}/credentials`, {
-    method: "PUT",
-    body: JSON.stringify({ mt5_password: password })
-  });
+  const response = await api(
+    `/api/accounts/${id}/credentials`,
+    {
+      method: "PUT",
+      body: JSON.stringify({
+        mt5_password: password
+      })
+    }
+  );
 
   const result = await response.json();
 
@@ -929,12 +902,10 @@ async function initializeApp() {
   ensureLicenceReturnControl();
 
   await check();
-  await plans();
 
   if (token) {
     await loadAccounts();
     await loadLicence();
-    await loadSubscriptionStatus();
     await checkAdmin();
   }
 
@@ -942,7 +913,6 @@ async function initializeApp() {
     if (token) {
       loadAccounts();
       loadLicence();
-      loadSubscriptionStatus();
     }
   }, 15000);
 }
