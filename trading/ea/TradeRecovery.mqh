@@ -3,15 +3,9 @@
 
 #include <Trade/Trade.mqh>
 
-// Original information captured after broker-confirmed entry.
-// Used exclusively by post-entry trade management.
-//
-// Recovery rules:
-// - Original EA signal context takes priority.
-// - History recovery never invents signal measurements.
-// - Recovered context is explicitly marked as recovered.
-// - Context validity is published only after every field is saved.
-// - The position manager must independently verify broker state.
+// ============================================================
+// ORIGINAL ENTRY CONTEXT
+// ============================================================
 
 struct SOriginalEntryContext
 {
@@ -49,9 +43,9 @@ class CTradeRecovery
 {
 private:
 
-   // ---------------------------------------------------------
+   // ========================================================
    // PERSISTENCE KEYS
-   // ---------------------------------------------------------
+   // ========================================================
 
    string EntryBarKey(long accountId)
    {
@@ -97,15 +91,17 @@ private:
       );
    }
 
-   // ---------------------------------------------------------
+   // ========================================================
    // VALUE VALIDATION
-   // ---------------------------------------------------------
+   // ========================================================
 
    bool ValidNumber(double value)
    {
-      return MathIsValidNumber(value) &&
-             value < DBL_MAX &&
-             value > -DBL_MAX;
+      return (
+         MathIsValidNumber(value) &&
+         value < DBL_MAX &&
+         value > -DBL_MAX
+      );
    }
 
    bool ValidPositive(double value)
@@ -115,8 +111,10 @@ private:
 
    bool ValidSide(ENUM_ORDER_TYPE side)
    {
-      return side == ORDER_TYPE_BUY ||
-             side == ORDER_TYPE_SELL;
+      return (
+         side == ORDER_TYPE_BUY ||
+         side == ORDER_TYPE_SELL
+      );
    }
 
    bool ValidProtection(
@@ -126,23 +124,31 @@ private:
       double takeProfit
    )
    {
-      if(!ValidSide(side) ||
+      if(
+         !ValidSide(side) ||
          !ValidPositive(entry) ||
          !ValidPositive(stopLoss) ||
-         !ValidPositive(takeProfit))
-      {
+         !ValidPositive(takeProfit)
+      )
          return false;
-      }
 
       if(side == ORDER_TYPE_BUY)
       {
-         return stopLoss < entry &&
-                takeProfit > entry;
+         return (
+            stopLoss < entry &&
+            takeProfit > entry
+         );
       }
 
-      return stopLoss > entry &&
-             takeProfit < entry;
+      return (
+         stopLoss > entry &&
+         takeProfit < entry
+      );
    }
+
+   // ========================================================
+   // GLOBAL VARIABLE STORAGE
+   // ========================================================
 
    bool SaveValue(
       long accountId,
@@ -160,12 +166,23 @@ private:
          field
       );
 
-      datetime result = GlobalVariableSet(
-         key,
-         value
-      );
+      ResetLastError();
 
-      return result != 0;
+      datetime result = GlobalVariableSet(key,value);
+
+      if(result == 0)
+      {
+         Print(
+            "TradeRecovery: failed saving field ",
+            field,
+            ". Error=",
+            GetLastError()
+         );
+
+         return false;
+      }
+
+      return true;
    }
 
    double ReadValue(
@@ -192,9 +209,9 @@ private:
       return value;
    }
 
-   // ---------------------------------------------------------
-   // SAFE CONTEXT INVALIDATION
-   // ---------------------------------------------------------
+   // ========================================================
+   // CONTEXT INVALIDATION
+   // ========================================================
 
    bool InvalidateContext(
       long accountId,
@@ -207,39 +224,35 @@ private:
          "valid"
       );
 
+      if(!GlobalVariableCheck(key))
+         return true;
+
       ResetLastError();
 
-      datetime result = GlobalVariableSet(
-         key,
-         0.0
-      );
+      datetime result = GlobalVariableSet(key,0.0);
 
       if(result != 0)
       {
          GlobalVariableFlush();
 
-         if(GlobalVariableCheck(key) &&
-            GlobalVariableGet(key) < 0.5)
-         {
+         if(
+            GlobalVariableCheck(key) &&
+            GlobalVariableGet(key) < 0.5
+         )
             return true;
-         }
       }
 
-      // If the validity marker could not be changed,
-      // attempt to remove it entirely.
       ResetLastError();
 
       GlobalVariableDel(key);
-
       GlobalVariableFlush();
 
-      // No validity marker means the context cannot load.
       return !GlobalVariableCheck(key);
    }
 
-   // ---------------------------------------------------------
+   // ========================================================
    // CONTEXT INITIALIZATION
-   // ---------------------------------------------------------
+   // ========================================================
 
    void ResetContext(
       SOriginalEntryContext &context,
@@ -270,7 +283,6 @@ private:
       context.recordedAt = 0;
 
       context.valid = false;
-
       context.historyRecovered = false;
       context.signalContextAvailable = false;
 
@@ -278,35 +290,27 @@ private:
       context.historyDealCount = 0;
    }
 
-   bool SamePrice(double a, double b)
+   bool SamePrice(double a,double b)
    {
-      if(!ValidNumber(a) ||
-         !ValidNumber(b))
-      {
+      if(!ValidNumber(a) || !ValidNumber(b))
          return false;
-      }
 
       double tolerance = MathMax(
          0.0000001,
-         MathMax(
-            MathAbs(a),
-            MathAbs(b)
-         ) * 0.0000001
+         MathMax(MathAbs(a),MathAbs(b))*0.0000001
       );
 
-      return MathAbs(a - b) <= tolerance;
+      return MathAbs(a-b) <= tolerance;
    }
 
-   bool ValidContext(
-      SOriginalEntryContext &context
-   )
+   bool ValidContext(SOriginalEntryContext &context)
    {
-      if(context.accountId <= 0 ||
+      if(
+         context.accountId <= 0 ||
          context.positionIdentifier == 0 ||
-         !ValidSide(context.side))
-      {
+         !ValidSide(context.side)
+      )
          return false;
-      }
 
       if(!ValidProtection(
          context.side,
@@ -314,47 +318,43 @@ private:
          context.initialStopLoss,
          context.initialTakeProfit
       ))
-      {
          return false;
-      }
 
-      if(!ValidPositive(context.initialVolume) ||
+      if(
+         !ValidPositive(context.initialVolume) ||
          !ValidPositive(context.currentHistoryVolume) ||
-         context.recordedAt <= 0)
-      {
+         context.recordedAt <= 0
+      )
          return false;
-      }
 
-      if(context.signalContextAvailable &&
-         context.historyRecovered)
-      {
+      if(
+         context.signalContextAvailable &&
+         context.historyRecovered
+      )
          return false;
-      }
 
-      if(!ValidNumber(context.shortDelta) ||
+      if(
+         !ValidNumber(context.shortDelta) ||
          !ValidNumber(context.fullDelta) ||
          !ValidNumber(context.candleDelta) ||
          !ValidNumber(context.recentMovement) ||
-         !ValidNumber(context.candleOpen))
-      {
+         !ValidNumber(context.candleOpen)
+      )
          return false;
-      }
 
-      if(context.confidence < 0 ||
-         context.confidence > 100)
-      {
-         return false;
-      }
-
-      if(context.historyDealCount < 0)
+      if(
+         context.confidence < 0 ||
+         context.confidence > 100 ||
+         context.historyDealCount < 0
+      )
          return false;
 
       return true;
    }
 
-   // ---------------------------------------------------------
-   // ATOMIC-STYLE CONTEXT PERSISTENCE
-   // ---------------------------------------------------------
+   // ========================================================
+   // PERSIST COMPLETE CONTEXT
+   // ========================================================
 
    bool PersistContext(
       long accountId,
@@ -379,7 +379,8 @@ private:
       int historyDealCount
    )
    {
-      if(accountId <= 0 ||
+      if(
+         accountId <= 0 ||
          positionIdentifier == 0 ||
          !ValidProtection(
             side,
@@ -397,11 +398,11 @@ private:
          confidence < 0 ||
          confidence > 100 ||
          historyDealCount < 0 ||
-         (historyRecovered && signalContextAvailable))
+         (historyRecovered && signalContextAvailable)
+      )
       {
          Print(
-            "Entry context rejected: invalid persistence data. ",
-            "Position=",
+            "TradeRecovery: invalid context rejected. Position=",
             positionIdentifier
          );
 
@@ -414,15 +415,15 @@ private:
       if(recordedAt <= 0)
          return false;
 
-      // Invalidate first. A restart during persistence must
-      // never expose a partially written context as valid.
+      // Invalidate first so an interrupted write cannot
+      // expose incomplete context as valid.
       if(!InvalidateContext(
          accountId,
          positionIdentifier
       ))
       {
          Print(
-            "Entry context could not be invalidated safely. ",
+            "TradeRecovery: could not invalidate previous context. ",
             "Position=",
             positionIdentifier
          );
@@ -432,106 +433,68 @@ private:
 
       bool ok = true;
 
-      ok = SaveValue(
-         accountId, positionIdentifier,
-         "side", (double)side
-      ) && ok;
+      ok = SaveValue(accountId,positionIdentifier,
+                     "side",(double)side) && ok;
 
-      ok = SaveValue(
-         accountId, positionIdentifier,
-         "entry", entryPrice
-      ) && ok;
+      ok = SaveValue(accountId,positionIdentifier,
+                     "entry",entryPrice) && ok;
 
-      ok = SaveValue(
-         accountId, positionIdentifier,
-         "sl", initialStopLoss
-      ) && ok;
+      ok = SaveValue(accountId,positionIdentifier,
+                     "sl",initialStopLoss) && ok;
 
-      ok = SaveValue(
-         accountId, positionIdentifier,
-         "tp", initialTakeProfit
-      ) && ok;
+      ok = SaveValue(accountId,positionIdentifier,
+                     "tp",initialTakeProfit) && ok;
 
-      ok = SaveValue(
-         accountId, positionIdentifier,
-         "vol", initialVolume
-      ) && ok;
+      ok = SaveValue(accountId,positionIdentifier,
+                     "vol",initialVolume) && ok;
 
-      ok = SaveValue(
-         accountId, positionIdentifier,
-         "conf", (double)confidence
-      ) && ok;
+      ok = SaveValue(accountId,positionIdentifier,
+                     "conf",(double)confidence) && ok;
 
-      ok = SaveValue(
-         accountId, positionIdentifier,
-         "score", (double)signedScore
-      ) && ok;
+      ok = SaveValue(accountId,positionIdentifier,
+                     "score",(double)signedScore) && ok;
 
-      ok = SaveValue(
-         accountId, positionIdentifier,
-         "short", shortDelta
-      ) && ok;
+      ok = SaveValue(accountId,positionIdentifier,
+                     "short",shortDelta) && ok;
 
-      ok = SaveValue(
-         accountId, positionIdentifier,
-         "full", fullDelta
-      ) && ok;
+      ok = SaveValue(accountId,positionIdentifier,
+                     "full",fullDelta) && ok;
 
-      ok = SaveValue(
-         accountId, positionIdentifier,
-         "candle", candleDelta
-      ) && ok;
+      ok = SaveValue(accountId,positionIdentifier,
+                     "candle",candleDelta) && ok;
 
-      ok = SaveValue(
-         accountId, positionIdentifier,
-         "move", recentMovement
-      ) && ok;
+      ok = SaveValue(accountId,positionIdentifier,
+                     "move",recentMovement) && ok;
 
-      ok = SaveValue(
-         accountId, positionIdentifier,
-         "open", candleOpen
-      ) && ok;
+      ok = SaveValue(accountId,positionIdentifier,
+                     "open",candleOpen) && ok;
 
-      ok = SaveValue(
-         accountId, positionIdentifier,
-         "minute", (double)candleMinute
-      ) && ok;
+      ok = SaveValue(accountId,positionIdentifier,
+                     "minute",(double)candleMinute) && ok;
 
-      ok = SaveValue(
-         accountId, positionIdentifier,
-         "time", (double)recordedAt
-      ) && ok;
+      ok = SaveValue(accountId,positionIdentifier,
+                     "time",(double)recordedAt) && ok;
 
-      ok = SaveValue(
-         accountId, positionIdentifier,
-         "recovered",
-         historyRecovered ? 1.0 : 0.0
-      ) && ok;
+      ok = SaveValue(accountId,positionIdentifier,
+                     "recovered",
+                     historyRecovered ? 1.0 : 0.0) && ok;
 
-      ok = SaveValue(
-         accountId, positionIdentifier,
-         "signal",
-         signalContextAvailable ? 1.0 : 0.0
-      ) && ok;
+      ok = SaveValue(accountId,positionIdentifier,
+                     "signal",
+                     signalContextAvailable ? 1.0 : 0.0) && ok;
 
-      ok = SaveValue(
-         accountId, positionIdentifier,
-         "currentvol", currentHistoryVolume
-      ) && ok;
+      ok = SaveValue(accountId,positionIdentifier,
+                     "currentvol",currentHistoryVolume) && ok;
 
-      ok = SaveValue(
-         accountId, positionIdentifier,
-         "deals", (double)historyDealCount
-      ) && ok;
+      ok = SaveValue(accountId,positionIdentifier,
+                     "deals",(double)historyDealCount) && ok;
 
       if(!ok)
       {
          GlobalVariableFlush();
 
          Print(
-            "Entry context persistence failed. Account=",
-            accountId,
-            " Position=",
+            "TradeRecovery: context persistence failed. Position=",
             positionIdentifier
          );
 
@@ -540,7 +503,7 @@ private:
 
       GlobalVariableFlush();
 
-      // Publish validity only after every field has been saved.
+      // Publish the validity marker last.
       if(!SaveValue(
          accountId,
          positionIdentifier,
@@ -553,26 +516,21 @@ private:
             positionIdentifier
          );
 
-         Print(
-            "Entry context validity publication failed. ",
-            "Position=",
-            positionIdentifier
-         );
-
          return false;
       }
 
       GlobalVariableFlush();
 
-      // Verify the published marker.
       string validKey = ContextKey(
          accountId,
          positionIdentifier,
          "valid"
       );
 
-      if(!GlobalVariableCheck(validKey) ||
-         GlobalVariableGet(validKey) < 0.5)
+      if(
+         !GlobalVariableCheck(validKey) ||
+         GlobalVariableGet(validKey) < 0.5
+      )
       {
          InvalidateContext(
             accountId,
@@ -585,9 +543,9 @@ private:
       return true;
    }
 
-   // ---------------------------------------------------------
-   // HISTORY RECOVERY
-   // ---------------------------------------------------------
+   // ========================================================
+   // RECOVER CONTEXT FROM BROKER HISTORY
+   // ========================================================
 
    bool BuildHistoryContext(
       long accountId,
@@ -603,20 +561,20 @@ private:
          positionIdentifier
       );
 
-      if(accountId <= 0 ||
+      if(
+         accountId <= 0 ||
          positionIdentifier == 0 ||
          expectedMagic <= 0 ||
-         expectedSymbol == "")
-      {
+         expectedSymbol == ""
+      )
          return false;
-      }
 
       ResetLastError();
 
       if(!HistorySelectByPosition(positionIdentifier))
       {
          Print(
-            "Trade recovery: history selection failed. Position=",
+            "TradeRecovery: history selection failed. Position=",
             positionIdentifier,
             " Error=",
             GetLastError()
@@ -633,25 +591,25 @@ private:
       ulong tickets[];
       long times[];
 
-      ArrayResize(tickets, total);
-      ArrayResize(times, total);
+      ArrayResize(tickets,total);
+      ArrayResize(times,total);
 
       int validDeals = 0;
 
-      for(int i = 0; i < total; i++)
+      // Collect only deals belonging to this position.
+      for(int i=0;i<total;i++)
       {
          ulong ticket = HistoryDealGetTicket(i);
 
          if(ticket == 0)
             continue;
 
-         long dealPositionId =
-            HistoryDealGetInteger(
-               ticket,
-               DEAL_POSITION_ID
-            );
+         ulong dealPositionId = (ulong)HistoryDealGetInteger(
+            ticket,
+            DEAL_POSITION_ID
+         );
 
-         if((ulong)dealPositionId != positionIdentifier)
+         if(dealPositionId != positionIdentifier)
             continue;
 
          ENUM_DEAL_TYPE dealType =
@@ -660,30 +618,30 @@ private:
                DEAL_TYPE
             );
 
-         if(dealType != DEAL_TYPE_BUY &&
-            dealType != DEAL_TYPE_SELL)
-         {
+         if(
+            dealType != DEAL_TYPE_BUY &&
+            dealType != DEAL_TYPE_SELL
+         )
             continue;
-         }
 
-         long dealMagic =
-            HistoryDealGetInteger(
-               ticket,
-               DEAL_MAGIC
-            );
+         long dealMagic = HistoryDealGetInteger(
+            ticket,
+            DEAL_MAGIC
+         );
 
-         string dealSymbol =
-            HistoryDealGetString(
-               ticket,
-               DEAL_SYMBOL
-            );
+         string dealSymbol = HistoryDealGetString(
+            ticket,
+            DEAL_SYMBOL
+         );
 
-         // Strict ownership check.
-         if(dealMagic != expectedMagic ||
-            dealSymbol != expectedSymbol)
+         // Strict ownership validation.
+         if(
+            dealMagic != expectedMagic ||
+            dealSymbol != expectedSymbol
+         )
          {
             Print(
-               "Trade recovery refused: history ownership mismatch. ",
+               "TradeRecovery: history ownership mismatch. ",
                "Position=",
                positionIdentifier
             );
@@ -693,11 +651,10 @@ private:
 
          tickets[validDeals] = ticket;
 
-         times[validDeals] =
-            HistoryDealGetInteger(
-               ticket,
-               DEAL_TIME_MSC
-            );
+         times[validDeals] = HistoryDealGetInteger(
+            ticket,
+            DEAL_TIME_MSC
+         );
 
          validDeals++;
       }
@@ -705,28 +662,29 @@ private:
       if(validDeals <= 0)
          return false;
 
-      ArrayResize(tickets, validDeals);
-      ArrayResize(times, validDeals);
+      ArrayResize(tickets,validDeals);
+      ArrayResize(times,validDeals);
 
-      // Chronological ordering. Ticket breaks timestamp ties.
-      for(int i = 0; i < validDeals - 1; i++)
+      // Chronological sorting.
+      for(int i=0;i<validDeals-1;i++)
       {
-         for(int j = i + 1; j < validDeals; j++)
+         for(int j=i+1;j<validDeals;j++)
          {
-            bool shouldSwap =
+            bool swapNeeded = (
                times[j] < times[i] ||
-               (times[j] == times[i] &&
-                tickets[j] < tickets[i]);
+               (
+                  times[j] == times[i] &&
+                  tickets[j] < tickets[i]
+               )
+            );
 
-            if(shouldSwap)
+            if(swapNeeded)
             {
                long tempTime = times[i];
-
                times[i] = times[j];
                times[j] = tempTime;
 
                ulong tempTicket = tickets[i];
-
                tickets[i] = tickets[j];
                tickets[j] = tempTicket;
             }
@@ -749,7 +707,7 @@ private:
 
       double volumeTolerance = 0.0000001;
 
-      for(int i = 0; i < validDeals; i++)
+      for(int i=0;i<validDeals;i++)
       {
          ulong ticket = tickets[i];
 
@@ -765,45 +723,41 @@ private:
                DEAL_ENTRY
             );
 
-         double dealVolume =
-            HistoryDealGetDouble(
-               ticket,
-               DEAL_VOLUME
-            );
+         double dealVolume = HistoryDealGetDouble(
+            ticket,
+            DEAL_VOLUME
+         );
 
-         double dealPrice =
-            HistoryDealGetDouble(
-               ticket,
-               DEAL_PRICE
-            );
+         double dealPrice = HistoryDealGetDouble(
+            ticket,
+            DEAL_PRICE
+         );
 
-         datetime dealTime =
-            (datetime)HistoryDealGetInteger(
-               ticket,
-               DEAL_TIME
-            );
+         datetime dealTime = (datetime)HistoryDealGetInteger(
+            ticket,
+            DEAL_TIME
+         );
 
-         double dealSL =
-            HistoryDealGetDouble(
-               ticket,
-               DEAL_SL
-            );
+         double dealSL = HistoryDealGetDouble(
+            ticket,
+            DEAL_SL
+         );
 
-         double dealTP =
-            HistoryDealGetDouble(
-               ticket,
-               DEAL_TP
-            );
+         double dealTP = HistoryDealGetDouble(
+            ticket,
+            DEAL_TP
+         );
 
-         if(!ValidPositive(dealVolume) ||
+         if(
+            !ValidPositive(dealVolume) ||
             !ValidPositive(dealPrice) ||
             dealTime <= 0 ||
             !ValidNumber(dealSL) ||
-            !ValidNumber(dealTP))
+            !ValidNumber(dealTP)
+         )
          {
             Print(
-               "Trade recovery refused: invalid history values. ",
-               "Position=",
+               "TradeRecovery: invalid history values. Position=",
                positionIdentifier
             );
 
@@ -815,21 +769,22 @@ private:
             ? ORDER_TYPE_BUY
             : ORDER_TYPE_SELL;
 
-         // --------------------------------------------------
+         // -------------------------------------------------
          // NORMAL ENTRY
-         // --------------------------------------------------
+         // -------------------------------------------------
 
          if(dealEntry == DEAL_ENTRY_IN)
          {
-            if(!lifecycleActive ||
-               currentVolume <= volumeTolerance)
+            if(
+               !lifecycleActive ||
+               currentVolume <= volumeTolerance
+            )
             {
                currentSide = dealSide;
 
                currentVolume = dealVolume;
 
-               weightedEntry =
-                  dealPrice * dealVolume;
+               weightedEntry = dealPrice*dealVolume;
 
                lifecycleInitialVolume = dealVolume;
 
@@ -840,13 +795,12 @@ private:
 
                lifecycleActive = true;
 
-               lifecycleContextValid =
-                  ValidProtection(
-                     currentSide,
-                     dealPrice,
-                     initialSL,
-                     initialTP
-                  );
+               lifecycleContextValid = ValidProtection(
+                  currentSide,
+                  dealPrice,
+                  initialSL,
+                  initialTP
+               );
 
                continue;
             }
@@ -854,7 +808,7 @@ private:
             if(dealSide != currentSide)
             {
                Print(
-                  "Trade recovery refused: unexpected opposite entry. ",
+                  "TradeRecovery: unexpected opposite entry. ",
                   "Position=",
                   positionIdentifier
                );
@@ -862,16 +816,15 @@ private:
                return false;
             }
 
-            // Different initial protection makes the original
-            // position context ambiguous.
-            if(!SamePrice(dealSL, initialSL) ||
-               !SamePrice(dealTP, initialTP))
+            if(
+               !SamePrice(dealSL,initialSL) ||
+               !SamePrice(dealTP,initialTP)
+            )
             {
                lifecycleContextValid = false;
             }
 
-            weightedEntry +=
-               dealPrice * dealVolume;
+            weightedEntry += dealPrice*dealVolume;
 
             currentVolume += dealVolume;
 
@@ -880,34 +833,35 @@ private:
             continue;
          }
 
-         // --------------------------------------------------
+         // -------------------------------------------------
          // NETTING REVERSAL
-         // --------------------------------------------------
+         // -------------------------------------------------
 
          if(dealEntry == DEAL_ENTRY_INOUT)
          {
-            if(!lifecycleActive ||
+            if(
+               !lifecycleActive ||
                currentVolume <= volumeTolerance ||
-               dealSide == currentSide)
+               dealSide == currentSide
+            )
             {
                Print(
-                  "Trade recovery refused: ambiguous reversal. ",
-                  "Position=",
+                  "TradeRecovery: ambiguous reversal. Position=",
                   positionIdentifier
                );
 
                return false;
             }
 
-            double remainingVolume =
-               dealVolume - currentVolume;
+            double remainingVolume = dealVolume-currentVolume;
 
-            if(!ValidPositive(remainingVolume) ||
-               remainingVolume <= volumeTolerance)
+            if(
+               !ValidPositive(remainingVolume) ||
+               remainingVolume <= volumeTolerance
+            )
             {
                Print(
-                  "Trade recovery refused: invalid reversal volume. ",
-                  "Position=",
+                  "TradeRecovery: invalid reversal volume. Position=",
                   positionIdentifier
                );
 
@@ -918,11 +872,9 @@ private:
 
             currentVolume = remainingVolume;
 
-            weightedEntry =
-               dealPrice * remainingVolume;
+            weightedEntry = dealPrice*remainingVolume;
 
-            lifecycleInitialVolume =
-               remainingVolume;
+            lifecycleInitialVolume = remainingVolume;
 
             initialSL = dealSL;
             initialTP = dealTP;
@@ -931,29 +883,32 @@ private:
 
             lifecycleActive = true;
 
-            lifecycleContextValid =
-               ValidProtection(
-                  currentSide,
-                  dealPrice,
-                  initialSL,
-                  initialTP
-               );
+            lifecycleContextValid = ValidProtection(
+               currentSide,
+               dealPrice,
+               initialSL,
+               initialTP
+            );
 
             continue;
          }
 
-         // --------------------------------------------------
+         // -------------------------------------------------
          // NORMAL EXIT / CLOSE BY
-         // --------------------------------------------------
+         // -------------------------------------------------
 
-         if(dealEntry == DEAL_ENTRY_OUT ||
-            dealEntry == DEAL_ENTRY_OUT_BY)
+         if(
+            dealEntry == DEAL_ENTRY_OUT ||
+            dealEntry == DEAL_ENTRY_OUT_BY
+         )
          {
-            if(!lifecycleActive ||
-               currentVolume <= volumeTolerance)
+            if(
+               !lifecycleActive ||
+               currentVolume <= volumeTolerance
+            )
             {
                Print(
-                  "Trade recovery refused: exit without known entry. ",
+                  "TradeRecovery: exit without known entry. ",
                   "Position=",
                   positionIdentifier
                );
@@ -964,7 +919,7 @@ private:
             if(dealSide == currentSide)
             {
                Print(
-                  "Trade recovery refused: inconsistent exit side. ",
+                  "TradeRecovery: inconsistent exit side. ",
                   "Position=",
                   positionIdentifier
                );
@@ -972,11 +927,13 @@ private:
                return false;
             }
 
-            if(dealVolume >
-               currentVolume + volumeTolerance)
+            if(
+               dealVolume >
+               currentVolume+volumeTolerance
+            )
             {
                Print(
-                  "Trade recovery refused: exit exceeds open volume. ",
+                  "TradeRecovery: exit exceeds open volume. ",
                   "Position=",
                   positionIdentifier
                );
@@ -986,6 +943,8 @@ private:
 
             currentVolume -= dealVolume;
 
+            // Keep original entry volume and weighted entry
+            // unchanged after partial exits.
             if(currentVolume <= volumeTolerance)
             {
                currentVolume = 0.0;
@@ -1006,7 +965,7 @@ private:
          }
 
          Print(
-            "Trade recovery refused: unsupported deal entry type. ",
+            "TradeRecovery: unsupported deal entry type. ",
             "Position=",
             positionIdentifier
          );
@@ -1014,19 +973,19 @@ private:
          return false;
       }
 
-      // Only reconstruct a currently open lifecycle.
-      if(!lifecycleActive ||
+      // Only recover a currently open position lifecycle.
+      if(
+         !lifecycleActive ||
          currentVolume <= volumeTolerance ||
          lifecycleInitialVolume <= 0.0 ||
          weightedEntry <= 0.0 ||
          !lifecycleContextValid ||
-         lifecycleStart <= 0)
-      {
+         lifecycleStart <= 0
+      )
          return false;
-      }
 
       double averageEntry =
-         weightedEntry / lifecycleInitialVolume;
+         weightedEntry/lifecycleInitialVolume;
 
       if(!ValidProtection(
          currentSide,
@@ -1034,14 +993,11 @@ private:
          initialSL,
          initialTP
       ))
-      {
          return false;
-      }
 
       context.accountId = accountId;
 
-      context.positionIdentifier =
-         positionIdentifier;
+      context.positionIdentifier = positionIdentifier;
 
       context.side = currentSide;
 
@@ -1051,10 +1007,9 @@ private:
 
       context.initialTakeProfit = initialTP;
 
-      context.initialVolume =
-         lifecycleInitialVolume;
+      context.initialVolume = lifecycleInitialVolume;
 
-      // History cannot recreate original signal measurements.
+      // History does not recreate the original signal.
       context.confidence = 0;
       context.signedScore = 0;
 
@@ -1083,9 +1038,9 @@ private:
 
 public:
 
-   // ---------------------------------------------------------
+   // ========================================================
    // RESTART DUPLICATE-ENTRY PROTECTION
-   // ---------------------------------------------------------
+   // ========================================================
 
    string GetEntryBarKey(long accountId)
    {
@@ -1118,17 +1073,19 @@ public:
       if(accountId <= 0 || barTime <= 0)
          return;
 
+      string key = EntryBarKey(accountId);
+
       ResetLastError();
 
       datetime result = GlobalVariableSet(
-         EntryBarKey(accountId),
+         key,
          (double)barTime
       );
 
       if(result == 0)
       {
          Print(
-            "Trade recovery warning: entry bar persistence failed. ",
+            "TradeRecovery: entry-bar persistence failed. ",
             "Account=",
             accountId,
             " Error=",
@@ -1148,13 +1105,15 @@ public:
    {
       datetime previous = LastEntryBar(accountId);
 
-      return currentBar > 0 &&
-             previous == currentBar;
+      return (
+         currentBar > 0 &&
+         previous == currentBar
+      );
    }
 
-   // ---------------------------------------------------------
-   // SAVE ORIGINAL BROKER-CONFIRMED ENTRY CONTEXT
-   // ---------------------------------------------------------
+   // ========================================================
+   // SAVE ORIGINAL BROKER-CONFIRMED ENTRY
+   // ========================================================
 
    bool SaveEntryContext(
       long accountId,
@@ -1208,16 +1167,16 @@ public:
             " Side=",
             EnumToString(side),
             " Entry=",
-            DoubleToString(entryPrice, 5)
+            DoubleToString(entryPrice,5)
          );
       }
 
       return saved;
    }
 
-   // ---------------------------------------------------------
+   // ========================================================
    // LOAD ORIGINAL ENTRY CONTEXT
-   // ---------------------------------------------------------
+   // ========================================================
 
    bool LoadEntryContext(
       long accountId,
@@ -1231,29 +1190,25 @@ public:
          positionIdentifier
       );
 
-      if(accountId <= 0 ||
-         positionIdentifier == 0)
-      {
+      if(
+         accountId <= 0 ||
+         positionIdentifier == 0
+      )
          return false;
-      }
 
       if(!HasContextField(
          accountId,
          positionIdentifier,
          "valid"
       ))
-      {
          return false;
-      }
 
       if(ReadValue(
          accountId,
          positionIdentifier,
          "valid"
       ) < 0.5)
-      {
          return false;
-      }
 
       string requiredFields[] =
       {
@@ -1273,16 +1228,14 @@ public:
          "time"
       };
 
-      for(int i = 0; i < ArraySize(requiredFields); i++)
+      for(int i=0;i<ArraySize(requiredFields);i++)
       {
          if(!HasContextField(
             accountId,
             positionIdentifier,
             requiredFields[i]
          ))
-         {
             return false;
-         }
       }
 
       int storedSide = (int)ReadValue(
@@ -1291,126 +1244,97 @@ public:
          "side"
       );
 
-      if(storedSide != ORDER_TYPE_BUY &&
-         storedSide != ORDER_TYPE_SELL)
-      {
+      if(
+         storedSide != ORDER_TYPE_BUY &&
+         storedSide != ORDER_TYPE_SELL
+      )
          return false;
-      }
 
-      context.side =
-         (ENUM_ORDER_TYPE)storedSide;
+      context.side = (ENUM_ORDER_TYPE)storedSide;
 
       context.entryPrice = ReadValue(
-         accountId,
-         positionIdentifier,
-         "entry"
+         accountId,positionIdentifier,"entry"
       );
 
       context.initialStopLoss = ReadValue(
-         accountId,
-         positionIdentifier,
-         "sl"
+         accountId,positionIdentifier,"sl"
       );
 
       context.initialTakeProfit = ReadValue(
-         accountId,
-         positionIdentifier,
-         "tp"
+         accountId,positionIdentifier,"tp"
       );
 
       context.initialVolume = ReadValue(
-         accountId,
-         positionIdentifier,
-         "vol"
+         accountId,positionIdentifier,"vol"
       );
 
       context.confidence = (int)ReadValue(
-         accountId,
-         positionIdentifier,
-         "conf"
+         accountId,positionIdentifier,"conf"
       );
 
       context.signedScore = (int)ReadValue(
-         accountId,
-         positionIdentifier,
-         "score"
+         accountId,positionIdentifier,"score"
       );
 
       context.shortDelta = ReadValue(
-         accountId,
-         positionIdentifier,
-         "short"
+         accountId,positionIdentifier,"short"
       );
 
       context.fullDelta = ReadValue(
-         accountId,
-         positionIdentifier,
-         "full"
+         accountId,positionIdentifier,"full"
       );
 
       context.candleDelta = ReadValue(
-         accountId,
-         positionIdentifier,
-         "candle"
+         accountId,positionIdentifier,"candle"
       );
 
       context.recentMovement = ReadValue(
-         accountId,
-         positionIdentifier,
-         "move"
+         accountId,positionIdentifier,"move"
       );
 
       context.candleOpen = ReadValue(
-         accountId,
-         positionIdentifier,
-         "open"
+         accountId,positionIdentifier,"open"
       );
 
       context.candleMinute = (datetime)ReadValue(
-         accountId,
-         positionIdentifier,
-         "minute"
+         accountId,positionIdentifier,"minute"
       );
 
       context.recordedAt = (datetime)ReadValue(
-         accountId,
-         positionIdentifier,
-         "time"
+         accountId,positionIdentifier,"time"
       );
 
-      // Read recovery metadata before selecting the default
-      // for signalContextAvailable.
-      context.historyRecovered =
+      context.historyRecovered = (
          ReadValue(
             accountId,
             positionIdentifier,
             "recovered",
             0.0
-         ) >= 0.5;
+         ) >= 0.5
+      );
 
-      context.signalContextAvailable =
+      context.signalContextAvailable = (
          ReadValue(
             accountId,
             positionIdentifier,
             "signal",
             context.historyRecovered ? 0.0 : 1.0
-         ) >= 0.5;
+         ) >= 0.5
+      );
 
-      context.currentHistoryVolume =
-         ReadValue(
-            accountId,
-            positionIdentifier,
-            "currentvol",
-            context.initialVolume
-         );
+      context.currentHistoryVolume = ReadValue(
+         accountId,
+         positionIdentifier,
+         "currentvol",
+         context.initialVolume
+      );
 
-      context.historyDealCount =
-         (int)ReadValue(
-            accountId,
-            positionIdentifier,
-            "deals",
-            0.0
-         );
+      context.historyDealCount = (int)ReadValue(
+         accountId,
+         positionIdentifier,
+         "deals",
+         0.0
+      );
 
       context.valid = true;
 
@@ -1428,9 +1352,9 @@ public:
       return true;
    }
 
-   // ---------------------------------------------------------
-   // RECOVER MISSING CONTEXT FROM BROKER HISTORY
-   // ---------------------------------------------------------
+   // ========================================================
+   // RECOVER MISSING CONTEXT FROM HISTORY
+   // ========================================================
 
    bool RecoverEntryContextFromHistory(
       long accountId,
@@ -1446,15 +1370,13 @@ public:
          positionIdentifier
       );
 
-      // Saved original context always takes priority.
+      // Original saved context always takes priority.
       if(LoadEntryContext(
          accountId,
          positionIdentifier,
          context
       ))
-      {
          return true;
-      }
 
       SOriginalEntryContext recovered;
 
@@ -1467,7 +1389,7 @@ public:
       ))
       {
          Print(
-            "Trade recovery could not safely reconstruct context. ",
+            "TradeRecovery: history could not safely reconstruct context. ",
             "Position=",
             positionIdentifier
          );
@@ -1475,7 +1397,7 @@ public:
          return false;
       }
 
-      // Persist recovered context without inventing signal data.
+      // Store recovered context without fabricating signal data.
       bool saved = PersistContext(
          recovered.accountId,
          recovered.positionIdentifier,
@@ -1502,7 +1424,8 @@ public:
       if(!saved)
       {
          Print(
-            "Recovered context persistence failed. Position=",
+            "TradeRecovery: recovered context could not be saved. ",
+            "Position=",
             positionIdentifier
          );
 
@@ -1514,22 +1437,20 @@ public:
          positionIdentifier,
          context
       ))
-      {
          return false;
-      }
 
       Print(
-         "Position context recovered from broker history. ",
+         "Position context recovered from history. ",
          "Position=",
          positionIdentifier,
          " Side=",
          EnumToString(context.side),
          " Entry=",
-         DoubleToString(context.entryPrice, 5),
+         DoubleToString(context.entryPrice,5),
          " Initial volume=",
-         DoubleToString(context.initialVolume, 2),
+         DoubleToString(context.initialVolume,2),
          " Current history volume=",
-         DoubleToString(context.currentHistoryVolume, 2),
+         DoubleToString(context.currentHistoryVolume,2),
          " Deals=",
          context.historyDealCount,
          " Original signal context unavailable"
@@ -1538,9 +1459,9 @@ public:
       return true;
    }
 
-   // ---------------------------------------------------------
-   // CHECK FOR COMPLETE ENTRY CONTEXT
-   // ---------------------------------------------------------
+   // ========================================================
+   // CHECK COMPLETE ENTRY CONTEXT
+   // ========================================================
 
    bool HasEntryContext(
       long accountId,
