@@ -1,4 +1,6 @@
 
+"""Gold Trading Bot Flask application factory."""
+
 import os
 from datetime import datetime, timedelta, timezone
 
@@ -10,7 +12,43 @@ from .config import Settings
 from .extensions import db, migrate, jwt
 
 
+def _normalize_database_url(database_url):
+    """Normalize PostgreSQL URLs for the psycopg SQLAlchemy driver."""
+
+    if not isinstance(database_url, str) or not database_url.strip():
+        raise ValueError("database_url_required")
+
+    database_url = database_url.strip()
+
+    if database_url.startswith("postgres://"):
+        return (
+            "postgresql+psycopg://"
+            + database_url[len("postgres://"):]
+        )
+
+    if database_url.startswith("postgresql://"):
+        return (
+            "postgresql+psycopg://"
+            + database_url[len("postgresql://"):]
+        )
+
+    return database_url
+
+
+def _is_enabled(value):
+    """Parse environment boolean values safely."""
+
+    return str(value or "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
 def create_app(settings=None):
+    """Create and configure the Flask application."""
+
     s = settings or Settings()
 
     if s.app_env == "production":
@@ -18,28 +56,18 @@ def create_app(settings=None):
 
         validate_production_settings(s)
 
-    database_url = s.database_url
-
-    if database_url.startswith("postgres://"):
-        database_url = (
-            "postgresql+psycopg://"
-            + database_url[len("postgres://"):]
-        )
-    elif database_url.startswith("postgresql://"):
-        database_url = (
-            "postgresql+psycopg://"
-            + database_url[len("postgresql://"):]
-        )
+    database_url = _normalize_database_url(s.database_url)
 
     app = Flask(
         __name__,
         static_folder="../web",
-        static_url_path="/"
+        static_url_path="/",
     )
 
     app.config.update(
         APP_ENV=s.app_env,
         SECRET_KEY=s.secret_key,
+
         SQLALCHEMY_DATABASE_URI=database_url,
         SQLALCHEMY_TRACK_MODIFICATIONS=False,
 
@@ -52,12 +80,12 @@ def create_app(settings=None):
         JWT_REFRESH_TOKEN_EXPIRES=timedelta(days=14),
         JWT_TOKEN_LOCATION=["headers"],
 
-        AGENT_SHARED_SECRET=s.agent_shared_secret
+        AGENT_SHARED_SECRET=s.agent_shared_secret,
     )
 
     origins = [
         origin.strip()
-        for origin in s.cors_origins.split(",")
+        for origin in (s.cors_origins or "").split(",")
         if origin.strip()
     ]
 
@@ -65,16 +93,19 @@ def create_app(settings=None):
         app,
         resources={
             r"/api/*": {
-                "origins": origins
+                "origins": origins,
             }
-        }
+        },
     )
 
     db.init_app(app)
     migrate.init_app(app, db)
     jwt.init_app(app)
 
-    # JWT token revocation and session-version validation
+    # ========================================================
+    # JWT REVOCATION AND SESSION VERSION VALIDATION
+    # ========================================================
+
     @jwt.token_in_blocklist_loader
     def is_token_revoked(jwt_header, jwt_payload):
         try:
@@ -87,7 +118,13 @@ def create_app(settings=None):
 
             try:
                 user_id = int(identity)
-            except (TypeError, ValueError):
+                token_version = int(
+                    jwt_payload.get("session_version", -1)
+                )
+            except (TypeError, ValueError, OverflowError):
+                return True
+
+            if user_id <= 0 or token_version < 0:
                 return True
 
             user = db.session.get(User, user_id)
@@ -95,20 +132,14 @@ def create_app(settings=None):
             if user is None:
                 return True
 
-            token_version = int(
-                jwt_payload.get("session_version", 0)
-            )
-
-            current_version = int(
-                user.session_version or 0
-            )
+            current_version = int(user.session_version or 0)
 
             if token_version != current_version:
                 return True
 
             jti = jwt_payload.get("jti")
 
-            if not jti:
+            if not isinstance(jti, str) or not jti.strip():
                 return True
 
             row = TokenBlocklist.query.filter_by(
@@ -120,36 +151,47 @@ def create_app(settings=None):
 
             expiry = row.expires_at
 
+            if expiry is None:
+                return True
+
             if expiry.tzinfo is None:
                 expiry = expiry.replace(
                     tzinfo=timezone.utc
                 )
+            else:
+                expiry = expiry.astimezone(timezone.utc)
 
+            # A blocklist entry revokes its token until expiration.
             return expiry > datetime.now(timezone.utc)
 
         except Exception:
             app.logger.exception(
                 "JWT blocklist check failed"
             )
+
+            db.session.rollback()
             return True
 
-    # Import models before registering application blueprints
-    from . import models
+    # ========================================================
+    # MODEL REGISTRATION
+    # ========================================================
 
-    # Core application blueprints
+    # Ensure all models are imported before migrations and
+    # application blueprints are used.
+    from . import models  # noqa: F401
+
+    # ========================================================
+    # BLUEPRINT REGISTRATION
+    # ========================================================
+
     from .auth.routes import bp as auth_bp
     from .accounts.routes import bp as accounts_bp
 
-    # Oracle agent command queue
     from .trading.commands.routes import bp as agent_bp
-
-    # Oracle agent registration and management
     from .agent.routes import bp as agent_control_bp
 
-    # Licence activation: VIP and trial only
     from .licences.routes import bp as licences_bp
 
-    # Dashboard, administration, and EA endpoints
     from .dashboard.routes import bp as dashboard_bp
     from .admin.routes import bp as admin_bp
     from .ea.routes import bp as ea_bp
@@ -162,20 +204,22 @@ def create_app(settings=None):
         licences_bp,
         dashboard_bp,
         admin_bp,
-        ea_bp
+        ea_bp,
     )
 
     for blueprint in blueprints:
         app.register_blueprint(blueprint)
 
-    # Liveness health check
+    # ========================================================
+    # HEALTH ENDPOINTS
+    # ========================================================
+
     @app.get("/api/health/live")
     def live():
         return jsonify(
-            status="alive"
+            status="alive",
         ), 200
 
-    # Database readiness health check
     @app.get("/api/health/ready")
     def ready():
         try:
@@ -188,9 +232,9 @@ def create_app(settings=None):
                 live_trading_enabled=bool(
                     app.config.get(
                         "ALLOW_LIVE_TRADING",
-                        False
+                        False,
                     )
-                )
+                ),
             ), 200
 
         except Exception:
@@ -207,72 +251,93 @@ def create_app(settings=None):
                 live_trading_enabled=bool(
                     app.config.get(
                         "ALLOW_LIVE_TRADING",
-                        False
+                        False,
                     )
-                )
+                ),
             ), 503
 
-    # Main web application
+    # ========================================================
+    # MAIN WEB APPLICATION
+    # ========================================================
+
     @app.get("/")
     def home():
         return send_from_directory(
             app.static_folder,
-            "index.html"
+            "index.html",
         )
 
-    # API 404 response
+    # ========================================================
+    # API ERROR HANDLING
+    # ========================================================
+
     @app.errorhandler(404)
     def not_found(error):
         return jsonify(
-            error="not_found"
+            error="not_found",
         ), 404
 
-    # Database initialization and administrator bootstrap
+    # ========================================================
+    # DATABASE INITIALIZATION AND ADMIN BOOTSTRAP
+    # ========================================================
+
     with app.app_context():
-        auto_create = str(
-            os.getenv("AUTO_CREATE_DB", "")
-        ).lower() in {"1", "true", "yes"}
+        try:
+            auto_create = _is_enabled(
+                os.getenv("AUTO_CREATE_DB")
+            )
 
-        if s.app_env != "production" or auto_create:
-            db.create_all()
+            # Production schema changes must be applied through
+            # numbered migrations, not silently during startup.
+            if s.app_env != "production" or auto_create:
+                db.create_all()
 
-        # Production schema changes are applied only through numbered
-        # PostgreSQL migrations. Do not mutate the production schema
-        # silently during API startup.
+            email = s.bootstrap_admin_email
+            password = s.bootstrap_admin_password
 
-        email = s.bootstrap_admin_email
-        password = s.bootstrap_admin_password
+            if email and password:
+                from .models import User
 
-        if email and password:
-            from .models import User
+                normalized_email = email.strip().lower()
 
-            normalized_email = email.strip().lower()
+                existing_admin = User.query.filter_by(
+                    email=normalized_email
+                ).first()
 
-            existing_admin = User.query.filter_by(
-                email=normalized_email
-            ).first()
+                if existing_admin is None:
+                    user = User(
+                        email=normalized_email,
+                        role="admin",
+                    )
 
-            if existing_admin is None:
-                user = User(
-                    email=normalized_email,
-                    role="admin"
+                    user.set_password(password)
+
+                    db.session.add(user)
+                    db.session.commit()
+
+            elif email or password:
+                app.logger.warning(
+                    "Bootstrap administrator configuration is incomplete"
                 )
 
-                user.set_password(password)
+        except Exception:
+            db.session.rollback()
 
-                db.session.add(user)
-                db.session.commit()
+            app.logger.exception(
+                "Application database initialization failed"
+            )
+
+            raise
 
     return app
 
 
+# WSGI entry point used by the deployment server.
 app = create_app()
 
 
 if __name__ == "__main__":
     app.run(
         host="0.0.0.0",
-        port=int(
-            os.getenv("PORT", "5000")
-        )
+        port=int(os.getenv("PORT", "5000")),
     )
