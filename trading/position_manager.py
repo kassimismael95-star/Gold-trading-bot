@@ -1,4 +1,6 @@
 
+import math
+
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Optional, Dict, Any
@@ -20,6 +22,33 @@ def get_position_value(position, *names, default=None):
             return value
 
     return default
+
+
+def _required_id(value, name):
+    if value is None:
+        raise ValueError(f"{name} is required")
+
+    result = str(value).strip()
+
+    if not result or result.lower() == "none":
+        raise ValueError(f"{name} is required")
+
+    return result
+
+
+def _finite_number(value, name, allow_none=False):
+    if value is None and allow_none:
+        return None
+
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"{name} must be a valid number")
+
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be finite")
+
+    return number
 
 
 @dataclass
@@ -58,21 +87,26 @@ class PositionState:
 
 class PositionManager:
     """
-    Tracks and manages individual broker positions.
+    Tracks individual broker-confirmed positions.
 
-    This class does not open trades and does not make independent
-    market predictions. The Master Live Market Controller supplies
-    management decisions.
+    Internal identity is account_id + position_id so that
+    identical broker tickets on different accounts cannot collide.
 
-    Broker execution and confirmation remain the controller's job.
+    This class:
+    - Does not open positions.
+    - Does not generate independent market predictions.
+    - Does not alter the original entry strategy.
+    - Does not execute broker operations.
+    - Only confirms internal changes after broker verification.
     """
 
     def __init__(self):
-        self.positions: Dict[str, PositionState] = {}
+        # Internal keys are (account_id, position_id).
+        self.positions: Dict[tuple, PositionState] = {}
 
     @staticmethod
     def _normalise_direction(direction):
-        direction = str(direction).upper()
+        direction = str(direction).strip().upper()
 
         if direction in ("BUY", "LONG"):
             return "BUY"
@@ -84,9 +118,60 @@ class PositionManager:
 
     @staticmethod
     def _optional_float(value):
-        if value is None:
-            return None
-        return float(value)
+        return _finite_number(
+            value,
+            "value",
+            allow_none=True
+        )
+
+    @staticmethod
+    def _key(account_id, position_id):
+        return (
+            _required_id(account_id, "account_id"),
+            _required_id(position_id, "position_id")
+        )
+
+    def _get(self, position_id, account_id=None):
+        """
+        Resolve a position.
+
+        Supplying account_id is preferred.
+        Legacy calls without account_id work only when the position
+        ID is unique across all tracked accounts.
+        """
+        position_id = _required_id(position_id, "position_id")
+
+        if account_id is not None:
+            key = self._key(account_id, position_id)
+            state = self.positions.get(key)
+
+            if state is None:
+                raise KeyError(
+                    f"Position {position_id} is not registered "
+                    f"for account {account_id}"
+                )
+
+            return state
+
+        matches = [
+            state
+            for (stored_account_id, stored_position_id), state
+            in self.positions.items()
+            if stored_position_id == position_id
+        ]
+
+        if not matches:
+            raise KeyError(
+                f"Position {position_id} is not registered"
+            )
+
+        if len(matches) > 1:
+            raise ValueError(
+                f"Position ID {position_id} exists on multiple accounts. "
+                "Supply account_id to identify the correct position."
+            )
+
+        return matches[0]
 
     def register_position(
         self,
@@ -102,83 +187,186 @@ class PositionManager:
         """
         Register a broker-confirmed position.
 
-        Re-registering an existing position updates its broker
-        details without resetting its recorded profit history.
+        Re-registering an existing position:
+        - Preserves its original entry price and direction.
+        - Preserves initial SL and TP.
+        - Preserves profit and favourable-price history.
+        - Refreshes broker-reported volume and current SL/TP.
+
+        A ticket cannot silently change account, symbol or direction.
         """
-        position_id = str(position_id)
-        account_id = str(account_id)
+        position_id = _required_id(position_id, "position_id")
+        account_id = _required_id(account_id, "account_id")
 
+        if symbol is None or not str(symbol).strip():
+            raise ValueError("symbol is required")
+
+        symbol = str(symbol).strip()
         direction = self._normalise_direction(direction)
-        entry_price = float(entry_price)
-        volume = float(volume)
 
-        if entry_price <= 0 or volume <= 0:
-            raise ValueError("Entry price and volume must be positive")
+        entry_price = _finite_number(
+            entry_price,
+            "entry_price"
+        )
 
-        existing = self.positions.get(position_id)
+        volume = _finite_number(volume, "volume")
+
+        stop_loss = self._optional_float(stop_loss)
+        take_profit = self._optional_float(take_profit)
+
+        if entry_price <= 0:
+            raise ValueError("Entry price must be positive")
+
+        if volume <= 0:
+            raise ValueError("Volume must be positive")
+
+        if stop_loss is not None and stop_loss <= 0:
+            raise ValueError("Stop loss must be positive")
+
+        if take_profit is not None and take_profit <= 0:
+            raise ValueError("Take profit must be positive")
+
+        key = self._key(account_id, position_id)
+        existing = self.positions.get(key)
 
         if existing:
-            if existing.account_id != account_id:
-                raise ValueError("Position account ownership mismatch")
+            if existing.symbol != symbol:
+                raise ValueError(
+                    "Position symbol identity mismatch"
+                )
+
+            if existing.direction != direction:
+                raise ValueError(
+                    "Position direction identity mismatch"
+                )
+
+            if not math.isclose(
+                existing.entry_price,
+                entry_price,
+                rel_tol=0.0,
+                abs_tol=1e-8
+            ):
+                raise ValueError(
+                    "Position entry price changed during reconciliation"
+                )
+
+            if existing.management_state == "CLOSED":
+                raise ValueError(
+                    "Cannot silently reactivate a position marked closed"
+                )
 
             existing.volume = volume
-            existing.current_stop_loss = self._optional_float(stop_loss)
-            existing.current_take_profit = self._optional_float(take_profit)
+            existing.current_stop_loss = stop_loss
+            existing.current_take_profit = take_profit
             existing.updated_at = utc_now()
+
             return existing
 
         state = PositionState(
             position_id=position_id,
             account_id=account_id,
-            symbol=str(symbol),
+            symbol=symbol,
             direction=direction,
             entry_price=entry_price,
             volume=volume,
-            initial_stop_loss=self._optional_float(stop_loss),
-            initial_take_profit=self._optional_float(take_profit),
-            current_stop_loss=self._optional_float(stop_loss),
-            current_take_profit=self._optional_float(take_profit),
+            initial_stop_loss=stop_loss,
+            initial_take_profit=take_profit,
+            current_stop_loss=stop_loss,
+            current_take_profit=take_profit,
             highest_favourable_price=entry_price,
             lowest_favourable_price=entry_price
         )
 
-        self.positions[position_id] = state
+        self.positions[key] = state
+
         return state
 
     def register_broker_position(self, account_id, position):
         """Register a position returned by the broker SDK."""
         position_id = get_position_value(
-            position, "id", "position_id", "ticket"
+            position,
+            "id",
+            "position_id",
+            "ticket"
         )
 
         if position_id is None:
-            raise ValueError("Broker position has no identifiable ID")
+            raise ValueError(
+                "Broker position has no identifiable ID"
+            )
 
-        symbol = get_position_value(position, "symbol", default="")
-        raw_type = get_position_value(
-            position, "type", "trade_type", "direction", default=""
+        symbol = get_position_value(
+            position,
+            "symbol",
+            default=""
         )
 
-        raw_type = str(raw_type).upper()
+        raw_type = get_position_value(
+            position,
+            "type",
+            "trade_type",
+            "direction",
+            default=""
+        )
 
-        if raw_type in ("0", "BUY", "LONG", "POSITION_TYPE_BUY"):
+        raw_type = str(raw_type).strip().upper()
+
+        if raw_type in (
+            "0",
+            "BUY",
+            "LONG",
+            "POSITION_TYPE_BUY"
+        ):
             direction = "BUY"
-        elif raw_type in ("1", "SELL", "SHORT", "POSITION_TYPE_SELL"):
+
+        elif raw_type in (
+            "1",
+            "SELL",
+            "SHORT",
+            "POSITION_TYPE_SELL"
+        ):
             direction = "SELL"
+
         else:
-            raise ValueError("Cannot determine broker position direction")
+            raise ValueError(
+                "Cannot determine broker position direction"
+            )
+
+        entry_price = get_position_value(
+            position,
+            "open_price",
+            "entry_price",
+            "price"
+        )
+
+        volume = get_position_value(
+            position,
+            "volume",
+            "lots"
+        )
+
+        if entry_price is None or volume is None:
+            raise ValueError(
+                "Broker position is missing entry price or volume"
+            )
 
         return self.register_position(
             position_id=position_id,
             account_id=account_id,
             symbol=symbol,
             direction=direction,
-            entry_price=get_position_value(
-                position, "open_price", "entry_price", "price"
+            entry_price=entry_price,
+            volume=volume,
+            stop_loss=get_position_value(
+                position,
+                "stop_loss",
+                "sl"
             ),
-            volume=get_position_value(position, "volume", "lots"),
-            stop_loss=get_position_value(position, "stop_loss", "sl"),
-            take_profit=get_position_value(position, "take_profit", "tp")
+            take_profit=get_position_value(
+                position,
+                "take_profit",
+                "tp"
+            )
         )
 
     def update_market_state(
@@ -187,13 +375,26 @@ class PositionManager:
         current_price,
         unrealised_profit,
         momentum_state=None,
-        reversal_state=None
+        reversal_state=None,
+        account_id=None
     ):
-        """Update the live market and profit information for one position."""
-        state = self._get(position_id)
+        """
+        Update live market and profit information.
 
-        current_price = float(current_price)
-        unrealised_profit = float(unrealised_profit)
+        This records observations only. It does not generate entries
+        or execute management operations.
+        """
+        state = self._get(position_id, account_id)
+
+        current_price = _finite_number(
+            current_price,
+            "current_price"
+        )
+
+        unrealised_profit = _finite_number(
+            unrealised_profit,
+            "unrealised_profit"
+        )
 
         if current_price <= 0:
             raise ValueError("Current price must be positive")
@@ -210,6 +411,7 @@ class PositionManager:
                 state.highest_favourable_price or current_price,
                 current_price
             )
+
         else:
             state.lowest_favourable_price = min(
                 state.lowest_favourable_price or current_price,
@@ -223,6 +425,7 @@ class PositionManager:
             state.reversal_state = str(reversal_state)
 
         state.updated_at = utc_now()
+
         return state
 
     def create_management_plan(
@@ -232,7 +435,8 @@ class PositionManager:
         new_take_profit=None,
         partial_close_volume=None,
         close_position=False,
-        reason=None
+        reason=None,
+        account_id=None
     ):
         """
         Validate a management proposal from the Master Controller.
@@ -241,17 +445,19 @@ class PositionManager:
         SELL stop losses may move downward, never upward.
 
         Take-profit changes are allowed in either direction.
-        The controller determines the appropriate target.
 
-        This method creates a plan; it does not execute broker actions.
+        This method creates a plan only. It does not execute it.
         """
-        state = self._get(position_id)
+        state = self._get(position_id, account_id)
+
+        if not isinstance(close_position, bool):
+            raise ValueError("close_position must be a boolean")
 
         plan = {
             "position_id": state.position_id,
             "account_id": state.account_id,
             "symbol": state.symbol,
-            "close_position": bool(close_position),
+            "close_position": close_position,
             "partial_close_volume": None,
             "stop_loss": None,
             "take_profit": None,
@@ -260,39 +466,62 @@ class PositionManager:
         }
 
         if close_position:
-            plan["reason"] = reason or "controller_close_decision"
+            plan["reason"] = (
+                reason or "controller_close_decision"
+            )
             return plan
 
         if new_stop_loss is not None:
-            proposed_sl = float(new_stop_loss)
+            proposed_sl = _finite_number(
+                new_stop_loss,
+                "new_stop_loss"
+            )
 
             if proposed_sl <= 0:
-                raise ValueError("Stop loss must be positive")
+                raise ValueError(
+                    "Stop loss must be positive"
+                )
 
             current_sl = state.current_stop_loss
 
             if current_sl is None:
                 plan["stop_loss"] = proposed_sl
 
-            elif state.direction == "BUY" and proposed_sl > current_sl:
+            elif (
+                state.direction == "BUY"
+                and proposed_sl > current_sl
+            ):
                 plan["stop_loss"] = proposed_sl
 
-            elif state.direction == "SELL" and proposed_sl < current_sl:
+            elif (
+                state.direction == "SELL"
+                and proposed_sl < current_sl
+            ):
                 plan["stop_loss"] = proposed_sl
 
         if new_take_profit is not None:
-            proposed_tp = float(new_take_profit)
+            proposed_tp = _finite_number(
+                new_take_profit,
+                "new_take_profit"
+            )
 
             if proposed_tp <= 0:
-                raise ValueError("Take profit must be positive")
+                raise ValueError(
+                    "Take profit must be positive"
+                )
 
             plan["take_profit"] = proposed_tp
 
         if partial_close_volume is not None:
-            partial_volume = float(partial_close_volume)
+            partial_volume = _finite_number(
+                partial_close_volume,
+                "partial_close_volume"
+            )
 
             if partial_volume <= 0:
-                raise ValueError("Partial close volume must be positive")
+                raise ValueError(
+                    "Partial close volume must be positive"
+                )
 
             if partial_volume >= state.volume:
                 raise ValueError(
@@ -302,6 +531,7 @@ class PositionManager:
             plan["partial_close_volume"] = partial_volume
 
         plan["reason"] = reason or "controller_management"
+
         return plan
 
     def confirm_broker_update(
@@ -310,33 +540,67 @@ class PositionManager:
         stop_loss=None,
         take_profit=None,
         remaining_volume=None,
-        partial_close=False
+        partial_close=False,
+        account_id=None
     ):
         """
         Update internal state only after broker state confirms the change.
+
+        A partial close must leave a positive, smaller remaining volume.
         """
-        state = self._get(position_id)
+        state = self._get(position_id, account_id)
 
-        if stop_loss is not None:
-            state.current_stop_loss = float(stop_loss)
+        if not isinstance(partial_close, bool):
+            raise ValueError("partial_close must be a boolean")
 
-        if take_profit is not None:
-            state.current_take_profit = float(take_profit)
+        validated_sl = self._optional_float(stop_loss)
+        validated_tp = self._optional_float(take_profit)
+        validated_volume = self._optional_float(remaining_volume)
 
-        if remaining_volume is not None:
-            state.volume = float(remaining_volume)
+        if validated_sl is not None and validated_sl <= 0:
+            raise ValueError("Confirmed stop loss must be positive")
+
+        if validated_tp is not None and validated_tp <= 0:
+            raise ValueError("Confirmed take profit must be positive")
+
+        if validated_volume is not None:
+            if validated_volume <= 0:
+                raise ValueError(
+                    "Remaining volume must be positive"
+                )
+
+            if partial_close and validated_volume >= state.volume:
+                raise ValueError(
+                    "Confirmed partial close did not reduce volume"
+                )
+
+        if validated_sl is not None:
+            state.current_stop_loss = validated_sl
+
+        if validated_tp is not None:
+            state.current_take_profit = validated_tp
+
+        if validated_volume is not None:
+            state.volume = validated_volume
+
+        now = utc_now()
 
         if partial_close:
-            state.last_partial_close_at = utc_now()
+            state.last_partial_close_at = now
 
-        state.last_modified_at = utc_now()
-        state.updated_at = utc_now()
+        state.last_modified_at = now
+        state.updated_at = now
 
         return state
 
-    def mark_closed(self, position_id, exit_reason):
-        """Mark a position closed after broker confirmation."""
-        state = self._get(position_id)
+    def mark_closed(
+        self,
+        position_id,
+        exit_reason,
+        account_id=None
+    ):
+        """Mark a position closed only after broker confirmation."""
+        state = self._get(position_id, account_id)
 
         state.management_state = "CLOSED"
         state.exit_reason = str(exit_reason)
@@ -344,48 +608,41 @@ class PositionManager:
 
         return state
 
-    def remove_closed_position(self, position_id):
-        """Remove a position only after closure has been verified."""
-        position_id = str(position_id)
-        state = self.positions.get(position_id)
-
-        if state is None:
-            return False
+    def remove_closed_position(
+        self,
+        position_id,
+        account_id=None
+    ):
+        """Remove a position only after verified closure."""
+        state = self._get(position_id, account_id)
 
         if state.management_state != "CLOSED":
-            raise ValueError("Cannot remove an unconfirmed open position")
+            raise ValueError(
+                "Cannot remove an unconfirmed open position"
+            )
 
-        del self.positions[position_id]
+        del self.positions[
+            (state.account_id, state.position_id)
+        ]
+
         return True
 
-    def get_position(self, position_id):
-        return self._get(position_id)
+    def get_position(self, position_id, account_id=None):
+        return self._get(position_id, account_id)
 
     def get_account_positions(self, account_id):
-        account_id = str(account_id)
+        account_id = _required_id(account_id, "account_id")
 
         return {
-            position_id: state
-            for position_id, state in self.positions.items()
-            if state.account_id == account_id
+            state.position_id: state
+            for (stored_account_id, _), state in self.positions.items()
+            if stored_account_id == account_id
             and state.management_state != "CLOSED"
         }
 
     def get_all_active_positions(self):
         return {
-            position_id: state
-            for position_id, state in self.positions.items()
+            (state.account_id, state.position_id): state
+            for state in self.positions.values()
             if state.management_state != "CLOSED"
         }
-
-    def _get(self, position_id):
-        position_id = str(position_id)
-
-        state = self.positions.get(position_id)
-
-        if state is None:
-            raise KeyError(
-                f"Position {position_id} is not registered"
-            )
-
-        return state
