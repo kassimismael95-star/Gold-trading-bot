@@ -1,11 +1,62 @@
 
-def calculate_video_dynamic_burst(equity, balance, confidence_score):
+"""
+GOLD SCALPER AI
+Dynamic burst and additional-position lot calculator.
+
+Preserves the original engine's:
+- Equity/balance capital selection.
+- Confidence-based burst position limits.
+- Basket profit targets.
+- Additional-position lot tiers.
+- Progressive $0.01 lot increments.
+
+This module calculates requested lot sizes and position limits.
+Broker volume validation belongs to the execution layer.
+"""
+
+import math
+
+
+def _number(value, name):
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be numeric")
+
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"{name} must be a valid number")
+
+    if not math.isfinite(result):
+        raise ValueError(f"{name} must be finite")
+
+    return result
+
+
+def _capital(equity, balance):
+    equity = _number(equity, "equity")
+    balance = _number(balance, "balance")
+
+    if equity < 0 or balance < 0:
+        raise ValueError("equity and balance cannot be negative")
+
+    return max(equity, balance)
+
+
+def calculate_video_dynamic_burst(
+    equity,
+    balance,
+    confidence_score,
+):
     """
-    Calculate the initial lot size, maximum basket positions,
-    and basket profit target using the original engine tiers.
+    Calculate:
+    - Initial lot size.
+    - Maximum basket positions.
+    - Basket profit target.
+
+    Original capital and confidence thresholds are preserved.
     """
-    capital = max(float(equity), float(balance))
-    abs_conf = abs(float(confidence_score))
+    capital = _capital(equity, balance)
+    abs_conf = abs(_number(confidence_score, "confidence_score"))
 
     if capital < 4:
         return 0.01, 2 if abs_conf >= 7 else 1, 0.35
@@ -43,22 +94,35 @@ def calculate_video_dynamic_burst(equity, balance, confidence_score):
     elif capital < 25000:
         return 2.00, 18, 600.00
 
-    else:
-        return 4.00, 18, 1500.00
+    return 4.00, 18, 1500.00
 
 
 def calculate_added_position_lot(
     equity,
     balance,
     confidence_score,
-    position_number
+    position_number,
 ):
     """
-    Calculate the lot size for an additional position
-    using the original engine's capital and confidence tiers.
+    Calculate the requested lot for an additional position.
+
+    Position numbering is 1-based:
+    position 1 = first position,
+    position 2 = second position, etc.
     """
-    capital = max(float(equity), float(balance))
-    abs_conf = abs(float(confidence_score))
+    capital = _capital(equity, balance)
+    abs_conf = abs(_number(confidence_score, "confidence_score"))
+
+    if isinstance(position_number, bool):
+        raise ValueError("position_number must be an integer")
+
+    try:
+        number = int(position_number)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("position_number must be an integer")
+
+    if number != position_number or number < 1:
+        raise ValueError("position_number must be a positive integer")
 
     if capital < 10:
         lot = 0.01
@@ -97,6 +161,6 @@ def calculate_added_position_lot(
         lot = 4.00 if abs_conf >= 6 else 2.00
 
     if capital >= 25:
-        lot += ((int(position_number) - 1) // 2) * 0.01
+        lot += ((number - 1) // 2) * 0.01
 
     return round(lot, 2)
