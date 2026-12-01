@@ -4,16 +4,8 @@
 
 // ============================================================
 // GOLD SCALPER AI - BROKER POSITION TRACKER
-// ============================================================
-// MT5 broker state is authoritative.
-// This class never opens, modifies or closes trades.
-//
-// Responsibilities:
-// - Identify EA-owned broker positions.
-// - Track positions independently by stable identifier.
-// - Capture validated broker-confirmed snapshots.
-// - Provide reliable data to post-entry intelligence.
-// - Never manufacture missing broker values.
+// Broker state is authoritative.
+// This module never opens, modifies or closes trades.
 // ============================================================
 
 struct SManagedPositionSnapshot
@@ -36,11 +28,7 @@ struct SManagedPositionSnapshot
    double takeProfit;
 
    double currentVolume;
-
-   // Includes floating profit and swap.
    double floatingProfit;
-
-   // Kept separately for reporting and reconciliation.
    double swap;
 
    bool valid;
@@ -52,23 +40,21 @@ private:
 
    bool ValidNumber(double value)
    {
-      return MathIsValidNumber(value);
+      return (
+         MathIsValidNumber(value) &&
+         value < DBL_MAX &&
+         value > -DBL_MAX
+      );
    }
 
    bool ValidPositive(double value)
    {
-      return (
-         ValidNumber(value) &&
-         value > 0.0
-      );
+      return ValidNumber(value) && value > 0.0;
    }
 
    bool ValidNonNegative(double value)
    {
-      return (
-         ValidNumber(value) &&
-         value >= 0.0
-      );
+      return ValidNumber(value) && value >= 0.0;
    }
 
    bool ValidDirection(ENUM_POSITION_TYPE direction)
@@ -79,7 +65,6 @@ private:
       );
    }
 
-   // Always reselect the ticket before reading broker properties.
    bool Matches(
       ulong ticket,
       string symbol,
@@ -131,7 +116,6 @@ private:
 
 public:
 
-   // Count broker-confirmed positions.
    int Count(string symbol, long magic)
    {
       if(symbol == "")
@@ -143,17 +127,13 @@ public:
       {
          ulong ticket = PositionGetTicket(i);
 
-         if(ticket == 0)
-            continue;
-
-         if(Matches(ticket, symbol, magic))
+         if(ticket != 0 && Matches(ticket,symbol,magic))
             count++;
       }
 
       return count;
    }
 
-   // Retrieve a managed ticket by index.
    ulong TicketAt(
       string symbol,
       long magic,
@@ -169,10 +149,7 @@ public:
       {
          ulong ticket = PositionGetTicket(i);
 
-         if(ticket == 0)
-            continue;
-
-         if(!Matches(ticket, symbol, magic))
+         if(ticket == 0 || !Matches(ticket,symbol,magic))
             continue;
 
          if(currentIndex == requestedIndex)
@@ -184,29 +161,23 @@ public:
       return 0;
    }
 
-   // Verify EA ownership.
    bool IsManagedPosition(
       ulong ticket,
       string symbol,
       long magic
    )
    {
-      return Matches(ticket, symbol, magic);
+      return Matches(ticket,symbol,magic);
    }
 
-   // Read stable broker position identifier.
    ulong Identifier(ulong ticket)
    {
       if(ticket == 0 || !PositionSelectByTicket(ticket))
          return 0;
 
-      ulong identifier =
-         (ulong)PositionGetInteger(POSITION_IDENTIFIER);
-
-      return identifier;
+      return (ulong)PositionGetInteger(POSITION_IDENTIFIER);
    }
 
-   // Find a position using its stable identifier.
    ulong FindTicketByIdentifier(
       ulong identifier,
       string symbol,
@@ -220,10 +191,7 @@ public:
       {
          ulong ticket = PositionGetTicket(i);
 
-         if(ticket == 0)
-            continue;
-
-         if(!Matches(ticket, symbol, magic))
+         if(ticket == 0 || !Matches(ticket,symbol,magic))
             continue;
 
          ulong currentIdentifier =
@@ -236,125 +204,99 @@ public:
       return 0;
    }
 
-   // Read current position volume.
    double Volume(
       ulong ticket,
       string symbol,
       long magic
    )
    {
-      if(!Matches(ticket, symbol, magic))
+      if(!Matches(ticket,symbol,magic))
          return 0.0;
 
-      double volume =
-         PositionGetDouble(POSITION_VOLUME);
+      double volume = PositionGetDouble(POSITION_VOLUME);
 
-      if(!ValidPositive(volume))
-         return 0.0;
-
-      return volume;
+      return ValidPositive(volume) ? volume : 0.0;
    }
 
-   // Floating profit including swap.
    double FloatingProfit(
       ulong ticket,
       string symbol,
       long magic
    )
    {
-      if(!Matches(ticket, symbol, magic))
+      if(!Matches(ticket,symbol,magic))
          return 0.0;
 
-      double profit =
-         PositionGetDouble(POSITION_PROFIT);
-
-      double swap =
-         PositionGetDouble(POSITION_SWAP);
+      double profit = PositionGetDouble(POSITION_PROFIT);
+      double swap = PositionGetDouble(POSITION_SWAP);
 
       if(!ValidNumber(profit) || !ValidNumber(swap))
          return 0.0;
 
-      return profit + swap;
+      double result = profit + swap;
+
+      return ValidNumber(result) ? result : 0.0;
    }
 
-   // Read direction.
    ENUM_POSITION_TYPE Direction(
       ulong ticket,
       string symbol,
       long magic
    )
    {
-      if(!Matches(ticket, symbol, magic))
+      if(!Matches(ticket,symbol,magic))
          return (ENUM_POSITION_TYPE)-1;
 
       ENUM_POSITION_TYPE direction =
-         (ENUM_POSITION_TYPE)
-         PositionGetInteger(POSITION_TYPE);
+         (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
 
-      if(!ValidDirection(direction))
-         return (ENUM_POSITION_TYPE)-1;
-
-      return direction;
+      return ValidDirection(direction)
+         ? direction
+         : (ENUM_POSITION_TYPE)-1;
    }
 
-   // Read entry price.
    double OpenPrice(
       ulong ticket,
       string symbol,
       long magic
    )
    {
-      if(!Matches(ticket, symbol, magic))
+      if(!Matches(ticket,symbol,magic))
          return 0.0;
 
-      double price =
-         PositionGetDouble(POSITION_PRICE_OPEN);
+      double value = PositionGetDouble(POSITION_PRICE_OPEN);
 
-      if(!ValidPositive(price))
-         return 0.0;
-
-      return price;
+      return ValidPositive(value) ? value : 0.0;
    }
 
-   // Read stop-loss.
    double StopLoss(
       ulong ticket,
       string symbol,
       long magic
    )
    {
-      if(!Matches(ticket, symbol, magic))
+      if(!Matches(ticket,symbol,magic))
          return 0.0;
 
-      double value =
-         PositionGetDouble(POSITION_SL);
+      double value = PositionGetDouble(POSITION_SL);
 
-      if(!ValidNonNegative(value))
-         return 0.0;
-
-      return value;
+      return ValidNonNegative(value) ? value : 0.0;
    }
 
-   // Read take-profit.
    double TakeProfit(
       ulong ticket,
       string symbol,
       long magic
    )
    {
-      if(!Matches(ticket, symbol, magic))
+      if(!Matches(ticket,symbol,magic))
          return 0.0;
 
-      double value =
-         PositionGetDouble(POSITION_TP);
+      double value = PositionGetDouble(POSITION_TP);
 
-      if(!ValidNonNegative(value))
-         return 0.0;
-
-      return value;
+      return ValidNonNegative(value) ? value : 0.0;
    }
 
-   // Capture a complete broker-confirmed snapshot.
    bool ReadSnapshot(
       ulong ticket,
       string symbol,
@@ -364,15 +306,13 @@ public:
    {
       ResetSnapshot(snapshot);
 
-      if(!Matches(ticket, symbol, magic))
+      if(!Matches(ticket,symbol,magic))
          return false;
 
       snapshot.ticket = ticket;
 
       snapshot.identifier =
-         (ulong)PositionGetInteger(
-            POSITION_IDENTIFIER
-         );
+         (ulong)PositionGetInteger(POSITION_IDENTIFIER);
 
       snapshot.symbol =
          PositionGetString(POSITION_SYMBOL);
@@ -387,8 +327,7 @@ public:
          PositionGetInteger(POSITION_TIME);
 
       snapshot.direction =
-         (ENUM_POSITION_TYPE)
-         PositionGetInteger(POSITION_TYPE);
+         (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
 
       snapshot.openPrice =
          PositionGetDouble(POSITION_PRICE_OPEN);
@@ -408,20 +347,33 @@ public:
       double profit =
          PositionGetDouble(POSITION_PROFIT);
 
-      if(!ValidNumber(profit) ||
-         !ValidNumber(snapshot.swap))
+      if(!ValidNumber(profit) || !ValidNumber(snapshot.swap))
       {
          ResetSnapshot(snapshot);
          return false;
       }
 
-      snapshot.floatingProfit =
-         profit + snapshot.swap;
+      snapshot.floatingProfit = profit + snapshot.swap;
 
-      // A missing or invalid tick means no valid snapshot.
+      if(!ValidNumber(snapshot.floatingProfit))
+      {
+         ResetSnapshot(snapshot);
+         return false;
+      }
+
       MqlTick tick;
 
-      if(!SymbolInfoTick(symbol, tick))
+      if(!SymbolInfoTick(symbol,tick))
+      {
+         ResetSnapshot(snapshot);
+         return false;
+      }
+
+      if(
+         !ValidPositive(tick.bid) ||
+         !ValidPositive(tick.ask) ||
+         tick.ask < tick.bid
+      )
       {
          ResetSnapshot(snapshot);
          return false;
@@ -437,8 +389,6 @@ public:
          return false;
       }
 
-      // Validate broker-confirmed position data.
-      // SL or TP may legitimately be zero; do not invent them.
       if(
          snapshot.identifier == 0 ||
          snapshot.symbol != symbol ||
@@ -449,9 +399,26 @@ public:
          !ValidPositive(snapshot.currentVolume) ||
          !ValidPositive(snapshot.currentPrice) ||
          !ValidNonNegative(snapshot.stopLoss) ||
-         !ValidNonNegative(snapshot.takeProfit) ||
-         !ValidNumber(snapshot.floatingProfit)
+         !ValidNonNegative(snapshot.takeProfit)
       )
+      {
+         ResetSnapshot(snapshot);
+         return false;
+      }
+
+      // Reconfirm the ticket and identity after reading data.
+      // This prevents returning a snapshot for a position that
+      // disappeared or changed during the read.
+      if(!Matches(ticket,symbol,magic))
+      {
+         ResetSnapshot(snapshot);
+         return false;
+      }
+
+      ulong confirmedIdentifier =
+         (ulong)PositionGetInteger(POSITION_IDENTIFIER);
+
+      if(confirmedIdentifier != snapshot.identifier)
       {
          ResetSnapshot(snapshot);
          return false;
