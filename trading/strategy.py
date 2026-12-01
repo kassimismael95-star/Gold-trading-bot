@@ -1,22 +1,30 @@
 
 from collections import deque
 from datetime import datetime, timezone
+import math
 
 
 class MicroMomentumTracker:
     """
     Original Gold Scalper AI micro-momentum tracker.
 
-    This tracker preserves the original entry-engine interface:
+    Preserves the original entry-engine interface:
         tracker = MicroMomentumTracker(capacity=20)
         tracker.record_tick(price)
         movement = tracker.recent_movement()
         direction, confidence = tracker.evaluate()
 
-    It does not independently open trades or impose entry filters.
+    The original momentum scoring, thresholds, direction selection,
+    and recent-movement calculations are intentionally unchanged.
+
+    This tracker does not independently open trades or impose
+    additional entry filters.
     """
 
     def __init__(self, capacity=20):
+        if isinstance(capacity, bool) or not isinstance(capacity, int):
+            raise TypeError("capacity must be an integer")
+
         if capacity < 3:
             raise ValueError("capacity must be at least 3")
 
@@ -29,8 +37,15 @@ class MicroMomentumTracker:
         Record the latest market price.
 
         A new candle reference is established when the UTC minute changes.
+        Invalid or non-finite prices are rejected.
         """
-        price = float(price)
+        try:
+            price = float(price)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("price must be a valid number") from exc
+
+        if not math.isfinite(price):
+            raise ValueError("price must be finite")
 
         current_minute = datetime.now(timezone.utc).replace(
             second=0,
@@ -51,7 +66,13 @@ class MicroMomentumTracker:
         Original momentum scoring.
 
         Returns:
-            (direction, confidence_score)
+            tuple: (direction, confidence_score)
+
+        The original score is signed:
+            Positive or zero = BUY
+            Negative = SELL
+
+        The original score range is preserved.
         """
         if len(self.ticks) < 3:
             return "BUY", 6
