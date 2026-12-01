@@ -1,7 +1,9 @@
 
 import json
+import math
 import sqlite3
 import threading
+
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -10,22 +12,59 @@ def utc_now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def _required_id(value, name):
+    if value is None:
+        raise ValueError(f"{name} is required")
+
+    result = str(value).strip()
+
+    if not result or result.lower() == "none":
+        raise ValueError(f"{name} is required")
+
+    return result
+
+
+def _finite_number(value, name, allow_none=False):
+    if value is None and allow_none:
+        return None
+
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"{name} must be a valid number")
+
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be finite")
+
+    return number
+
+
 class TradingLearningEngine:
     """
     Observation-only trading learning engine.
 
-    Records completed trades and management outcomes.
-    Produces performance statistics for later evaluation.
+    Records:
+    - Completed trade outcomes.
+    - Broker-confirmed management events.
+    - Historical performance statistics.
+    - Learning observations for later human review.
 
-    It cannot:
+    This engine cannot:
     - Rewrite trading strategy code.
+    - Change original signal calculations.
     - Change lot sizing.
     - Increase trading risk.
     - Modify live broker positions.
+    - Block, approve, delay or reject entries.
     - Override the original entry engine.
+
+    Learning records are informational only.
     """
 
     def __init__(self, database_path="data/trading_learning.db"):
+        if not database_path:
+            raise ValueError("database_path is required")
+
         self.database_path = str(database_path)
         self.lock = threading.RLock()
 
@@ -34,9 +73,9 @@ class TradingLearningEngine:
             exist_ok=True
         )
 
-        self._initialise_database()
-
         self.learning_mode = "OBSERVATION_ONLY"
+
+        self._initialise_database()
 
     def _connect(self):
         connection = sqlite3.connect(
@@ -121,7 +160,21 @@ class TradingLearningEngine:
                     ON management_events(position_id)
                 """)
 
+                connection.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_events_account
+                    ON management_events(account_id)
+                """)
+
+                connection.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_observations_account
+                    ON learning_observations(account_id)
+                """)
+
                 connection.commit()
+
+            except Exception:
+                connection.rollback()
+                raise
 
             finally:
                 connection.close()
@@ -131,7 +184,16 @@ class TradingLearningEngine:
         return json.dumps(
             value if value is not None else {},
             default=str,
-            separators=(",", ":")
+            separators=(",", ":"),
+            allow_nan=False
+        )
+
+    @staticmethod
+    def _optional_number(value, name):
+        return _finite_number(
+            value,
+            name,
+            allow_none=True
         )
 
     def record_trade_outcome(
@@ -156,25 +218,69 @@ class TradingLearningEngine:
         Store a completed position outcome.
 
         Repeated reports for the same account and position update
-        the existing record instead of duplicating it.
-        """
-        account_id = str(account_id)
-        position_id = str(position_id)
+        the existing outcome instead of creating duplicate trades.
 
-        if not account_id or not position_id:
-            raise ValueError("Account ID and position ID are required")
+        The broker remains the source of truth for trade completion.
+        """
+        account_id = _required_id(account_id, "account_id")
+        position_id = _required_id(position_id, "position_id")
+
+        if symbol is None or not str(symbol).strip():
+            raise ValueError("symbol is required")
+
+        direction = str(direction).strip().upper()
+
+        if direction not in {"BUY", "SELL"}:
+            raise ValueError("direction must be BUY or SELL")
+
+        entry_price = _finite_number(
+            entry_price,
+            "entry_price"
+        )
+
+        exit_price = _finite_number(
+            exit_price,
+            "exit_price"
+        )
+
+        volume = _finite_number(volume, "volume")
+
+        realised_profit = _finite_number(
+            realised_profit,
+            "realised_profit"
+        )
+
+        if entry_price <= 0:
+            raise ValueError("entry_price must be positive")
+
+        if exit_price <= 0:
+            raise ValueError("exit_price must be positive")
+
+        if volume <= 0:
+            raise ValueError("volume must be positive")
+
+        entry_confidence = self._optional_number(
+            entry_confidence,
+            "entry_confidence"
+        )
+
+        if entry_confidence is not None:
+            if not 0 <= entry_confidence <= 100:
+                raise ValueError(
+                    "entry_confidence must be between 0 and 100"
+                )
 
         closed_at = closed_at or utc_now()
 
         values = (
             account_id,
             position_id,
-            str(symbol),
-            str(direction),
-            float(entry_price),
-            float(exit_price),
-            float(volume),
-            float(realised_profit),
+            str(symbol).strip(),
+            direction,
+            entry_price,
+            exit_price,
+            volume,
+            realised_profit,
             entry_confidence,
             momentum_state,
             reversal_state,
@@ -223,6 +329,10 @@ class TradingLearningEngine:
 
                 connection.commit()
 
+            except Exception:
+                connection.rollback()
+                raise
+
             finally:
                 connection.close()
 
@@ -249,7 +359,37 @@ class TradingLearningEngine:
     ):
         """
         Record an actual or broker-confirmed management event.
+
+        This method only records the event.
+        It does not execute or approve broker operations.
         """
+        account_id = _required_id(account_id, "account_id")
+        position_id = _required_id(position_id, "position_id")
+
+        if event_type is None or not str(event_type).strip():
+            raise ValueError("event_type is required")
+
+        numeric_values = {
+            "previous_stop_loss": previous_stop_loss,
+            "new_stop_loss": new_stop_loss,
+            "previous_take_profit": previous_take_profit,
+            "new_take_profit": new_take_profit,
+            "volume_before": volume_before,
+            "volume_after": volume_after,
+            "realised_profit": realised_profit
+        }
+
+        validated = {
+            name: self._optional_number(value, name)
+            for name, value in numeric_values.items()
+        }
+
+        for name in ("volume_before", "volume_after"):
+            value = validated[name]
+
+            if value is not None and value < 0:
+                raise ValueError(f"{name} cannot be negative")
+
         with self.lock:
             connection = self._connect()
 
@@ -272,17 +412,17 @@ class TradingLearningEngine:
                     )
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
-                    str(account_id),
-                    str(position_id),
-                    str(event_type),
+                    account_id,
+                    position_id,
+                    str(event_type).strip(),
                     event_reason,
-                    previous_stop_loss,
-                    new_stop_loss,
-                    previous_take_profit,
-                    new_take_profit,
-                    volume_before,
-                    volume_after,
-                    realised_profit,
+                    validated["previous_stop_loss"],
+                    validated["new_stop_loss"],
+                    validated["previous_take_profit"],
+                    validated["new_take_profit"],
+                    validated["volume_before"],
+                    validated["volume_after"],
+                    validated["realised_profit"],
                     self._json(market_context),
                     utc_now()
                 ))
@@ -290,6 +430,10 @@ class TradingLearningEngine:
                 connection.commit()
 
                 event_id = cursor.lastrowid
+
+            except Exception:
+                connection.rollback()
+                raise
 
             finally:
                 connection.close()
@@ -302,7 +446,12 @@ class TradingLearningEngine:
     def get_account_performance(self, account_id):
         """
         Calculate realised trading performance for one account.
+
+        Break-even trades remain included in total trades but are
+        not counted as wins or losses.
         """
+        account_id = _required_id(account_id, "account_id")
+
         with self.lock:
             connection = self._connect()
 
@@ -310,21 +459,25 @@ class TradingLearningEngine:
                 rows = connection.execute("""
                     SELECT
                         COUNT(*) AS total_trades,
+
                         SUM(CASE
                             WHEN realised_profit > 0 THEN 1
                             ELSE 0
                         END) AS winning_trades,
+
                         SUM(CASE
                             WHEN realised_profit < 0 THEN 1
                             ELSE 0
                         END) AS losing_trades,
+
                         SUM(realised_profit) AS total_realised_profit,
                         AVG(realised_profit) AS average_profit,
                         MAX(realised_profit) AS best_trade,
                         MIN(realised_profit) AS worst_trade
+
                     FROM trade_outcomes
                     WHERE account_id = ?
-                """, (str(account_id),)).fetchone()
+                """, (account_id,)).fetchone()
 
             finally:
                 connection.close()
@@ -334,10 +487,11 @@ class TradingLearningEngine:
         losses = rows["losing_trades"] or 0
 
         return {
-            "account_id": str(account_id),
+            "account_id": account_id,
             "total_trades": total,
             "winning_trades": wins,
             "losing_trades": losses,
+            "break_even_trades": total - wins - losses,
             "win_rate": (
                 wins / total
                 if total else None
@@ -355,6 +509,8 @@ class TradingLearningEngine:
         """
         Compare realised outcomes by traded symbol.
         """
+        account_id = _required_id(account_id, "account_id")
+
         with self.lock:
             connection = self._connect()
 
@@ -363,17 +519,20 @@ class TradingLearningEngine:
                     SELECT
                         symbol,
                         COUNT(*) AS total_trades,
+
                         SUM(CASE
                             WHEN realised_profit > 0 THEN 1
                             ELSE 0
                         END) AS winning_trades,
+
                         SUM(realised_profit) AS total_profit,
                         AVG(realised_profit) AS average_profit
+
                     FROM trade_outcomes
                     WHERE account_id = ?
                     GROUP BY symbol
                     ORDER BY total_profit DESC
-                """, (str(account_id),)).fetchall()
+                """, (account_id,)).fetchall()
 
             finally:
                 connection.close()
@@ -397,10 +556,32 @@ class TradingLearningEngine:
         sample_size
     ):
         """
-        Save a learning observation for review.
+        Save an observation for later review.
 
         An observation is not an approved trading-rule change.
         """
+        account_id = _required_id(account_id, "account_id")
+
+        if observation_type is None or not str(
+            observation_type
+        ).strip():
+            raise ValueError("observation_type is required")
+
+        if isinstance(sample_size, bool):
+            raise ValueError("sample_size must be a non-negative integer")
+
+        try:
+            sample_size = int(sample_size)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(
+                "sample_size must be a non-negative integer"
+            )
+
+        if sample_size < 0:
+            raise ValueError("sample_size cannot be negative")
+
+        observation_json = self._json(observation)
+
         with self.lock:
             connection = self._connect()
 
@@ -415,16 +596,20 @@ class TradingLearningEngine:
                     )
                     VALUES (?, ?, ?, ?, ?)
                 """, (
-                    str(account_id),
-                    str(observation_type),
-                    self._json(observation),
-                    int(sample_size),
+                    account_id,
+                    str(observation_type).strip(),
+                    observation_json,
+                    sample_size,
                     utc_now()
                 ))
 
                 connection.commit()
 
                 observation_id = cursor.lastrowid
+
+            except Exception:
+                connection.rollback()
+                raise
 
             finally:
                 connection.close()
@@ -436,6 +621,8 @@ class TradingLearningEngine:
         }
 
     def get_learning_observations(self, account_id):
+        account_id = _required_id(account_id, "account_id")
+
         with self.lock:
             connection = self._connect()
 
@@ -445,7 +632,7 @@ class TradingLearningEngine:
                     FROM learning_observations
                     WHERE account_id = ?
                     ORDER BY id DESC
-                """, (str(account_id),)).fetchall()
+                """, (account_id,)).fetchall()
 
             finally:
                 connection.close()
@@ -470,7 +657,17 @@ class TradingLearningEngine:
         """
         Retrieve recent completed trades for analysis.
         """
-        limit = max(1, min(int(limit), 1000))
+        account_id = _required_id(account_id, "account_id")
+
+        if isinstance(limit, bool):
+            raise ValueError("limit must be an integer")
+
+        try:
+            limit = int(limit)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError("limit must be an integer")
+
+        limit = max(1, min(limit, 1000))
 
         with self.lock:
             connection = self._connect()
@@ -482,7 +679,7 @@ class TradingLearningEngine:
                     WHERE account_id = ?
                     ORDER BY id DESC
                     LIMIT ?
-                """, (str(account_id), limit)).fetchall()
+                """, (account_id, limit)).fetchall()
 
             finally:
                 connection.close()
@@ -508,5 +705,7 @@ class TradingLearningEngine:
             "learning_mode": self.learning_mode,
             "automatic_strategy_changes": False,
             "automatic_risk_increases": False,
+            "automatic_entry_changes": False,
+            "live_position_modification": False,
             "database": self.database_path
         }
