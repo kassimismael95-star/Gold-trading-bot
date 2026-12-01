@@ -1,4 +1,6 @@
 
+import math
+
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
@@ -17,8 +19,8 @@ class PositionAssessment:
     """
     Live assessment for one broker position.
 
-    All prices and profit values must relate to this individual
-    position, not another position or another trading account.
+    All values must belong to the same individual position
+    and account.
     """
 
     position_id: str
@@ -44,57 +46,200 @@ class PositionAssessment:
     confidence: Optional[float] = None
     explanation: Optional[str] = None
 
+    # Optional so existing callers remain compatible.
+    position_volume: Optional[float] = None
+
 
 class PositionPolicy:
     """
-    Converts assessed live market conditions into position actions.
+    Converts an assessment into a management proposal.
+
+    Compatible with:
+    - PositionAssessment objects.
+    - Position metrics dictionaries supplied by MarketIntelligence.
 
     It does not:
-    - Generate new BUY or SELL entries.
-    - Change the original entry engine.
-    - Invent stop-loss or take-profit distances.
-    - Increase risk by moving an SL backwards.
-    - Close every position just because one position reverses.
+    - Generate BUY or SELL entries.
+    - Change original entry calculations.
+    - Invent SL/TP distances or profit thresholds.
+    - Move a stop loss backwards.
+    - Close unrelated positions or account baskets.
+    - Execute broker operations.
+
+    The returned dictionary uses the field names accepted by
+    MarketIntelligence.evaluate_position().
     """
 
-    def evaluate(self, assessment: PositionAssessment) -> Dict[str, Any]:
+    @staticmethod
+    def _number(value, name, allow_none=False):
+        if value is None and allow_none:
+            return None
+
+        try:
+            result = float(value)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(f"{name} must be a valid number")
+
+        if not math.isfinite(result):
+            raise ValueError(f"{name} must be finite")
+
+        return result
+
+    @staticmethod
+    def _normalise_direction(direction):
+        direction = str(direction).strip().upper()
+
+        if direction not in ("BUY", "SELL"):
+            raise ValueError("direction must be BUY or SELL")
+
+        return direction
+
+    @staticmethod
+    def _normalise_momentum(momentum):
+        momentum = str(momentum).strip().lower()
+
+        if momentum not in VALID_MOMENTUM_STATES:
+            raise ValueError("Invalid momentum state")
+
+        return momentum
+
+    @staticmethod
+    def _normalise_reversal(value):
+        if not isinstance(value, bool):
+            raise ValueError("reversal_confirmed must be a boolean")
+
+        return value
+
+    @classmethod
+    def _from_metrics(cls, metrics):
+        """
+        Convert MarketIntelligence position metrics into an assessment.
+
+        The conversion does not invent a reversal confirmation.
+        Only an explicit confirmation or a confirmed reversal state
+        is treated as a confirmed reversal.
+        """
+        if not isinstance(metrics, dict):
+            raise TypeError(
+                "Position metrics must be a dictionary"
+            )
+
+        reversal_state = str(
+            metrics.get("reversal_state", "unknown")
+        ).strip().lower()
+
+        explicit_confirmation = metrics.get(
+            "reversal_confirmed",
+            False
+        )
+
+        if not isinstance(explicit_confirmation, bool):
+            raise ValueError(
+                "reversal_confirmed must be a boolean"
+            )
+
+        confirmed = (
+            explicit_confirmation
+            or reversal_state in {
+                "confirmed",
+                "confirmed_reversal",
+                "reversal_confirmed"
+            }
+        )
+
+        return PositionAssessment(
+            position_id=str(metrics.get("position_id", "")),
+            direction=metrics.get("direction", ""),
+            current_price=metrics.get("current_price"),
+            entry_price=metrics.get("entry_price"),
+            current_stop_loss=metrics.get("current_stop_loss"),
+            current_take_profit=metrics.get("current_take_profit"),
+            floating_profit=metrics.get(
+                "current_unrealised_profit",
+                0.0
+            ),
+            maximum_floating_profit=metrics.get(
+                "maximum_unrealised_profit",
+                0.0
+            ),
+            momentum_state=metrics.get(
+                "momentum_state",
+                "unknown"
+            ),
+            reversal_confirmed=confirmed,
+            proposed_stop_loss=metrics.get(
+                "proposed_stop_loss"
+            ),
+            proposed_take_profit=metrics.get(
+                "proposed_take_profit"
+            ),
+            partial_close_volume=metrics.get(
+                "partial_close_volume"
+            ),
+            confidence=metrics.get("confidence"),
+            explanation=metrics.get("explanation"),
+            position_volume=metrics.get("volume")
+        )
+
+    def evaluate(self, assessment) -> Dict[str, Any]:
+        """
+        Return a management proposal for one existing position.
+
+        The result is a proposal only. A separate controller must
+        validate broker specifications, execute the operation,
+        and confirm the resulting broker state.
+        """
+        if isinstance(assessment, dict):
+            assessment = self._from_metrics(assessment)
+
         self._validate(assessment)
 
-        position_id = str(assessment.position_id)
-        direction = assessment.direction.upper()
-        momentum = assessment.momentum_state.lower()
+        direction = self._normalise_direction(
+            assessment.direction
+        )
+
+        momentum = self._normalise_momentum(
+            assessment.momentum_state
+        )
 
         decision = {
-            "position_id": position_id,
-            "action": "hold",
-            "reason": "No management change requested",
+            "momentum_state": momentum,
+            "reversal_state": (
+                "confirmed"
+                if assessment.reversal_confirmed
+                else momentum
+            ),
             "stop_loss": None,
             "take_profit": None,
             "partial_close_volume": None,
             "close_position": False,
-            "reversal_confirmed": False,
-            "management_state": momentum
+            "reason": "No management change requested"
         }
 
-        # A confirmed reversal affects this position only.
-        # It does not create an opposite-direction entry.
+        # A confirmed reversal applies to this position only.
+        # It never creates an opposite-direction entry.
         if assessment.reversal_confirmed:
             decision.update({
-                "action": "close",
-                "reason": "Confirmed reversal for this position",
                 "close_position": True,
-                "reversal_confirmed": True
+                "reason": (
+                    "Confirmed reversal for this position; "
+                    "request individual position closure"
+                )
             })
+
             return decision
 
         proposed_sl = self._safe_stop_loss(
-            direction,
-            assessment.current_stop_loss,
-            assessment.proposed_stop_loss
+            direction=direction,
+            current_price=assessment.current_price,
+            current_sl=assessment.current_stop_loss,
+            proposed_sl=assessment.proposed_stop_loss
         )
 
         proposed_tp = self._valid_take_profit(
-            assessment.proposed_take_profit
+            direction=direction,
+            current_price=assessment.current_price,
+            proposed_tp=assessment.proposed_take_profit
         )
 
         if proposed_sl is not None:
@@ -103,33 +248,27 @@ class PositionPolicy:
         if proposed_tp is not None:
             decision["take_profit"] = proposed_tp
 
-        # Strong continuation: allow the evaluator to extend
-        # the target and/or protect the position with a tighter SL.
         if momentum == "strong":
             decision["reason"] = (
                 "Strong continuation; preserve the position "
-                "and apply valid protective adjustments"
+                "and apply supplied valid protective adjustments"
             )
 
-        # Weak momentum: accept only protective changes supplied
-        # by the evaluator. Do not invent a profit threshold.
         elif momentum == "weak":
             decision["reason"] = (
                 "Momentum weakening; apply supplied protective "
-                "adjustments if available"
+                "adjustments when valid"
             )
 
-        # Neutral conditions: leave the position open unless
-        # the evaluator supplies a valid SL/TP adjustment.
         elif momentum == "neutral":
             decision["reason"] = (
-                "Neutral conditions; maintain the position"
+                "Neutral conditions; maintain the existing position"
             )
 
         elif momentum == "reversing":
             decision["reason"] = (
                 "Reversal developing but not confirmed; "
-                "maintain protection and wait for confirmation"
+                "retain protection and await confirmation"
             )
 
         else:
@@ -138,88 +277,162 @@ class PositionPolicy:
                 "protection and do not invent an exit signal"
             )
 
-        # Partial close is permitted only when explicitly proposed
-        # by the evaluator with a positive volume.
         partial_volume = assessment.partial_close_volume
 
         if partial_volume is not None:
-            partial_volume = float(partial_volume)
+            partial_volume = self._number(
+                partial_volume,
+                "partial_close_volume"
+            )
 
-            if partial_volume > 0:
-                decision["partial_close_volume"] = partial_volume
-
-                if decision["action"] == "hold":
-                    decision["action"] = "partial_close"
-
-                decision["reason"] += (
-                    "; evaluator requested a partial close"
+            if partial_volume <= 0:
+                raise ValueError(
+                    "partial_close_volume must be positive"
                 )
 
-        if (
-            decision["stop_loss"] is not None
-            or decision["take_profit"] is not None
-        ):
-            if decision["action"] == "hold":
-                decision["action"] = "modify"
+            if assessment.position_volume is not None:
+                if partial_volume >= assessment.position_volume:
+                    raise ValueError(
+                        "Partial close must be smaller than "
+                        "the remaining position volume"
+                    )
+
+            decision["partial_close_volume"] = partial_volume
+
+            decision["reason"] += (
+                "; evaluator requested a partial close"
+            )
 
         return decision
 
-    @staticmethod
-    def _safe_stop_loss(direction, current_sl, proposed_sl):
+    @classmethod
+    def _safe_stop_loss(
+        cls,
+        direction,
+        current_price,
+        current_sl,
+        proposed_sl
+    ):
         """
-        A BUY stop may move upward, never downward.
-        A SELL stop may move downward, never upward.
+        BUY stop losses may move upward, never downward.
+        SELL stop losses may move downward, never upward.
 
-        A missing current SL can be set by the evaluator.
+        A proposed stop must also remain on the protective side
+        of the current market price.
         """
         if proposed_sl is None:
             return None
 
-        proposed_sl = float(proposed_sl)
+        proposed_sl = cls._number(
+            proposed_sl,
+            "proposed_stop_loss"
+        )
 
         if proposed_sl <= 0:
             return None
 
-        if current_sl is None:
-            return proposed_sl
+        current_price = cls._number(
+            current_price,
+            "current_price"
+        )
 
-        current_sl = float(current_sl)
+        current_sl = cls._number(
+            current_sl,
+            "current_stop_loss",
+            allow_none=True
+        )
 
         if direction == "BUY":
-            return proposed_sl if proposed_sl > current_sl else None
+            if proposed_sl >= current_price:
+                return None
+
+            if current_sl is not None and proposed_sl <= current_sl:
+                return None
+
+            return proposed_sl
 
         if direction == "SELL":
-            return proposed_sl if proposed_sl < current_sl else None
+            if proposed_sl <= current_price:
+                return None
+
+            if current_sl is not None and proposed_sl >= current_sl:
+                return None
+
+            return proposed_sl
 
         return None
 
-    @staticmethod
-    def _valid_take_profit(proposed_tp):
+    @classmethod
+    def _valid_take_profit(
+        cls,
+        direction,
+        current_price,
+        proposed_tp
+    ):
+        """
+        Accept only a positive target on the profitable side
+        of the current market price.
+
+        Broker stop-level and freeze-level rules are checked
+        by the execution layer, not here.
+        """
         if proposed_tp is None:
             return None
 
-        proposed_tp = float(proposed_tp)
+        proposed_tp = cls._number(
+            proposed_tp,
+            "proposed_take_profit"
+        )
+
+        current_price = cls._number(
+            current_price,
+            "current_price"
+        )
 
         if proposed_tp <= 0:
             return None
 
-        return proposed_tp
-
-    @staticmethod
-    def _validate(assessment):
-        if not isinstance(assessment, PositionAssessment):
-            raise TypeError(
-                "assessment must be a PositionAssessment"
+        if direction == "BUY":
+            return (
+                proposed_tp
+                if proposed_tp > current_price
+                else None
             )
 
-        if not assessment.position_id:
+        if direction == "SELL":
+            return (
+                proposed_tp
+                if proposed_tp < current_price
+                else None
+            )
+
+        return None
+
+    @classmethod
+    def _validate(cls, assessment):
+        if not isinstance(assessment, PositionAssessment):
+            raise TypeError(
+                "assessment must be a PositionAssessment "
+                "or a position metrics dictionary"
+            )
+
+        if assessment.position_id is None or not str(
+            assessment.position_id
+        ).strip():
             raise ValueError("position_id is required")
 
-        if assessment.direction.upper() not in ("BUY", "SELL"):
-            raise ValueError("direction must be BUY or SELL")
+        cls._normalise_direction(assessment.direction)
+        cls._normalise_momentum(assessment.momentum_state)
 
-        if assessment.momentum_state.lower() not in VALID_MOMENTUM_STATES:
-            raise ValueError("Invalid momentum state")
+        cls._number(
+            assessment.current_price,
+            "current_price"
+        )
+
+        cls._number(
+            assessment.entry_price,
+            "entry_price"
+        )
 
         if assessment.current_price <= 0:
             raise ValueError("current_price must be positive")
@@ -227,10 +440,92 @@ class PositionPolicy:
         if assessment.entry_price <= 0:
             raise ValueError("entry_price must be positive")
 
+        cls._number(
+            assessment.floating_profit,
+            "floating_profit"
+        )
+
+        cls._number(
+            assessment.maximum_floating_profit,
+            "maximum_floating_profit"
+        )
+
+        cls._number(
+            assessment.current_stop_loss,
+            "current_stop_loss",
+            allow_none=True
+        )
+
+        cls._number(
+            assessment.current_take_profit,
+            "current_take_profit",
+            allow_none=True
+        )
+
+        cls._number(
+            assessment.proposed_stop_loss,
+            "proposed_stop_loss",
+            allow_none=True
+        )
+
+        cls._number(
+            assessment.proposed_take_profit,
+            "proposed_take_profit",
+            allow_none=True
+        )
+
+        cls._normalise_reversal(
+            assessment.reversal_confirmed
+        )
+
         if assessment.partial_close_volume is not None:
-            if float(assessment.partial_close_volume) <= 0:
+            partial_volume = cls._number(
+                assessment.partial_close_volume,
+                "partial_close_volume"
+            )
+
+            if partial_volume <= 0:
                 raise ValueError(
                     "partial_close_volume must be positive"
+                )
+
+            if assessment.position_volume is not None:
+                position_volume = cls._number(
+                    assessment.position_volume,
+                    "position_volume"
+                )
+
+                if position_volume <= 0:
+                    raise ValueError(
+                        "position_volume must be positive"
+                    )
+
+                if partial_volume >= position_volume:
+                    raise ValueError(
+                        "Partial close must be smaller than "
+                        "the remaining position volume"
+                    )
+
+        elif assessment.position_volume is not None:
+            position_volume = cls._number(
+                assessment.position_volume,
+                "position_volume"
+            )
+
+            if position_volume <= 0:
+                raise ValueError(
+                    "position_volume must be positive"
+                )
+
+        if assessment.confidence is not None:
+            confidence = cls._number(
+                assessment.confidence,
+                "confidence"
+            )
+
+            if not 0 <= confidence <= 100:
+                raise ValueError(
+                    "confidence must be between 0 and 100"
                 )
 
 
