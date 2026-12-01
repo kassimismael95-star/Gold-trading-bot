@@ -1,82 +1,148 @@
-"""Transactional grant, expiry, and revocation operations."""
+
+"""Transactional entitlement expiry and revocation operations.
+
+Supported entitlement codes:
+- BOSSMODE98
+- BOSSMODE99
+- BOSSMODE01D
+
+Paid subscription entitlement granting has been removed.
+"""
 
 from datetime import datetime, timezone
 
+from sqlalchemy import distinct
+
 from ..extensions import db
 from ..models import Entitlement
-from .service import PAID_CODE, _utc, lock_user_entitlements
+
+from .service import (
+    VIP_CODES,
+    TRIAL_CODE,
+    _utc,
+    lock_user_entitlements,
+)
 
 
-def grant_paid_entitlement(user_id, expires_at):
-    """Create or extend the single current paid entitlement for a user.
+ALLOWED_CODES = VIP_CODES | {TRIAL_CODE}
 
-    The caller owns the surrounding transaction and commits it together with
-    the corresponding verified payment/subscription records.
+
+def grant_paid_entitlement(*args, **kwargs):
+    """Reject legacy paid-entitlement requests.
+
+    Retained only as a compatibility guard for any older caller.
+    No paid subscription entitlement can be created.
     """
-    user_id = lock_user_entitlements(user_id)
-    expires_at = _utc(expires_at)
-    if expires_at is None:
-        raise ValueError("valid_subscription_expiry_required")
-
-    rows = (
-        Entitlement.query
-        .filter_by(user_id=user_id, code=PAID_CODE)
-        .order_by(Entitlement.id.desc())
-        .with_for_update()
-        .all()
-    )
-    row = rows[0] if rows else None
-    for older in rows[1:]:
-        if older.status == "ACTIVE":
-            older.status = "SUPERSEDED"
-
-    if row is None:
-        row = Entitlement(
-            user_id=user_id,
-            code=PAID_CODE,
-            status="ACTIVE",
-            expires_at=expires_at,
-        )
-        db.session.add(row)
-    else:
-        row.status = "ACTIVE"
-        row.expires_at = expires_at
-    return row
+    raise ValueError("paid_subscriptions_not_supported")
 
 
 def expire_due_entitlements(now=None):
-    """Expire due entitlements without overwriting concurrent renewals."""
-    now = _utc(now or datetime.now(timezone.utc))
-    rows = (
-        Entitlement.query
-        .filter(
-            Entitlement.status == "ACTIVE",
-            Entitlement.expires_at.isnot(None),
-            Entitlement.expires_at <= now,
+    """Expire due entitlements under each customer's shared lock.
+
+    Existing open trading positions must continue to be managed
+    independently. This operation only changes licence status.
+    """
+
+    try:
+        now = _utc(
+            now if now is not None else datetime.now(timezone.utc)
         )
-        .with_for_update(skip_locked=True)
-        .all()
-    )
-    for row in rows:
-        expiry = _utc(row.expires_at)
-        if expiry is not None and expiry <= now:
-            row.status = "EXPIRED"
-    if rows:
+
+        if now is None:
+            raise ValueError("invalid_expiry_time")
+
+        # Fetch candidate customer IDs first. The actual entitlement
+        # rows are rechecked after acquiring each customer's lock.
+        user_ids = [
+            row[0]
+            for row in (
+                db.session.query(
+                    distinct(Entitlement.user_id)
+                )
+                .filter(
+                    Entitlement.status == "ACTIVE",
+                    Entitlement.expires_at.isnot(None),
+                    Entitlement.expires_at <= now,
+                    Entitlement.code.in_(ALLOWED_CODES),
+                )
+                .all()
+            )
+        ]
+
+        expired_count = 0
+
+        for user_id in user_ids:
+            lock_user_entitlements(user_id)
+
+            # Recheck after obtaining the lock. This prevents the
+            # scheduler from expiring an entitlement that was renewed
+            # or otherwise changed while the scheduler was waiting.
+            rows = (
+                Entitlement.query
+                .filter(
+                    Entitlement.user_id == user_id,
+                    Entitlement.status == "ACTIVE",
+                    Entitlement.expires_at.isnot(None),
+                    Entitlement.expires_at <= now,
+                    Entitlement.code.in_(ALLOWED_CODES),
+                )
+                .with_for_update()
+                .all()
+            )
+
+            for row in rows:
+                expiry = _utc(row.expires_at)
+
+                if expiry is not None and expiry <= now:
+                    row.status = "EXPIRED"
+                    expired_count += 1
+
         db.session.commit()
-    return len(rows)
+
+        return expired_count
+
+    except Exception:
+        db.session.rollback()
+        raise
 
 
 def revoke_user_entitlements(user_id, code=None):
-    """Revoke entitlements for one user under the shared per-user lock."""
+    """Revoke active direct entitlements under the shared user lock."""
+
     user_id = lock_user_entitlements(user_id)
-    query = Entitlement.query.filter_by(user_id=user_id, status="ACTIVE")
-    if code:
-        query = query.filter_by(code=str(code).strip().upper())
-    rows = query.with_for_update().all()
-    for row in rows:
-        row.status = "REVOKED"
-    if rows:
+
+    normalized_code = None
+
+    if code is not None:
+        if not isinstance(code, str):
+            raise ValueError("invalid_licence_code")
+
+        normalized_code = code.strip().upper()
+
+        if normalized_code not in ALLOWED_CODES:
+            raise ValueError("invalid_licence_code")
+
+    try:
+        query = Entitlement.query.filter(
+            Entitlement.user_id == user_id,
+            Entitlement.status == "ACTIVE",
+            Entitlement.code.in_(ALLOWED_CODES),
+        )
+
+        if normalized_code is not None:
+            query = query.filter(
+                Entitlement.code == normalized_code
+            )
+
+        rows = query.with_for_update().all()
+
+        for row in rows:
+            row.status = "REVOKED"
+
         db.session.commit()
-    else:
+
+        return len(rows)
+
+    except Exception:
         db.session.rollback()
-    return len(rows)
+        raise
