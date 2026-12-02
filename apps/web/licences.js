@@ -1,3 +1,4 @@
+
 import { api } from './api-client.js';
 
 export const activateLicence = (code) => api('/api/licences/activate', {
