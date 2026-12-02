@@ -5,7 +5,7 @@ import hashlib
 import hmac
 from functools import wraps
 
-from flask import jsonify, request, current_app
+from flask import jsonify, request
 from flask_jwt_extended import get_jwt_identity
 
 
@@ -36,10 +36,25 @@ def owner_account(view_function):
         from ..models import TradingAccount
         from .permission_service import require_owner_or_admin
 
-        account_id = (request.view_args or {}).get("account_id")
+        # Flask may pass account_id as a keyword argument.
+        # Remove it so it is not forwarded to the route function.
+        account_id = kwargs.pop("account_id", None)
+
+        # Fallback to Flask's route arguments.
+        if account_id is None:
+            account_id = (request.view_args or {}).get("account_id")
+
+        # Also support positional account_id if supplied that way.
+        if account_id is None and args:
+            account_id, *args = args
 
         if account_id is None:
             return jsonify(error="account_id_required"), 400
+
+        try:
+            account_id = int(account_id)
+        except (TypeError, ValueError):
+            return jsonify(error="invalid_account_id"), 400
 
         account = db.session.get(TradingAccount, account_id)
 
@@ -54,6 +69,7 @@ def owner_account(view_function):
         if not require_owner_or_admin(user, account):
             return jsonify(error="account_access_denied"), 403
 
+        # Pass the authorized account to the route without account_id.
         return view_function(account, *args, **kwargs)
 
     return decorated_function
