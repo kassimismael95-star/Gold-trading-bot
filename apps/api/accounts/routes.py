@@ -22,6 +22,7 @@ from ..licences.service import can_start_new_entries
 
 bp = Blueprint("accounts", __name__, url_prefix="/api/accounts")
 
+
 def live_trading_allowed():
     return bool(current_app.config.get("ALLOW_LIVE_TRADING", False))
 
@@ -30,12 +31,17 @@ def _fresh_broker_flat(account_id, now=None):
     """True only when recent broker telemetry proves the account is flat."""
     now = now or datetime.now(timezone.utc)
     telemetry = AccountTelemetry.query.filter_by(account_id=account_id).first()
+
     if telemetry is None or telemetry.updated_at is None:
         return False
+
     updated = telemetry.updated_at
+
     if updated.tzinfo is None:
         updated = updated.replace(tzinfo=timezone.utc)
+
     age = now - updated
+
     return bool(
         timedelta(0) <= age <= timedelta(seconds=90)
         and telemetry.connected_to_broker
@@ -52,8 +58,6 @@ def list_accounts():
     rows = TradingAccount.query.filter_by(
         owner_id=user.id
     ).all()
-
-    from ..models import AccountTelemetry
 
     telemetry = {}
 
@@ -83,6 +87,7 @@ def create_account():
     data = request.get_json(silent=True) or {}
 
     required = ("label", "login", "server", "mt5_password")
+
     if any(not str(data.get(key, "")).strip() for key in required):
         return jsonify(error="label_login_server_and_mt5_password_required"), 400
 
@@ -96,38 +101,56 @@ def create_account():
 
     if not login.isdigit() or len(login) > 40:
         return jsonify(error="mt5_login_must_be_numeric"), 400
+
     if not re.fullmatch(r"[A-Za-z0-9 ._-]{1,120}", server):
         return jsonify(error="valid_mt5_server_required"), 400
+
     if not re.fullmatch(r"AUTO|[A-Za-z0-9._-]{1,40}", symbol):
         return jsonify(error="valid_mt5_symbol_required"), 400
+
     if not label or len(label) > 80:
         return jsonify(error="valid_account_label_required"), 400
+
     if not broker or len(broker) > 80:
         return jsonify(error="valid_broker_required"), 400
+
     if mode not in ("demo", "live"):
         return jsonify(error="mode_must_be_demo_or_live"), 400
+
     if mode == "live" and not live_trading_allowed():
         return jsonify(error="live_trading_disabled_by_server"), 403
-    if (not password or len(password) > 512 or "\r" in password or "\n" in password):
+
+    if (
+        not password
+        or len(password) > 512
+        or "\r" in password
+        or "\n" in password
+    ):
         return jsonify(error="valid_mt5_password_required"), 400
 
-    # Check the encryption configuration before creating any database rows.
-    # This turns a missing/invalid CREDENTIAL_ENCRYPTION_KEY into a useful
-    # configuration response instead of a generic HTTP 500.
     try:
         from ..security.credential_vault import seal_mt5_password
         from ..security.encryption import encrypt_secret
+
         encrypted_password = seal_mt5_password(password, "preflight")
-        # Preflight uses a throwaway account scope; encrypt again after the
-        # database assigns the real account ID.
+
         if not encrypted_password:
             raise RuntimeError("credential_encryption_unavailable")
+
         ea_token = secrets.token_urlsafe(32)
+
     except Exception:
-        current_app.logger.exception("MT5 credential encryption is not configured")
+        current_app.logger.exception(
+            "MT5 credential encryption is not configured"
+        )
+
         return jsonify(
             error="credential_encryption_not_configured",
-            message="Set CREDENTIAL_ENCRYPTION_KEY to a valid URL-safe base64-encoded 32-byte key in the API service environment, then redeploy. No account was created.",
+            message=(
+                "Set CREDENTIAL_ENCRYPTION_KEY to a valid "
+                "URL-safe base64-encoded 32-byte key in the API "
+                "service environment, then redeploy. No account was created."
+            ),
         ), 503
 
     try:
@@ -143,36 +166,57 @@ def create_account():
             desired_state="STOPPED",
             ea_token_hash=hashlib.sha256(ea_token.encode()).hexdigest(),
         )
+
         db.session.add(account)
         db.session.flush()
 
         account.ea_token_ciphertext = encrypt_secret(
-            ea_token, f"ea-token:{account.id}"
+            ea_token,
+            f"ea-token:{account.id}",
         )
+
         credential = AccountCredential(
             account_id=account.id,
             password_ciphertext=seal_mt5_password(password, account.id),
         )
+
         db.session.add(credential)
 
         from ..security.audit_service import record_audit
+
         record_audit(
-            "account.created", user.id, "account", account.id,
-            {"mode": mode, "broker": broker}, request.remote_addr,
+            "account.created",
+            user.id,
+            "account",
+            account.id,
+            {"mode": mode, "broker": broker},
+            request.remote_addr,
         )
+
         db.session.commit()
 
         return jsonify(
             account=serialize(account),
             ea_token=ea_token,
-            ea_token_notice="Copy this token into the EA input. It is shown only once.",
+            ea_token_notice=(
+                "Copy this token into the EA input. It is shown only once."
+            ),
         ), 201
+
     except Exception:
         db.session.rollback()
-        current_app.logger.exception("MT5 account creation failed; transaction rolled back")
+
+        current_app.logger.exception(
+            "MT5 account creation failed; transaction rolled back"
+        )
+
         return jsonify(
             error="account_creation_failed",
-            message="The account could not be saved. Check the API logs for the server-side cause; the MT5 password was not returned or logged.",
+            message=(
+                "The account could not be saved. Check the API logs "
+                "for the server-side cause; the MT5 password was not "
+                "returned or logged."
+            ),
         ), 500
 
 
@@ -182,13 +226,20 @@ def create_account():
 def regenerate_ea_token(account):
     if account.agent_id:
         from ..models import Agent
-        Agent.query.filter_by(agent_id=account.agent_id).with_for_update().first()
+
+        Agent.query.filter_by(
+            agent_id=account.agent_id
+        ).with_for_update().first()
+
     if account.agent_id and (
         account.desired_state != "STOPPED"
         or not _fresh_broker_flat(account.id)
     ):
         return jsonify(
-            error="stop_entries_and_wait_for_fresh_flat_telemetry_before_token_rotation",
+            error=(
+                "stop_entries_and_wait_for_fresh_flat_telemetry_"
+                "before_token_rotation"
+            ),
             existing_positions_remain_managed=True,
         ), 409
 
@@ -233,6 +284,24 @@ def regenerate_ea_token(account):
     ), 200
 
 
+# ============================================================
+# GET ONE ACCOUNT
+# Added missing endpoint: GET /api/accounts/<account_id>
+# ============================================================
+
+@bp.get("/<int:account_id>")
+@jwt_required()
+@owner_account
+def get_account(account):
+    telemetry = AccountTelemetry.query.filter_by(
+        account_id=account.id
+    ).first()
+
+    return jsonify(
+        account=serialize(account, telemetry)
+    ), 200
+
+
 @bp.get("/<int:account_id>/status")
 @jwt_required()
 @owner_account
@@ -264,9 +333,7 @@ def status(account):
 def command(account):
     data = request.get_json(silent=True) or {}
 
-    name = str(
-        data.get("command", "")
-    ).strip().upper()
+    name = str(data.get("command", "")).strip().upper()
 
     supported_commands = {
         "START",
@@ -278,27 +345,19 @@ def command(account):
     }
 
     if name not in supported_commands:
-        return jsonify(
-            error="unsupported_command"
-        ), 400
+        return jsonify(error="unsupported_command"), 400
 
     if account.is_deleted:
-        return jsonify(
-            error="account_is_being_removed"
-        ), 409
+        return jsonify(error="account_is_being_removed"), 409
 
     payload = data.get("payload") or {}
 
     if not isinstance(payload, dict):
-        return jsonify(
-            error="command_payload_must_be_object"
-        ), 400
+        return jsonify(error="command_payload_must_be_object"), 400
 
     if name == "START":
         if account.mode == "live" and not live_trading_allowed():
-            return jsonify(
-                error="live_trading_disabled_by_server"
-            ), 403
+            return jsonify(error="live_trading_disabled_by_server"), 403
 
         if not can_start_new_entries(account.owner_id):
             return jsonify(
@@ -317,7 +376,6 @@ def command(account):
                 error="close_all_command_still_pending"
             ), 409
 
-        # Resetting the emergency latch never starts trading.
         account.desired_state = "STOPPED"
 
     if name == "SETTINGS":
@@ -344,9 +402,7 @@ def command(account):
 
         if isinstance(previous, dict):
             if "max_positions" in previous:
-                current["max_positions"] = previous[
-                    "max_positions"
-                ]
+                current["max_positions"] = previous["max_positions"]
 
             if "one_entry_per_m1_bar" in previous:
                 current["one_entry_per_m1_bar"] = previous[
@@ -430,9 +486,7 @@ def command(account):
         current_user().id,
         "account",
         account.id,
-        {
-            "command": name,
-        },
+        {"command": name},
         request.remote_addr,
     )
 
@@ -451,23 +505,41 @@ def command(account):
 def update_credentials(account):
     data = request.get_json(silent=True) or {}
     password = str(data.get("mt5_password", ""))
-    if not password or len(password) > 512 or "\r" in password or "\n" in password:
+
+    if (
+        not password
+        or len(password) > 512
+        or "\r" in password
+        or "\n" in password
+    ):
         return jsonify(error="valid_mt5_password_required"), 400
 
     try:
         from ..security.credential_vault import seal_mt5_password
-        # Preflight catches a missing/invalid encryption key before DB changes.
+
         seal_mt5_password(password, "preflight")
+
     except Exception:
-        current_app.logger.exception("MT5 credential encryption is not configured")
+        current_app.logger.exception(
+            "MT5 credential encryption is not configured"
+        )
+
         return jsonify(
             error="credential_encryption_not_configured",
-            message="Set CREDENTIAL_ENCRYPTION_KEY to a valid URL-safe base64-encoded 32-byte key in the API service environment, then redeploy.",
+            message=(
+                "Set CREDENTIAL_ENCRYPTION_KEY to a valid "
+                "URL-safe base64-encoded 32-byte key in the API "
+                "service environment, then redeploy."
+            ),
         ), 503
 
     try:
-        row = AccountCredential.query.filter_by(account_id=account.id).first()
+        row = AccountCredential.query.filter_by(
+            account_id=account.id
+        ).first()
+
         ciphertext = seal_mt5_password(password, account.id)
+
         if row is None:
             row = AccountCredential(
                 account_id=account.id,
@@ -482,19 +554,36 @@ def update_credentials(account):
         db.session.add(row)
 
         from ..security.audit_service import record_audit
+
         record_audit(
-            "account.credentials.updated", current_user().id,
-            "account", account.id,
-            {"credential_version": row.version}, request.remote_addr,
+            "account.credentials.updated",
+            current_user().id,
+            "account",
+            account.id,
+            {"credential_version": row.version},
+            request.remote_addr,
         )
+
         db.session.commit()
-        return jsonify(ok=True, credential_version=row.version)
+
+        return jsonify(
+            ok=True,
+            credential_version=row.version,
+        )
+
     except Exception:
         db.session.rollback()
-        current_app.logger.exception("MT5 credential update failed; transaction rolled back")
+
+        current_app.logger.exception(
+            "MT5 credential update failed; transaction rolled back"
+        )
+
         return jsonify(
             error="credential_update_failed",
-            message="The credential could not be saved. Check the API logs for the server-side cause.",
+            message=(
+                "The credential could not be saved. "
+                "Check the API logs for the server-side cause."
+            ),
         ), 500
 
 
@@ -603,9 +692,7 @@ def delete_account(account_id):
     ).with_for_update().first()
 
     if not account:
-        return jsonify(
-            error="account_not_found"
-        ), 404
+        return jsonify(error="account_not_found"), 404
 
     if account.is_deleted:
         return jsonify(
@@ -620,7 +707,10 @@ def delete_account(account_id):
 
     if account.agent_id:
         from ..models import Agent
-        Agent.query.filter_by(agent_id=account.agent_id).with_for_update().first()
+
+        Agent.query.filter_by(
+            agent_id=account.agent_id
+        ).with_for_update().first()
 
     telemetry = AccountTelemetry.query.filter_by(
         account_id=account.id
@@ -635,7 +725,10 @@ def delete_account(account_id):
             updated = updated.replace(tzinfo=timezone.utc)
 
         age = datetime.now(timezone.utc) - updated
-        recent = timedelta(0) <= age <= timedelta(seconds=90)
+
+        recent = (
+            timedelta(0) <= age <= timedelta(seconds=90)
+        )
 
     can_detach = (
         account.agent_id is None
