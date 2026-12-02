@@ -1,17 +1,18 @@
+
 """Oracle host resource monitoring and conservative MT5 capacity estimates.
 
 recommended_capacity is the estimated TOTAL number of MT5 account terminals
-this host can safely support. The API subtracts accounts already assigned to
-the agent, so this value must be based on host capacity, not free RAM alone.
+this host can safely support.
 
-The estimate is deliberately conservative. It uses physical memory and total
-workspace disk capacity for the long-term limit, then applies live pressure
-guards so a heavily loaded host receives no new assignments. A zero value is
-valid and means do not assign additional accounts; existing accounts remain
-assigned and are not stopped by this monitor.
+The API subtracts accounts already assigned to the agent. Capacity is based
+on physical memory, workspace disk capacity, CPU count, and live pressure.
+
+A zero value means do not assign additional accounts. Existing accounts
+remain assigned and are not stopped by this monitor.
 """
 
 import logging
+import math
 import os
 import shutil
 from pathlib import Path
@@ -24,32 +25,62 @@ GIB = 1024 ** 3
 DEFAULT_MEMORY_PER_TERMINAL_MB = 1536
 DEFAULT_DISK_PER_TERMINAL_MB = 2048
 DEFAULT_TERMINALS_PER_CPU = 2
+
 MAX_RECOMMENDED_CAPACITY = 1000
 HOST_MEMORY_RESERVE_GIB = 2
 HOST_DISK_RESERVE_GIB = 5
 CPU_PRESSURE_LIMIT_PERCENT = 95.0
 
 
-def _positive_env_int(name, default, minimum=1, maximum=1000000):
+def _positive_env_int(
+    name,
+    default,
+    minimum=1,
+    maximum=1000000,
+):
     raw = os.environ.get(name)
+
     if raw is None or not raw.strip():
         return default
+
     try:
         value = int(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         log.warning("Invalid integer environment setting: %s", name)
         return default
+
     if not minimum <= value <= maximum:
         log.warning("Out-of-range environment setting: %s", name)
         return default
+
     return value
 
 
 def _safe_disk_usage(path):
     try:
         return shutil.disk_usage(path)
-    except (OSError, ValueError):
+    except (OSError, ValueError, TypeError):
         return None
+
+
+def _valid_positive_integer(value, name, minimum=1, maximum=1000000):
+    if isinstance(value, bool):
+        raise ValueError(f"invalid_{name}")
+
+    try:
+        number = float(value)
+        integer = int(number)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"invalid_{name}") from exc
+
+    if (
+        not math.isfinite(number)
+        or number != integer
+        or not minimum <= integer <= maximum
+    ):
+        raise ValueError(f"invalid_{name}")
+
+    return integer
 
 
 def _count_mt5_terminals():
@@ -60,20 +91,35 @@ def _count_mt5_terminals():
         return None
 
     count = 0
+
     try:
         for process in psutil.process_iter(["name", "exe", "cmdline"]):
             try:
-                name = (process.info.get("name") or "").lower()
-                executable = (process.info.get("exe") or "").lower()
-                command = " ".join(process.info.get("cmdline") or []).lower()
+                info = process.info or {}
+
+                name = (info.get("name") or "").lower()
+                executable = (info.get("exe") or "").lower()
+                command = " ".join(info.get("cmdline") or []).lower()
+
                 combined = " ".join((name, executable, command))
-                if "terminal64.exe" in combined or "terminal.exe" in combined:
+
+                if (
+                    "terminal64.exe" in combined
+                    or "terminal.exe" in combined
+                ):
                     count += 1
-            except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
+
+            except (
+                psutil.AccessDenied,
+                psutil.NoSuchProcess,
+                psutil.ZombieProcess,
+            ):
                 continue
+
     except Exception:
         log.exception("Unable to inspect MT5 terminal processes")
         return None
+
     return count
 
 
@@ -85,57 +131,89 @@ class ResourceMonitor:
         terminals_per_cpu=None,
         workspace=None,
     ):
-        self.memory_per_terminal_mb = (
-            memory_per_terminal_mb
-            if memory_per_terminal_mb is not None
-            else _positive_env_int(
+        if memory_per_terminal_mb is None:
+            memory_per_terminal_mb = _positive_env_int(
                 "MT5_MEMORY_PER_TERMINAL_MB",
                 DEFAULT_MEMORY_PER_TERMINAL_MB,
                 minimum=256,
             )
-        )
-        self.disk_per_terminal_mb = (
-            disk_per_terminal_mb
-            if disk_per_terminal_mb is not None
-            else _positive_env_int(
+
+        if disk_per_terminal_mb is None:
+            disk_per_terminal_mb = _positive_env_int(
                 "MT5_DISK_PER_TERMINAL_MB",
                 DEFAULT_DISK_PER_TERMINAL_MB,
                 minimum=256,
             )
-        )
-        self.terminals_per_cpu = (
-            terminals_per_cpu
-            if terminals_per_cpu is not None
-            else _positive_env_int(
+
+        if terminals_per_cpu is None:
+            terminals_per_cpu = _positive_env_int(
                 "MT5_TERMINALS_PER_CPU",
                 DEFAULT_TERMINALS_PER_CPU,
                 minimum=1,
                 maximum=32,
             )
-        )
-        if self.memory_per_terminal_mb < 256:
-            raise ValueError("memory_per_terminal_mb_too_small")
-        if self.disk_per_terminal_mb < 256:
-            raise ValueError("disk_per_terminal_mb_too_small")
-        if self.terminals_per_cpu < 1:
-            raise ValueError("terminals_per_cpu_must_be_positive")
 
-        self.workspace = Path(
-            workspace or os.environ.get("AGENT_WORKSPACE", "/")
+        self.memory_per_terminal_mb = _valid_positive_integer(
+            memory_per_terminal_mb,
+            "memory_per_terminal_mb",
+            minimum=256,
         )
+
+        self.disk_per_terminal_mb = _valid_positive_integer(
+            disk_per_terminal_mb,
+            "disk_per_terminal_mb",
+            minimum=256,
+        )
+
+        self.terminals_per_cpu = _valid_positive_integer(
+            terminals_per_cpu,
+            "terminals_per_cpu",
+            minimum=1,
+            maximum=32,
+        )
+
+        workspace_value = (
+            workspace
+            or os.environ.get("AGENT_WORKSPACE")
+            or "/"
+        )
+
+        try:
+            self.workspace = Path(workspace_value).expanduser()
+        except (TypeError, ValueError) as exc:
+            raise ValueError("invalid_workspace") from exc
 
     def cpu_count(self):
-        return max(1, os.cpu_count() or 1)
+        try:
+            count = os.cpu_count()
+        except Exception:
+            log.exception("Unable to read CPU count")
+            count = None
+
+        return max(1, count or 1)
 
     def _memory_metrics(self):
         try:
             import psutil
+
             memory = psutil.virtual_memory()
-            return {
-                "memory_total_bytes": int(memory.total),
-                "memory_available_bytes": int(memory.available),
-                "memory_percent": float(memory.percent),
-            }
+
+            total = int(memory.total)
+            available = int(memory.available)
+
+            if total > 0 and available >= 0:
+                available = min(available, total)
+                used = total - available
+
+                return {
+                    "memory_total_bytes": total,
+                    "memory_available_bytes": available,
+                    "memory_percent": min(
+                        100.0,
+                        max(0.0, float(memory.percent)),
+                    ),
+                }
+
         except ImportError:
             pass
         except Exception:
@@ -144,23 +222,35 @@ class ResourceMonitor:
         # Linux fallback when psutil is not installed.
         try:
             values = {}
+
             for line in Path("/proc/meminfo").read_text().splitlines():
                 parts = line.split()
+
                 if len(parts) >= 2:
-                    values[parts[0].rstrip(":")] = int(parts[1]) * 1024
+                    values[parts[0].rstrip(":")] = (
+                        int(parts[1]) * 1024
+                    )
+
             total = values.get("MemTotal")
             available = values.get("MemAvailable")
-            if total and available is not None:
-                used = max(0, total - available)
+
+            if total and available is not None and total > 0:
+                available = min(max(0, available), total)
+                used = total - available
+
                 return {
                     "memory_total_bytes": total,
                     "memory_available_bytes": available,
-                    "memory_percent": round((used / total) * 100, 2),
+                    "memory_percent": round(
+                        (used / total) * 100,
+                        2,
+                    ),
                 }
-        except (OSError, ValueError, IndexError):
-            pass
 
-        # Unknown memory is not treated as unlimited capacity.
+        except (OSError, ValueError, IndexError):
+            log.exception("Unable to read Linux memory metrics")
+
+        # Unknown memory must not be treated as unlimited capacity.
         return {
             "memory_total_bytes": 0,
             "memory_available_bytes": 0,
@@ -170,9 +260,19 @@ class ResourceMonitor:
     def _cpu_percent(self):
         try:
             import psutil
-            return float(psutil.cpu_percent(interval=0.2))
+
+            value = float(psutil.cpu_percent(interval=0.2))
+
+            if not math.isfinite(value):
+                return 100.0
+
+            return min(100.0, max(0.0, value))
+
         except ImportError:
-            return 0.0
+            # CPU pressure cannot be measured without psutil.
+            # Capacity still uses the conservative CPU-count limit.
+            return None
+
         except Exception:
             log.exception("Unable to read CPU metrics")
             return 100.0
@@ -180,13 +280,22 @@ class ResourceMonitor:
     def _process_count(self):
         try:
             import psutil
+
             return len(psutil.pids())
+
         except ImportError:
             pass
+
         except Exception:
             log.exception("Unable to read process count")
+
         try:
-            return sum(1 for entry in os.listdir("/proc") if entry.isdigit())
+            return sum(
+                1
+                for entry in os.listdir("/proc")
+                if entry.isdigit()
+            )
+
         except OSError:
             return 0
 
@@ -197,46 +306,76 @@ class ResourceMonitor:
         cpu_count,
         memory_available=None,
         disk_free=None,
-        cpu_percent=0.0,
+        cpu_percent=None,
     ):
         """Return total sustainable terminal count, or zero under pressure."""
         if memory_total <= 0 or disk_total <= 0:
             return 0
 
-        # Stop new allocation during acute host pressure. This does not stop
-        # or detach already-assigned accounts.
-        if memory_available is not None and memory_available < self.memory_per_terminal_mb * MIB:
-            return 0
-        if disk_free is not None and disk_free < self.disk_per_terminal_mb * MIB:
-            return 0
-        if cpu_percent >= CPU_PRESSURE_LIMIT_PERCENT:
-            return 0
+        if memory_available is not None:
+            if memory_available < self.memory_per_terminal_mb * MIB:
+                return 0
 
-        usable_memory = max(0, memory_total - HOST_MEMORY_RESERVE_GIB * GIB)
-        usable_disk = max(0, disk_total - HOST_DISK_RESERVE_GIB * GIB)
-        memory_capacity = usable_memory // (self.memory_per_terminal_mb * MIB)
-        disk_capacity = usable_disk // (self.disk_per_terminal_mb * MIB)
-        cpu_capacity = max(0, cpu_count) * self.terminals_per_cpu
+        if disk_free is not None:
+            if disk_free < self.disk_per_terminal_mb * MIB:
+                return 0
 
-        return max(0, min(
-            int(memory_capacity),
-            int(disk_capacity),
-            int(cpu_capacity),
-            MAX_RECOMMENDED_CAPACITY,
-        ))
+        if cpu_percent is not None:
+            if (
+                not math.isfinite(float(cpu_percent))
+                or cpu_percent >= CPU_PRESSURE_LIMIT_PERCENT
+            ):
+                return 0
+
+        usable_memory = max(
+            0,
+            memory_total - HOST_MEMORY_RESERVE_GIB * GIB,
+        )
+
+        usable_disk = max(
+            0,
+            disk_total - HOST_DISK_RESERVE_GIB * GIB,
+        )
+
+        memory_capacity = (
+            usable_memory
+            // (self.memory_per_terminal_mb * MIB)
+        )
+
+        disk_capacity = (
+            usable_disk
+            // (self.disk_per_terminal_mb * MIB)
+        )
+
+        cpu_capacity = (
+            max(0, cpu_count) * self.terminals_per_cpu
+        )
+
+        return max(
+            0,
+            min(
+                int(memory_capacity),
+                int(disk_capacity),
+                int(cpu_capacity),
+                MAX_RECOMMENDED_CAPACITY,
+            ),
+        )
 
     def sample(self):
         cpu_count = self.cpu_count()
         memory = self._memory_metrics()
 
         disk = _safe_disk_usage(self.workspace)
+
         if disk is None:
             disk = _safe_disk_usage("/")
 
         disk_total = int(disk.total) if disk else 0
         disk_free = int(disk.free) if disk else 0
+
         memory_total = int(memory["memory_total_bytes"])
         memory_available = int(memory["memory_available_bytes"])
+
         cpu_percent = self._cpu_percent()
 
         capacity = self._capacity(
@@ -260,16 +399,20 @@ class ResourceMonitor:
         }
 
         terminal_count = _count_mt5_terminals()
+
         if terminal_count is not None:
             metrics["mt5_terminal_processes"] = terminal_count
 
         return metrics
 
     def account_capacity(self, configured_limit):
-        try:
-            limit = int(configured_limit)
-        except (TypeError, ValueError, OverflowError):
-            raise ValueError("invalid_configured_capacity")
-        if limit < 1:
-            raise ValueError("configured_capacity_must_be_positive")
-        return min(limit, MAX_RECOMMENDED_CAPACITY)
+        limit = _valid_positive_integer(
+            configured_limit,
+            "configured_capacity",
+            minimum=1,
+        )
+
+        return min(
+            limit,
+            MAX_RECOMMENDED_CAPACITY,
+        )
