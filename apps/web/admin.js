@@ -1,17 +1,20 @@
+"use strict";
 
-async function checkAdmin() {
+import { api } from "./api-client.js";
+
+export async function checkAdmin() {
   const panel = document.getElementById("adminPanel");
   if (!panel) return;
 
   try {
-    const response = await api("/api/admin/overview");
-    panel.hidden = !response.ok;
+    await api("/api/admin/overview");
+    panel.hidden = false;
   } catch {
     panel.hidden = true;
   }
 }
 
-async function adminLoad(kind) {
+export async function adminLoad(kind) {
   const routes = {
     customers: "/api/admin/customers",
     accounts: "/api/admin/accounts",
@@ -26,55 +29,57 @@ async function adminLoad(kind) {
   output.textContent = "Loading…";
 
   try {
-    const response = await api(routes[kind]);
-    const data = await response.json();
-
-    output.textContent = response.ok
-      ? JSON.stringify(data, null, 2)
-      : (data.error || "Request failed");
-  } catch {
-    output.textContent = "API unavailable";
+    const data = await api(routes[kind]);
+    output.textContent = JSON.stringify(data, null, 2);
+  } catch (error) {
+    output.textContent = error?.message || "API unavailable";
   }
 }
 
-async function adminAssignVip() {
-  const email = document.getElementById("vipEmail")?.value?.trim();
-  const code = document.getElementById("vipCode")?.value?.trim();
+export async function adminAssignVip() {
+  const email =
+    document.getElementById("vipEmail")?.value?.trim() || "";
 
-  if (!email || !["BOSSMODE98", "BOSSMODE99"].includes(code)) {
+  const code =
+    document.getElementById("vipCode")?.value?.trim().toUpperCase() || "";
+
+  if (
+    !email ||
+    !["BOSSMODE98", "BOSSMODE99"].includes(code)
+  ) {
     alert("Enter a customer email and a valid VIP code.");
     return;
   }
 
   try {
-    const response = await api("/api/admin/vip/assign", {
+    await api("/api/admin/vip/assign", {
       method: "POST",
       body: JSON.stringify({ email, code })
     });
 
-    const data = await response.json();
-
-    alert(
-      response.ok
-        ? "VIP assignment created."
-        : (data.error || "VIP assignment failed.")
-    );
-  } catch {
-    alert("API unavailable.");
+    alert("VIP assignment created.");
+  } catch (error) {
+    alert(error?.message || "VIP assignment failed.");
   }
 }
 
-async function adminRevokeVip() {
-  const userId = document.getElementById("revokeUserId")?.value?.trim();
-  const code = document.getElementById("revokeVipCode")?.value?.trim();
+export async function adminRevokeVip() {
+  const userId =
+    document.getElementById("revokeUserId")?.value?.trim() || "";
 
-  if (!userId || !["BOSSMODE98", "BOSSMODE99"].includes(code)) {
+  const code =
+    document.getElementById("revokeVipCode")?.value?.trim().toUpperCase() || "";
+
+  if (
+    !userId ||
+    !["BOSSMODE98", "BOSSMODE99"].includes(code)
+  ) {
     alert("Enter the user ID and a valid VIP code.");
     return;
   }
 
   try {
-    const response = await api("/api/admin/vip/revoke", {
+    await api("/api/admin/vip/revoke", {
       method: "POST",
       body: JSON.stringify({
         user_id: userId,
@@ -82,20 +87,15 @@ async function adminRevokeVip() {
       })
     });
 
-    const data = await response.json();
-
-    alert(
-      response.ok
-        ? "VIP revoked."
-        : (data.error || "VIP revocation failed.")
-    );
-  } catch {
-    alert("API unavailable.");
+    alert("VIP revoked.");
+  } catch (error) {
+    alert(error?.message || "VIP revocation failed.");
   }
 }
 
-async function adminRotateAgent() {
-  const agentId = document.getElementById("agentIdRotate")?.value?.trim();
+export async function adminRotateAgent() {
+  const agentId =
+    document.getElementById("agentIdRotate")?.value?.trim() || "";
 
   if (!agentId) {
     alert("Enter an agent ID.");
@@ -103,39 +103,44 @@ async function adminRotateAgent() {
   }
 
   try {
-    const response = await api("/api/admin/agents/rotate-secret", {
+    const data = await api("/api/admin/agents/rotate-secret", {
       method: "POST",
       body: JSON.stringify({ agent_id: agentId })
     });
 
-    const data = await response.json();
-
-    if (response.ok) {
-      prompt(
-        "One-time agent secret. Update AGENT_SECRET on the Oracle host.",
-        data.agent_secret
-      );
-    } else {
-      alert(data.error || "Secret rotation failed.");
+    if (!data.agent_secret) {
+      alert("The API did not return an agent secret.");
+      return;
     }
-  } catch {
-    alert("API unavailable.");
+
+    prompt(
+      "One-time agent secret. Update AGENT_SECRET on the Oracle host.",
+      data.agent_secret
+    );
+  } catch (error) {
+    alert(error?.message || "Secret rotation failed.");
   }
 }
 
-async function adminReassignAccount() {
+export async function adminReassignAccount() {
   const accountId = Number(
     document.getElementById("reassignAccountId")?.value
   );
-  const agentId = document.getElementById("reassignAgentId")?.value?.trim();
 
-  if (!Number.isInteger(accountId) || accountId <= 0 || !agentId) {
+  const agentId =
+    document.getElementById("reassignAgentId")?.value?.trim() || "";
+
+  if (
+    !Number.isInteger(accountId) ||
+    accountId <= 0 ||
+    !agentId
+  ) {
     alert("Enter a valid account ID and agent ID.");
     return;
   }
 
   try {
-    const response = await api(
+    const data = await api(
       `/api/admin/accounts/${accountId}/reassign`,
       {
         method: "POST",
@@ -143,22 +148,21 @@ async function adminReassignAccount() {
       }
     );
 
-    const data = await response.json();
-
-    if (response.ok) {
-      prompt(
-        "New EA token generated. Keep this copy secure.",
-        data.ea_token
-      );
-    } else {
-      alert(data.error || "Account reassignment failed.");
+    if (!data.ea_token) {
+      alert("The API did not return a new EA token.");
+      return;
     }
-  } catch {
-    alert("API unavailable.");
+
+    prompt(
+      "New EA token generated. Keep this copy secure.",
+      data.ea_token
+    );
+  } catch (error) {
+    alert(error?.message || "Account reassignment failed.");
   }
 }
 
-async function adminRiskUnlock() {
+export async function adminRiskUnlock() {
   const accountId = Number(
     document.getElementById("reassignAccountId")?.value
   );
@@ -169,7 +173,7 @@ async function adminRiskUnlock() {
   }
 
   try {
-    const response = await api(
+    const data = await api(
       `/api/admin/accounts/${accountId}/risk-unlock`,
       {
         method: "POST",
@@ -177,31 +181,31 @@ async function adminRiskUnlock() {
       }
     );
 
-    const data = await response.json();
-
-    alert(
-      response.ok
-        ? (data.notice || "Risk lock cleared.")
-        : (data.error || "Risk unlock failed.")
-    );
-  } catch {
-    alert("API unavailable.");
+    alert(data.notice || "Risk unlock request completed.");
+  } catch (error) {
+    alert(error?.message || "Risk unlock failed.");
   }
 }
 
-async function adminSetCapacity() {
-  const agentId = document.getElementById("agentIdRotate")?.value?.trim();
+export async function adminSetCapacity() {
+  const agentId =
+    document.getElementById("agentIdRotate")?.value?.trim() || "";
+
   const capacity = Number(
     document.getElementById("agentCapacity")?.value
   );
 
-  if (!agentId || !Number.isInteger(capacity) || capacity < 1) {
+  if (
+    !agentId ||
+    !Number.isInteger(capacity) ||
+    capacity < 1
+  ) {
     alert("Enter a valid agent ID and capacity.");
     return;
   }
 
   try {
-    const response = await api(
+    const data = await api(
       `/api/admin/agents/${encodeURIComponent(agentId)}/capacity`,
       {
         method: "PUT",
@@ -209,14 +213,23 @@ async function adminSetCapacity() {
       }
     );
 
-    const data = await response.json();
-
-    alert(
-      response.ok
-        ? `Capacity set to ${data.capacity}.`
-        : (data.error || "Capacity update failed.")
-    );
-  } catch {
-    alert("API unavailable.");
+    alert(`Capacity set to ${data.capacity ?? capacity}.`);
+  } catch (error) {
+    alert(error?.message || "Capacity update failed.");
   }
+}
+
+/*
+ * Expose functions for existing HTML onclick handlers
+ * and the classic apps/web/app.js file.
+ */
+if (typeof window !== "undefined") {
+  window.checkAdmin = checkAdmin;
+  window.adminLoad = adminLoad;
+  window.adminAssignVip = adminAssignVip;
+  window.adminRevokeVip = adminRevokeVip;
+  window.adminRotateAgent = adminRotateAgent;
+  window.adminReassignAccount = adminReassignAccount;
+  window.adminRiskUnlock = adminRiskUnlock;
+  window.adminSetCapacity = adminSetCapacity;
 }
