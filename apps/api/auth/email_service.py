@@ -143,11 +143,35 @@ def _send_with_resend(recipient, subject, body):
             "resend_http_error_" + str(exc.code)
         ) from None
 
-    except urllib.error.URLError as exc:
-        reason = str(getattr(exc, "reason", "connection_error"))
-        raise RuntimeError(
-            "resend_connection_failed: " + reason[:200]
-        ) from None
+    except urllib.error.HTTPError as exc:
+    try:
+        error_body = exc.read(10000).decode(
+            "utf-8",
+            errors="replace"
+        )
+
+        try:
+            error_data = json.loads(error_body)
+            error_message = str(
+                error_data.get("message")
+                or error_data.get("error")
+                or error_data
+            )
+        except (ValueError, TypeError):
+            error_message = error_body
+
+        # Never include API keys or authorization headers.
+        error_message = error_message[:1000]
+
+    except Exception:
+        error_message = "No response details available"
+
+    raise RuntimeError(
+        "resend_http_error_"
+        + str(exc.code)
+        + ": "
+        + error_message
+    ) from None
 
     except TimeoutError:
         raise RuntimeError("resend_request_timed_out") from None
