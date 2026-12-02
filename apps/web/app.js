@@ -1,4 +1,3 @@
-
 "use strict";
 
 let token = localStorage.getItem("gold_token") || "";
@@ -140,7 +139,8 @@ async function auth(kind) {
 
     await loadAccounts();
     await loadLicence();
-    await checkAdmin();
+    await loadSubscriptionStatus();
+    if (typeof checkAdmin === "function") await checkAdmin();
   }
 }
 
@@ -216,8 +216,7 @@ async function loadAccounts() {
   if (!box) return;
 
   try {
-    const response = await api("/api/accounts");
-    const result = await response.json();
+    const response = await api("/api/accounts");    const result = await response.json();
 
     if (!response.ok) {
       box.innerHTML = "<p class='muted'>Sign in first.</p>";
@@ -416,8 +415,7 @@ async function command(id, name) {
 
   const result = await response.json();
 
-  if (response.ok) {
-    alert(
+    if (response.ok) {    alert(
       `${name} command queued. The EA must receive and acknowledge it.`
     );
   } else {
@@ -616,8 +614,7 @@ async function verifyEmail() {
 
   const result = await response.json();
 
-  if (el("authMsg")) {
-    el("authMsg").textContent =
+  if (el("authMsg")) {    el("authMsg").textContent =
       result.error || "Email verified.";
   }
 
@@ -636,7 +633,8 @@ async function verifyEmail() {
 
     await loadAccounts();
     await loadLicence();
-    await checkAdmin();
+    await loadSubscriptionStatus();
+    if (typeof checkAdmin === "function") await checkAdmin();
   }
 }
 
@@ -815,9 +813,7 @@ async function editRisk(id) {
 
   const unsupported = Object.keys(payload).filter(
     key => !allowed.includes(key)
-  );
-
-  if (unsupported.length) {
+  );  if (unsupported.length) {
     alert("Unsupported settings: " + unsupported.join(", "));
     return;
   }
@@ -897,6 +893,30 @@ async function updateCredential(id) {
   await loadAccounts();
 }
 
+
+async function loadSubscriptionStatus() {
+  const box = el("subscriptionState");
+  if (!box) return;
+  if (!token) {
+    box.textContent = "Sign in to view subscription status.";
+    return;
+  }
+  try {
+    const response = await api("/api/subscriptions/status");
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      box.textContent = result.error || "Could not load subscription status.";
+      return;
+    }
+    const sub = result.subscription || {};
+    box.textContent = result.active
+      ? `${sub.plan_code || "Subscription"} · expires ${sub.expires_at || "—"} · ${sub.days_remaining ?? "—"} days left`
+      : "No paid subscription active.";
+  } catch {
+    box.textContent = "Subscription service unavailable.";
+  }
+}
+
 async function initializeApp() {
   ensureAccountModeControl();
   ensureLicenceReturnControl();
@@ -906,13 +926,15 @@ async function initializeApp() {
   if (token) {
     await loadAccounts();
     await loadLicence();
-    await checkAdmin();
+    await loadSubscriptionStatus();
+    if (typeof checkAdmin === "function") await checkAdmin();
   }
 
   setInterval(() => {
     if (token) {
       loadAccounts();
       loadLicence();
+      loadSubscriptionStatus();
     }
   }, 15000);
 }
