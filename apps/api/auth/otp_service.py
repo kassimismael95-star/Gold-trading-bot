@@ -11,8 +11,9 @@ The current four-digit format is retained for compatibility.
 
 import hashlib
 import hmac
-import secrets
+import os
 import re
+import secrets
 
 
 OTP_DIGITS = 4
@@ -28,42 +29,45 @@ def generate_otp():
 
 
 def _pepper():
-    """Obtain the dedicated OTP pepper or fall back to SECRET_KEY."""
+    """Read a secure OTP pepper from Flask config or environment."""
 
     try:
         from flask import current_app, has_app_context
 
-        if not has_app_context():
-            raise RuntimeError(
-                "OTP application configuration is unavailable."
+        if has_app_context():
+            secret = (
+                current_app.config.get("OTP_PEPPER")
+                or current_app.config.get("SECRET_KEY")
             )
-
-        secret = (
-            current_app.config.get("OTP_PEPPER")
-            or current_app.config.get("SECRET_KEY")
-        )
-
-        if not secret:
-            raise RuntimeError(
-                "OTP_PEPPER or SECRET_KEY must be configured."
-            )
-
-        if isinstance(secret, bytes):
-            pepper = secret
         else:
-            pepper = str(secret).encode("utf-8")
+            secret = None
 
-        if len(pepper) < 32:
-            raise RuntimeError(
-                "OTP pepper must contain at least 32 bytes."
-            )
+    except ImportError:
+        secret = None
 
-        return pepper
+    # Render environment variables are read directly as a fallback.
+    secret = (
+        secret
+        or os.environ.get("OTP_PEPPER")
+        or os.environ.get("SECRET_KEY")
+    )
 
-    except (ImportError, RuntimeError):
+    if not secret:
         raise RuntimeError(
-            "A valid application OTP pepper is required."
+            "OTP_PEPPER or SECRET_KEY must be configured."
         )
+
+    if isinstance(secret, bytes):
+        pepper = secret
+    else:
+        pepper = str(secret).encode("utf-8")
+
+    if len(pepper) < 32:
+        raise RuntimeError(
+            "OTP pepper must contain at least 32 bytes."
+        )
+
+    return pepper
 
 
 def _normalize_code(code):
