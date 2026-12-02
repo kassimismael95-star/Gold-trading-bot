@@ -1,31 +1,70 @@
 
+"""
+GOLD SCALPER AI
+File: trading/account_limits.py
+
+Account execution registry.
+
+Responsibilities:
+- Isolate account state.
+- Track account connection state.
+- Track Start/Stop state.
+- Track explicit execution permissions.
+- Prevent cross-account state access.
+- Allow existing positions to be managed independently
+  from permission to open new positions.
+
+IMPORTANT:
+- Does not decide trading strategy.
+- Does not calculate lot sizes.
+- Does not introduce risk-supervisor entry filters.
+- Does not close positions when trading is stopped.
+- Stopping new entries does not disable position management.
+"""
+
 import threading
+
 from datetime import datetime, timezone
-from typing import Dict, Optional
+from typing import Dict
 
 
 def utc_now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def _required_text(value, name):
+    if value is None:
+        raise ValueError(f"{name} is required")
+
+    result = str(value).strip()
+
+    if not result:
+        raise ValueError(f"{name} is required")
+
+    return result
+
+
+def _boolean(value, name):
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be a boolean")
+
+    return value
+
+
 class AccountExecutionRegistry:
     """
-    Isolates execution permissions and trading state per account.
+    Maintains isolated execution permissions and state per account.
 
-    Responsibilities:
-    - Track registered trading accounts.
-    - Track account connection state.
-    - Track bot running/stopped state.
-    - Track risk-supervisor entry blocks.
-    - Track account-specific execution permissions.
-    - Prevent accidental cross-account state access.
-
-    This class does not decide trading strategy or lot sizing.
+    This registry does not own broker connections or positions.
     """
 
     def __init__(self):
         self.accounts: Dict[str, dict] = {}
         self.lock = threading.RLock()
+
+    # ========================================================
+    # ACCOUNT REGISTRATION
+    # ========================================================
 
     def register_account(
         self,
@@ -33,55 +72,46 @@ class AccountExecutionRegistry:
         license_key,
         mt5_login,
         mt5_server,
-        symbol
+        symbol,
     ):
-        account_id = str(account_id)
-
-        if not account_id:
-            raise ValueError("Account ID is required")
-
-        if not license_key:
-            raise ValueError("License key is required")
-
-        if not mt5_login:
-            raise ValueError("MT5 login is required")
-
-        if not mt5_server:
-            raise ValueError("MT5 server is required")
-
-        if not symbol:
-            raise ValueError("Trading symbol is required")
+        account_id = _required_text(account_id, "account_id")
+        license_key = _required_text(license_key, "license_key")
+        mt5_login = _required_text(mt5_login, "mt5_login")
+        mt5_server = _required_text(mt5_server, "mt5_server")
+        symbol = _required_text(symbol, "symbol")
 
         with self.lock:
             existing = self.accounts.get(account_id)
 
-            if existing:
-                if existing["license_key"] != str(license_key):
+            if existing is not None:
+
+                if existing["license_key"] != license_key:
                     raise ValueError(
                         "Account license ownership mismatch"
                     )
 
+                # Do not reset connection, running state or execution
+                # permissions during an ordinary registration update.
                 existing.update({
-                    "mt5_login": str(mt5_login),
-                    "mt5_server": str(mt5_server),
-                    "symbol": str(symbol),
-                    "updated_at": utc_now()
+                    "mt5_login": mt5_login,
+                    "mt5_server": mt5_server,
+                    "symbol": symbol,
+                    "updated_at": utc_now(),
                 })
 
                 return self._public_state(existing)
 
+            now = utc_now()
+
             state = {
                 "account_id": account_id,
-                "license_key": str(license_key),
-                "mt5_login": str(mt5_login),
-                "mt5_server": str(mt5_server),
-                "symbol": str(symbol),
+                "license_key": license_key,
+                "mt5_login": mt5_login,
+                "mt5_server": mt5_server,
+                "symbol": symbol,
 
                 "connected": False,
                 "running": False,
-
-                "entry_blocked": False,
-                "entry_block_reason": None,
 
                 "execution_enabled": True,
 
@@ -89,31 +119,52 @@ class AccountExecutionRegistry:
                 "last_started_at": None,
                 "last_stopped_at": None,
 
-                "created_at": utc_now(),
-                "updated_at": utc_now()
+                "created_at": now,
+                "updated_at": now,
             }
 
             self.accounts[account_id] = state
 
             return self._public_state(state)
 
-    def set_connection_state(self, account_id, connected):
+    # ========================================================
+    # CONNECTION STATE
+    # ========================================================
+
+    def set_connection_state(
+        self,
+        account_id,
+        connected,
+    ):
+        connected = _boolean(connected, "connected")
+
         with self.lock:
             state = self._get(account_id)
 
-            state["connected"] = bool(connected)
+            state["connected"] = connected
 
             if connected:
                 state["last_connection_at"] = utc_now()
+            else:
+                # A disconnected account cannot remain marked
+                # as actively running.
+                state["running"] = False
 
             state["updated_at"] = utc_now()
 
             return self._public_state(state)
 
+    # ========================================================
+    # START
+    # ========================================================
+
     def start_account(self, account_id):
         """
-        Start permission is granted only when the account is
-        connected and execution has not been disabled.
+        Enable new trading only when:
+        - Broker connection is available.
+        - Execution is enabled.
+
+        Original strategy signals remain unchanged.
         """
         with self.lock:
             state = self._get(account_id)
@@ -134,7 +185,18 @@ class AccountExecutionRegistry:
 
             return self._public_state(state)
 
+    # ========================================================
+    # STOP
+    # ========================================================
+
     def stop_account(self, account_id):
+        """
+        Stop permission for new entries.
+
+        Does not close existing positions.
+        Existing positions can still be managed while connected
+        and execution remains enabled.
+        """
         with self.lock:
             state = self._get(account_id)
 
@@ -144,56 +206,50 @@ class AccountExecutionRegistry:
 
             return self._public_state(state)
 
-    def set_entry_block(
+    # ========================================================
+    # EXECUTION PERMISSION
+    # ========================================================
+
+    def set_execution_enabled(
         self,
         account_id,
-        blocked,
-        reason=None
+        enabled,
     ):
         """
-        Record the risk supervisor's permission to block new entries.
+        Explicitly enable or disable broker execution.
 
-        Blocking new entries does not automatically close
-        existing positions.
+        Disabling execution also stops new entries.
+
+        Unlike ordinary Start/Stop, disabling execution prevents
+        broker management actions too. It does not close positions.
         """
+        enabled = _boolean(enabled, "enabled")
+
         with self.lock:
             state = self._get(account_id)
 
-            state["entry_blocked"] = bool(blocked)
-
-            state["entry_block_reason"] = (
-                str(reason)
-                if blocked and reason is not None
-                else None
-            )
-
-            state["updated_at"] = utc_now()
-
-            return self._public_state(state)
-
-    def set_execution_enabled(self, account_id, enabled):
-        """
-        Explicitly enable or disable account execution.
-
-        Disabling execution stops new execution permission.
-        It does not itself close open broker positions.
-        """
-        with self.lock:
-            state = self._get(account_id)
-
-            state["execution_enabled"] = bool(enabled)
+            state["execution_enabled"] = enabled
 
             if not enabled:
                 state["running"] = False
+                state["last_stopped_at"] = utc_now()
 
             state["updated_at"] = utc_now()
 
             return self._public_state(state)
 
+    # ========================================================
+    # NEW POSITION PERMISSION
+    # ========================================================
+
     def can_open_new_position(self, account_id):
         """
-        Check account-level permission before the original
-        entry engine sends a new order.
+        Check operational permission to open a new position.
+
+        This is not a strategy or market-condition filter.
+
+        It must not be combined with spread, confidence,
+        market-intelligence or independent risk-supervisor gates.
         """
         with self.lock:
             state = self._get(account_id)
@@ -202,16 +258,17 @@ class AccountExecutionRegistry:
                 state["connected"]
                 and state["running"]
                 and state["execution_enabled"]
-                and not state["entry_blocked"]
             )
+
+    # ========================================================
+    # EXISTING POSITION MANAGEMENT PERMISSION
+    # ========================================================
 
     def can_manage_existing_positions(self, account_id):
         """
-        Existing positions remain eligible for management even
-        when new entries are blocked.
-
-        The account must still have an active broker connection
-        for live broker actions.
+        Existing positions remain eligible for management after
+        ordinary Stop, provided the broker connection is active
+        and execution has not been explicitly disabled.
         """
         with self.lock:
             state = self._get(account_id)
@@ -220,6 +277,10 @@ class AccountExecutionRegistry:
                 state["connected"]
                 and state["execution_enabled"]
             )
+
+    # ========================================================
+    # ACCOUNT RETRIEVAL
+    # ========================================================
 
     def get_account(self, account_id):
         with self.lock:
@@ -233,14 +294,21 @@ class AccountExecutionRegistry:
                 for account_id, state in self.accounts.items()
             }
 
+    # ========================================================
+    # ACCOUNT REMOVAL
+    # ========================================================
+
     def remove_account(self, account_id):
         """
         Remove local registry state only.
 
-        The caller must first handle broker connections,
-        active positions and persistent account records.
+        Caller must first handle:
+        - Broker connections.
+        - Active positions.
+        - Persistent account records.
+        - Account workers and terminal resources.
         """
-        account_id = str(account_id)
+        account_id = _required_text(account_id, "account_id")
 
         with self.lock:
             state = self.accounts.get(account_id)
@@ -253,12 +321,21 @@ class AccountExecutionRegistry:
                     "Stop the account before removing it"
                 )
 
+            if state["connected"]:
+                raise RuntimeError(
+                    "Disconnect the account before removing it"
+                )
+
             del self.accounts[account_id]
 
             return True
 
+    # ========================================================
+    # INTERNAL LOOKUP
+    # ========================================================
+
     def _get(self, account_id):
-        account_id = str(account_id)
+        account_id = _required_text(account_id, "account_id")
 
         state = self.accounts.get(account_id)
 
@@ -269,18 +346,26 @@ class AccountExecutionRegistry:
 
         return state
 
+    # ========================================================
+    # PUBLIC STATE
+    # ========================================================
+
     @staticmethod
     def _public_state(state):
         """
-        Never expose passwords, API tokens or private credentials.
+        Return a defensive copy without private credentials.
         """
+        private_fields = {
+            "mt5_password",
+            "password",
+            "metaapi_token",
+            "api_token",
+            "api_key",
+            "bridge_token",
+        }
+
         return {
             key: value
             for key, value in state.items()
-            if key not in {
-                "mt5_password",
-                "password",
-                "metaapi_token",
-                "api_token"
-            }
+            if key.lower() not in private_fields
         }
