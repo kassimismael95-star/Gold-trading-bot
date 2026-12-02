@@ -1,22 +1,26 @@
 
-"""Secure SMTP email delivery for Gold Scalper AI.
+"""Secure HTTPS email delivery for Gold Scalper AI.
 
-Supports:
-- SMTP with STARTTLS.
-- SMTP over SSL.
-- Injected email_sender for testing or external providers.
-- Flask configuration and environment-based settings.
-- Strict configuration validation.
-- No logging of passwords, OTPs, or email contents.
+Primary provider:
+- Resend HTTPS API.
+
+Also supports:
+- Injected email_sender for testing.
+- Flask configuration and environment settings.
+- Strict input validation.
+- No SMTP fallback.
+- No logging of passwords, OTPs, API keys, or email contents.
 """
 
-import math
+import json
 import os
-import smtplib
-import ssl
+import urllib.error
+import urllib.request
 
-from email.message import EmailMessage
 from flask import current_app
+
+
+RESEND_API_URL = "https://api.resend.com/emails"
 
 
 def _setting(name, default=None):
@@ -24,7 +28,7 @@ def _setting(name, default=None):
     try:
         if name in current_app.config:
             value = current_app.config.get(name)
-            if value is not None:
+            if value is not None and str(value).strip():
                 return value
     except RuntimeError:
         pass
@@ -32,26 +36,22 @@ def _setting(name, default=None):
     return os.getenv(name, default)
 
 
-def _as_bool(value, default=False):
-    if value is None:
-        return default
+def _resend_api_key():
+    """Prefer the current Render environment variable."""
+    value = os.getenv("RESEND_API_KEY", "").strip()
 
-    if isinstance(value, bool):
+    if value:
         return value
 
-    normalized = str(value).strip().lower()
-
-    if normalized in {"1", "true", "yes", "on", "enabled"}:
-        return True
-
-    if normalized in {"0", "false", "no", "off", "disabled"}:
-        return False
-
-    raise RuntimeError("invalid_boolean_email_setting")
+    try:
+        value = current_app.config.get("RESEND_API_KEY", "")
+        return str(value or "").strip()
+    except RuntimeError:
+        return ""
 
 
 def _validate_address(value, setting_name):
-    """Validate a basic email address and reject header injection."""
+    """Validate an email address and reject header injection."""
     address = str(value or "").strip()
 
     if (
@@ -86,11 +86,88 @@ def _get_sender():
         return None
 
 
+def _send_with_resend(recipient, subject, body):
+    """Send an email using the Resend HTTPS API."""
+
+    api_key = _resend_api_key()
+
+    if not api_key:
+        raise RuntimeError("resend_api_key_not_configured")
+
+    from_addr = _validate_address(
+        _setting("EMAIL_FROM", ""),
+        "EMAIL_FROM",
+    )
+
+    try:
+        timeout = float(_setting("RESEND_TIMEOUT", "20"))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise RuntimeError("invalid_resend_timeout") from exc
+
+    if not 1 <= timeout <= 120:
+        raise RuntimeError("invalid_resend_timeout")
+
+    payload = {
+        "from": from_addr,
+        "to": [recipient],
+        "subject": subject,
+        "text": body,
+    }
+
+    request = urllib.request.Request(
+        RESEND_API_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": "Bearer " + api_key,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(
+            request,
+            timeout=timeout,
+        ) as response:
+            response_body = response.read(100000)
+
+            if response.status not in (200, 201, 202):
+                raise RuntimeError(
+                    "resend_unexpected_http_status_"
+                    + str(response.status)
+                )
+
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(
+            "resend_http_error_" + str(exc.code)
+        ) from None
+
+    except urllib.error.URLError as exc:
+        reason = str(getattr(exc, "reason", "connection_error"))
+        raise RuntimeError(
+            "resend_connection_failed: " + reason[:200]
+        ) from None
+
+    except TimeoutError:
+        raise RuntimeError("resend_request_timed_out") from None
+
+    try:
+        result = json.loads(response_body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise RuntimeError("resend_invalid_response") from None
+
+    if not isinstance(result, dict) or not result.get("id"):
+        raise RuntimeError("resend_message_not_accepted")
+
+    return True
+
+
 def send_email(to, subject, text_body):
     """Send a plain-text email.
 
-    Raises an exception when delivery fails. A successful return means
-    the configured provider accepted the message for delivery.
+    A successful return means the configured provider accepted
+    the message. Delivery to the recipient's inbox is not guaranteed.
     """
 
     recipient = _validate_address(to, "recipient")
@@ -128,91 +205,10 @@ def send_email(to, subject, text_body):
 
         return True
 
-    host = str(_setting("SMTP_HOST", "")).strip()
-    username = str(_setting("SMTP_USERNAME", "")).strip()
-    password = str(_setting("SMTP_PASSWORD", ""))
-
-    from_addr = _validate_address(
-        _setting("EMAIL_FROM", username),
-        "EMAIL_FROM",
+    # Resend is the primary provider.
+    # There is intentionally no SMTP fallback.
+    return _send_with_resend(
+        recipient,
+        subject,
+        body,
     )
-
-    if not host:
-        raise RuntimeError("smtp_host_not_configured")
-
-    if not username and password:
-        raise RuntimeError("smtp_username_required")
-
-    if username and not password:
-        raise RuntimeError("smtp_password_not_configured")
-
-    try:
-        port = int(_setting("SMTP_PORT", "587"))
-        timeout = float(_setting("SMTP_TIMEOUT", "20"))
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise RuntimeError("invalid_smtp_configuration") from exc
-
-    if not 1 <= port <= 65535:
-        raise RuntimeError("invalid_smtp_port")
-
-    if not math.isfinite(timeout) or not 1 <= timeout <= 120:
-        raise RuntimeError("invalid_smtp_timeout")
-
-    use_ssl = _as_bool(
-        _setting("SMTP_USE_SSL", None),
-        False,
-    )
-
-    use_starttls = _as_bool(
-        _setting("SMTP_STARTTLS", None),
-        not use_ssl,
-    )
-
-    if use_ssl and use_starttls:
-        raise RuntimeError(
-            "configure_either_smtp_ssl_or_starttls_not_both"
-        )
-
-    if not use_ssl and not use_starttls:
-        raise RuntimeError(
-            "smtp_tls_required"
-        )
-
-    message = EmailMessage()
-    message["From"] = from_addr
-    message["To"] = recipient
-    message["Subject"] = subject
-    message.set_content(body)
-
-    tls_context = ssl.create_default_context()
-
-    if use_ssl:
-        with smtplib.SMTP_SSL(
-            host=host,
-            port=port,
-            timeout=timeout,
-            context=tls_context,
-        ) as smtp:
-            smtp.ehlo()
-
-            if username:
-                smtp.login(username, password)
-
-            smtp.send_message(message)
-
-    else:
-        with smtplib.SMTP(
-            host=host,
-            port=port,
-            timeout=timeout,
-        ) as smtp:
-            smtp.ehlo()
-            smtp.starttls(context=tls_context)
-            smtp.ehlo()
-
-            if username:
-                smtp.login(username, password)
-
-            smtp.send_message(message)
-
-    return True
