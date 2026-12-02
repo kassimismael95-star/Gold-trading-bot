@@ -29,45 +29,42 @@ def generate_otp():
 
 
 def _pepper():
-    """Read a secure OTP pepper from Flask config or environment."""
+    """Obtain a valid OTP pepper from environment or Flask config."""
 
+    candidates = []
+
+    # Prefer the dedicated Render environment variable.
+    candidates.append(os.environ.get("OTP_PEPPER"))
+
+    # Also check Flask configuration and environment SECRET_KEY.
     try:
         from flask import current_app, has_app_context
 
         if has_app_context():
-            secret = (
-                current_app.config.get("OTP_PEPPER")
-                or current_app.config.get("SECRET_KEY")
-            )
-        else:
-            secret = None
+            candidates.append(current_app.config.get("OTP_PEPPER"))
+            candidates.append(current_app.config.get("SECRET_KEY"))
 
     except ImportError:
-        secret = None
+        pass
 
-    # Render environment variables are read directly as a fallback.
-    secret = (
-        secret
-        or os.environ.get("OTP_PEPPER")
-        or os.environ.get("SECRET_KEY")
+    candidates.append(os.environ.get("SECRET_KEY"))
+
+    # Select the first configured secret with at least 32 bytes.
+    for secret in candidates:
+        if secret is None:
+            continue
+
+        if isinstance(secret, bytes):
+            pepper = secret
+        else:
+            pepper = str(secret).encode("utf-8")
+
+        if len(pepper) >= 32:
+            return pepper
+
+    raise RuntimeError(
+        "No valid OTP_PEPPER or SECRET_KEY of at least 32 bytes is configured."
     )
-
-    if not secret:
-        raise RuntimeError(
-            "OTP_PEPPER or SECRET_KEY must be configured."
-        )
-
-    if isinstance(secret, bytes):
-        pepper = secret
-    else:
-        pepper = str(secret).encode("utf-8")
-
-    if len(pepper) < 32:
-        raise RuntimeError(
-            "OTP pepper must contain at least 32 bytes."
-        )
-
-    return pepper
 
 
 def _normalize_code(code):
