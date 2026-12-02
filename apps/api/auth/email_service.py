@@ -1,16 +1,5 @@
 
-"""Secure HTTPS email delivery for Gold Scalper AI.
-
-Primary provider:
-- Resend HTTPS API.
-
-Also supports:
-- Injected email_sender for testing.
-- Flask configuration and environment settings.
-- Strict input validation.
-- No SMTP fallback.
-- No logging of passwords, OTPs, API keys, or email contents.
-"""
+"""Secure HTTPS email delivery for Gold Scalper AI."""
 
 import json
 import os
@@ -19,17 +8,14 @@ import urllib.request
 
 from flask import current_app
 
-
 RESEND_API_URL = "https://api.resend.com/emails"
 
 
 def _setting(name, default=None):
-    """Read Flask configuration first, then environment variables."""
     try:
-        if name in current_app.config:
-            value = current_app.config.get(name)
-            if value is not None and str(value).strip():
-                return value
+        value = current_app.config.get(name)
+        if value is not None and str(value).strip():
+            return value
     except RuntimeError:
         pass
 
@@ -37,21 +23,19 @@ def _setting(name, default=None):
 
 
 def _resend_api_key():
-    """Prefer the current Render environment variable."""
     value = os.getenv("RESEND_API_KEY", "").strip()
-
     if value:
         return value
 
     try:
-        value = current_app.config.get("RESEND_API_KEY", "")
-        return str(value or "").strip()
+        return str(
+            current_app.config.get("RESEND_API_KEY", "") or ""
+        ).strip()
     except RuntimeError:
         return ""
 
 
 def _validate_address(value, setting_name):
-    """Validate an email address and reject header injection."""
     address = str(value or "").strip()
 
     if (
@@ -78,7 +62,6 @@ def _validate_address(value, setting_name):
 
 
 def _get_sender():
-    """Return an optional injected email provider."""
     try:
         sender = current_app.extensions.get("email_sender")
         return sender if callable(sender) else None
@@ -87,8 +70,6 @@ def _get_sender():
 
 
 def _send_with_resend(recipient, subject, body):
-    """Send an email using the Resend HTTPS API."""
-
     api_key = _resend_api_key()
 
     if not api_key:
@@ -130,7 +111,7 @@ def _send_with_resend(recipient, subject, body):
             request,
             timeout=timeout,
         ) as response:
-            response_body = response.read(100000)
+            response_body = response.read(10000)
 
             if response.status not in (200, 201, 202):
                 raise RuntimeError(
@@ -139,39 +120,43 @@ def _send_with_resend(recipient, subject, body):
                 )
 
     except urllib.error.HTTPError as exc:
+        try:
+            error_body = exc.read(10000).decode(
+                "utf-8",
+                errors="replace",
+            )
+
+            try:
+                error_data = json.loads(error_body)
+                if isinstance(error_data, dict):
+                    error_message = str(
+                        error_data.get("message")
+                        or error_data.get("error")
+                        or error_data.get("name")
+                        or "No error message supplied"
+                    )
+                else:
+                    error_message = str(error_data)
+            except (ValueError, TypeError):
+                error_message = error_body or "No response details"
+
+            error_message = error_message[:1000]
+
+        except Exception:
+            error_message = "No response details available"
+
         raise RuntimeError(
-            "resend_http_error_" + str(exc.code)
+            "resend_http_error_"
+            + str(exc.code)
+            + ": "
+            + error_message
         ) from None
 
-    except urllib.error.HTTPError as exc:
-    try:
-        error_body = exc.read(10000).decode(
-            "utf-8",
-            errors="replace"
-        )
-
-        try:
-            error_data = json.loads(error_body)
-            error_message = str(
-                error_data.get("message")
-                or error_data.get("error")
-                or error_data
-            )
-        except (ValueError, TypeError):
-            error_message = error_body
-
-        # Never include API keys or authorization headers.
-        error_message = error_message[:1000]
-
-    except Exception:
-        error_message = "No response details available"
-
-    raise RuntimeError(
-        "resend_http_error_"
-        + str(exc.code)
-        + ": "
-        + error_message
-    ) from None
+    except urllib.error.URLError as exc:
+        reason = str(getattr(exc, "reason", "connection_error"))
+        raise RuntimeError(
+            "resend_connection_failed: " + reason[:200]
+        ) from None
 
     except TimeoutError:
         raise RuntimeError("resend_request_timed_out") from None
@@ -188,14 +173,7 @@ def _send_with_resend(recipient, subject, body):
 
 
 def send_email(to, subject, text_body):
-    """Send a plain-text email.
-
-    A successful return means the configured provider accepted
-    the message. Delivery to the recipient's inbox is not guaranteed.
-    """
-
     recipient = _validate_address(to, "recipient")
-
     subject = str(subject or "").strip()
     body = str(text_body or "")
 
@@ -214,7 +192,6 @@ def send_email(to, subject, text_body):
     if len(body) > 100000:
         raise ValueError("email_body_too_large")
 
-    # Testing or externally configured provider.
     sender = _get_sender()
 
     if sender is not None:
@@ -229,8 +206,6 @@ def send_email(to, subject, text_body):
 
         return True
 
-    # Resend is the primary provider.
-    # There is intentionally no SMTP fallback.
     return _send_with_resend(
         recipient,
         subject,
