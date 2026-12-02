@@ -140,7 +140,10 @@ async function auth(kind) {
     await loadAccounts();
     await loadLicence();
     await loadSubscriptionStatus();
-    if (typeof checkAdmin === "function") await checkAdmin();
+
+    if (typeof checkAdmin === "function") {
+      await checkAdmin();
+    }
   }
 }
 
@@ -216,7 +219,8 @@ async function loadAccounts() {
   if (!box) return;
 
   try {
-    const response = await api("/api/accounts");    const result = await response.json();
+    const response = await api("/api/accounts");
+    const result = await response.json();
 
     if (!response.ok) {
       box.innerHTML = "<p class='muted'>Sign in first.</p>";
@@ -278,16 +282,6 @@ async function loadAccounts() {
         <button class="secondary"
           onclick="command(${account.id}, 'CLOSE_ALL')">
           Close all & stop
-        </button>
-
-        <button class="secondary"
-          onclick="command(${account.id}, 'EMERGENCY_STOP')">
-          Emergency stop
-        </button>
-
-        <button class="secondary"
-          onclick="command(${account.id}, 'EMERGENCY_RESET')">
-          Reset emergency stop
         </button>
 
         <button class="secondary"
@@ -382,20 +376,9 @@ async function command(id, name) {
   if (name === "CLOSE_ALL") {
     if (!confirm(
       "Close all open positions on this account and stop new entries?"
-    )) return;
-  }
-
-  if (name === "EMERGENCY_STOP") {
-    if (!confirm(
-      "Emergency stop will stop new entries. The EA should continue managing existing positions. Continue?"
-    )) return;
-  }
-
-  if (name === "EMERGENCY_RESET") {
-    if (!confirm(
-      "Reset the emergency stop latch?\n\n" +
-      "This does not start trading. You must separately press START."
-    )) return;
+    )) {
+      return;
+    }
   }
 
   if (
@@ -415,7 +398,8 @@ async function command(id, name) {
 
   const result = await response.json();
 
-    if (response.ok) {    alert(
+  if (response.ok) {
+    alert(
       `${name} command queued. The EA must receive and acknowledge it.`
     );
   } else {
@@ -430,7 +414,9 @@ async function removeAccount(id) {
     "Remove this MT5 account?\n\n" +
     "New entries will stop. If positions remain open, the assigned EA " +
     "must keep managing them until the account is flat and connected."
-  )) return;
+  )) {
+    return;
+  }
 
   const response = await api(`/api/accounts/${id}`, {
     method: "DELETE"
@@ -581,7 +567,9 @@ async function loadLicence() {
 async function regenerateToken(id) {
   if (!confirm(
     "Regenerating the EA token invalidates the old token. Continue?"
-  )) return;
+  )) {
+    return;
+  }
 
   const response = await api(
     `/api/accounts/${id}/ea-token/regenerate`,
@@ -614,7 +602,8 @@ async function verifyEmail() {
 
   const result = await response.json();
 
-  if (el("authMsg")) {    el("authMsg").textContent =
+  if (el("authMsg")) {
+    el("authMsg").textContent =
       result.error || "Email verified.";
   }
 
@@ -634,7 +623,10 @@ async function verifyEmail() {
     await loadAccounts();
     await loadLicence();
     await loadSubscriptionStatus();
-    if (typeof checkAdmin === "function") await checkAdmin();
+
+    if (typeof checkAdmin === "function") {
+      await checkAdmin();
+    }
   }
 }
 
@@ -813,7 +805,9 @@ async function editRisk(id) {
 
   const unsupported = Object.keys(payload).filter(
     key => !allowed.includes(key)
-  );  if (unsupported.length) {
+  );
+
+  if (unsupported.length) {
     alert("Unsupported settings: " + unsupported.join(", "));
     return;
   }
@@ -893,22 +887,27 @@ async function updateCredential(id) {
   await loadAccounts();
 }
 
-
 async function loadSubscriptionStatus() {
   const box = el("subscriptionState");
   if (!box) return;
+
   if (!token) {
     box.textContent = "Sign in to view subscription status.";
     return;
   }
+
   try {
     const response = await api("/api/subscriptions/status");
     const result = await response.json().catch(() => ({}));
+
     if (!response.ok) {
-      box.textContent = result.error || "Could not load subscription status.";
+      box.textContent =
+        result.error || "Could not load subscription status.";
       return;
     }
+
     const sub = result.subscription || {};
+
     box.textContent = result.active
       ? `${sub.plan_code || "Subscription"} · expires ${sub.expires_at || "—"} · ${sub.days_remaining ?? "—"} days left`
       : "No paid subscription active.";
@@ -927,7 +926,10 @@ async function initializeApp() {
     await loadAccounts();
     await loadLicence();
     await loadSubscriptionStatus();
-    if (typeof checkAdmin === "function") await checkAdmin();
+
+    if (typeof checkAdmin === "function") {
+      await checkAdmin();
+    }
   }
 
   setInterval(() => {
