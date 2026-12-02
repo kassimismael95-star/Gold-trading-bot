@@ -23,10 +23,8 @@ OTP_SALT_MIN_LENGTH = 16
 def generate_otp():
     """Generate a cryptographically random four-digit code."""
 
-    return (
-        f"{secrets.randbelow(OTP_ALPHABET_SIZE ** OTP_DIGITS):0"
-        f"{OTP_DIGITS}d}"
-    )
+    number = secrets.randbelow(OTP_ALPHABET_SIZE ** OTP_DIGITS)
+    return f"{number:0{OTP_DIGITS}d}"
 
 
 def _pepper():
