@@ -25,6 +25,7 @@ Never put broker passwords in account.json or VM metadata.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -81,14 +82,14 @@ RESTART_DELAY = max(
 )
 
 MAX_JSON_BYTES = 256_000
-AGENT_VERSION = "1.1.0"
+AGENT_VERSION = "1.2.0"
 
+# Emergency-stop commands are intentionally unsupported.
+# RISK_RESET remains a separate risk-lock reset command.
 ALLOWED_COMMANDS = {
     "START",
     "STOP",
     "CLOSE_ALL",
-    "EMERGENCY_STOP",
-    "EMERGENCY_RESET",
     "RISK_RESET",
     "SETTINGS",
 }
@@ -282,9 +283,6 @@ class GuestConfig:
             data.get("portable_mode", True)
         )
 
-        # The EA must use the same Common Files directory.
-        # Obtain the correct path for this terminal installation
-        # and configure it explicitly.
         common_files_value = data.get(
             "common_files_dir"
         )
@@ -497,9 +495,8 @@ class TerminalSupervisor:
 
     def stop(self) -> None:
 
-        # Deliberately do not terminate MetaTrader here.
-        # An agent restart must not unexpectedly close a
-        # customer's trading terminal or positions.
+        # Do not terminate MetaTrader when the guest agent exits.
+        # Existing positions must remain under terminal management.
 
         logger.info(
             "Terminal supervisor stopped"
@@ -852,7 +849,6 @@ class EAOutboxCollector:
                 )
 
                 if destination.exists():
-                    # Preserve the existing queued event.
                     path.unlink(missing_ok=True)
                     continue
 
