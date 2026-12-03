@@ -1,3 +1,4 @@
+
 "use strict";
 
 let token = localStorage.getItem("gold_token") || "";
@@ -43,7 +44,7 @@ async function api(path, opts = {}) {
         sessionStorage.removeItem("gold_refresh_token");
       }
     } catch {
-      // Return the original response if refresh fails.
+      // Keep the original response if token refresh fails.
     }
   }
 
@@ -131,15 +132,11 @@ async function auth(kind) {
     refreshToken = data.refresh_token || refreshToken;
 
     if (refreshToken) {
-      sessionStorage.setItem(
-        "gold_refresh_token",
-        refreshToken
-      );
+      sessionStorage.setItem("gold_refresh_token", refreshToken);
     }
 
     await loadAccounts();
     await loadLicence();
-    await loadSubscriptionStatus();
 
     if (typeof checkAdmin === "function") {
       await checkAdmin();
@@ -614,15 +611,11 @@ async function verifyEmail() {
     refreshToken = result.refresh_token || refreshToken;
 
     if (refreshToken) {
-      sessionStorage.setItem(
-        "gold_refresh_token",
-        refreshToken
-      );
+      sessionStorage.setItem("gold_refresh_token", refreshToken);
     }
 
     await loadAccounts();
     await loadLicence();
-    await loadSubscriptionStatus();
 
     if (typeof checkAdmin === "function") {
       await checkAdmin();
@@ -731,7 +724,7 @@ async function logout() {
 async function loadTradeHistory() {
   const response = await api("/api/dashboard/trades");
   const result = await response.json();
-  const box = el("paymentHistory");
+  const box = el("tradeHistory");
 
   if (!box) return;
 
@@ -887,35 +880,6 @@ async function updateCredential(id) {
   await loadAccounts();
 }
 
-async function loadSubscriptionStatus() {
-  const box = el("subscriptionState");
-  if (!box) return;
-
-  if (!token) {
-    box.textContent = "Sign in to view subscription status.";
-    return;
-  }
-
-  try {
-    const response = await api("/api/subscriptions/status");
-    const result = await response.json().catch(() => ({}));
-
-    if (!response.ok) {
-      box.textContent =
-        result.error || "Could not load subscription status.";
-      return;
-    }
-
-    const sub = result.subscription || {};
-
-    box.textContent = result.active
-      ? `${sub.plan_code || "Subscription"} · expires ${sub.expires_at || "—"} · ${sub.days_remaining ?? "—"} days left`
-      : "No paid subscription active.";
-  } catch {
-    box.textContent = "Subscription service unavailable.";
-  }
-}
-
 async function initializeApp() {
   ensureAccountModeControl();
   ensureLicenceReturnControl();
@@ -925,7 +889,6 @@ async function initializeApp() {
   if (token) {
     await loadAccounts();
     await loadLicence();
-    await loadSubscriptionStatus();
 
     if (typeof checkAdmin === "function") {
       await checkAdmin();
@@ -936,7 +899,6 @@ async function initializeApp() {
     if (token) {
       loadAccounts();
       loadLicence();
-      loadSubscriptionStatus();
     }
   }, 15000);
 }
