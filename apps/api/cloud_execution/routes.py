@@ -1,36 +1,43 @@
 
 """
-Gold Scalper AI - Cloud Execution API
+Gold Scalper AI - Exness MT5 VPS Integration
 File: apps/api/cloud_execution/routes.py
 
-Purpose:
-- Provision one Google Cloud Windows machine per Exness MT4/MT5 account.
-- Keep machine records linked to the correct customer account.
-- Report machine status.
-- Request safe machine deletion.
-- Never return broker passwords through customer-facing endpoints.
+Architecture:
+- Render hosts the Gold Scalper AI backend.
+- Exness VPS hosts the Exness MT5 terminal and Gold Scalper EA.
+- The EA communicates directly with Render through the existing
+  /api/ea endpoints using its account-specific token.
+- This API reports EA connection and broker status.
+- Exness VPS provisioning and terminal installation are managed
+  through Exness, not through this application.
 
-IMPORTANT:
-The Windows guest agent still needs a separate secure enrollment and
-credential-delivery implementation. Provisioning a VM does NOT mean the
-Exness terminal is logged in or that the EA is running.
+Security:
+- Never return broker passwords or encrypted credentials.
+- Never return EA tokens through these endpoints.
+- Each customer can access only their own account, unless admin.
+- MT5 only. MT4 and other execution platforms are rejected.
+
+Important:
+- A heartbeat confirms EA communication, not the identity of the
+  VPS provider. Exness VPS status itself cannot be verified by Render.
+- Existing EA entry strategy and signal calculations are untouched.
 """
 
 from __future__ import annotations
 
-import logging
-import re
 from datetime import datetime, timezone
-from typing import Any
+import logging
 
 from flask import Blueprint, current_app, jsonify, request
 from flask_jwt_extended import jwt_required
-from sqlalchemy.exc import IntegrityError
 
-from ..extensions import db
-from ..models import TradingAccount, AccountCredential
-from ..security import current_user, owner_account
-from ..licences.service import can_start_new_entries
+from ..models import (
+    TradingAccount,
+    AccountCredential,
+    AccountTelemetry,
+)
+from ..security import owner_account
 
 
 logger = logging.getLogger(__name__)
@@ -41,141 +48,12 @@ bp = Blueprint(
     url_prefix="/api/cloud-execution",
 )
 
-SUPPORTED_PLATFORMS = {"MT4", "MT5"}
-SUPPORTED_BROKERS = {"EXNESS", "EXNESS.COM"}
+SUPPORTED_BROKERS = {
+    "EXNESS",
+    "EXNESS.COM",
+}
 
-ACCOUNT_ID_PATTERN = re.compile(r"^[1-9][0-9]{0,17}$")
-
-
-# ============================================================
-# DATABASE MODEL
-# ============================================================
-
-class CloudExecutionMachine(db.Model):
-    """
-    One managed Google Cloud machine per TradingAccount.
-
-    Add this table through a database migration before deploying
-    this route to production. Do not rely on create_all() to update
-    an existing production database.
-    """
-
-    __tablename__ = "cloud_execution_machines"
-
-    id = db.Column(db.Integer, primary_key=True)
-
-    account_id = db.Column(
-        db.Integer,
-        db.ForeignKey("trading_accounts.id", ondelete="CASCADE"),
-        nullable=False,
-        unique=True,
-        index=True,
-    )
-
-    provider = db.Column(
-        db.String(30),
-        nullable=False,
-        default="GOOGLE_CLOUD",
-    )
-
-    platform = db.Column(
-        db.String(10),
-        nullable=False,
-    )
-
-    instance_name = db.Column(
-        db.String(120),
-        nullable=True,
-        unique=True,
-    )
-
-    project_id = db.Column(
-        db.String(150),
-        nullable=True,
-    )
-
-    zone = db.Column(
-        db.String(100),
-        nullable=True,
-    )
-
-    machine_type = db.Column(
-        db.String(100),
-        nullable=True,
-    )
-
-    status = db.Column(
-        db.String(30),
-        nullable=False,
-        default="PENDING",
-        index=True,
-    )
-
-    terminal_status = db.Column(
-        db.String(30),
-        nullable=False,
-        default="NOT_INSTALLED",
-    )
-
-    broker_status = db.Column(
-        db.String(30),
-        nullable=False,
-        default="NOT_CONNECTED",
-    )
-
-    last_error = db.Column(
-        db.Text,
-        nullable=True,
-    )
-
-    created_at = db.Column(
-        db.DateTime(timezone=True),
-        nullable=False,
-        default=lambda: datetime.now(timezone.utc),
-    )
-
-    updated_at = db.Column(
-        db.DateTime(timezone=True),
-        nullable=False,
-        default=lambda: datetime.now(timezone.utc),
-        onupdate=lambda: datetime.now(timezone.utc),
-    )
-
-    last_heartbeat = db.Column(
-        db.DateTime(timezone=True),
-        nullable=True,
-    )
-
-    def to_public_dict(self):
-        """
-        Safe customer-facing representation.
-        Never include credentials, tokens, passwords or secrets.
-        """
-        return {
-            "id": self.id,
-            "account_id": self.account_id,
-            "provider": self.provider,
-            "platform": self.platform,
-            "instance_name": self.instance_name,
-            "zone": self.zone,
-            "machine_type": self.machine_type,
-            "status": self.status,
-            "terminal_status": self.terminal_status,
-            "broker_status": self.broker_status,
-            "last_error": self.last_error,
-            "created_at": (
-                self.created_at.isoformat()
-                if self.created_at else None
-            ),
-            "updated_at": (
-                self.updated_at.isoformat()
-                if self.updated_at else None
-            ),
-            "last_heartbeat": (
-                self.last_heartbeat.isoformat()
-                if self.last_heartbeat else None
-            ),
-        }
+HEARTBEAT_TIMEOUT_SECONDS = 90
 
 
 # ============================================================
@@ -193,52 +71,74 @@ def error_response(message, status_code):
     }), status_code
 
 
-def normalize_platform(value):
-    platform = str(value or "").strip().upper()
+def normalize_datetime(value):
+    if value is None:
+        return None
 
-    aliases = {
-        "METATRADER4": "MT4",
-        "META TRADER 4": "MT4",
-        "METATRADER5": "MT5",
-        "META TRADER 5": "MT5",
-    }
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
 
-    platform = aliases.get(platform, platform)
-
-    if platform not in SUPPORTED_PLATFORMS:
-        raise ValueError("platform_must_be_MT4_or_MT5")
-
-    return platform
+    return value.astimezone(timezone.utc)
 
 
-def validate_exness_account(account):
+def is_recent(timestamp):
+    timestamp = normalize_datetime(timestamp)
+
+    if timestamp is None:
+        return False
+
+    age = (utc_now() - timestamp).total_seconds()
+
+    return 0 <= age <= HEARTBEAT_TIMEOUT_SECONDS
+
+
+def validate_exness_mt5_account(account):
     """
-    Validate the selected account before provisioning.
-
-    This application supports Exness MT4 and Exness MT5 terminals.
-    It does not treat an MT4 account as an MT5 account.
+    Only Exness MT5 accounts are supported by this integration.
     """
 
-    platform = normalize_platform(account.platform)
+    platform = str(
+        account.platform or ""
+    ).strip().upper()
 
-    broker = str(account.broker or "").strip().upper()
+    broker = str(
+        account.broker or ""
+    ).strip().upper()
+
+    if platform != "MT5":
+        raise ValueError("exness_mt5_only")
 
     if broker not in SUPPORTED_BROKERS:
         raise ValueError("only_exness_accounts_are_supported")
 
-    if not account.login or not str(account.login).isdigit():
-        raise ValueError("valid_exness_login_required")
-
-    if not account.server:
-        raise ValueError("exact_exness_server_required")
-
     if account.is_deleted:
         raise ValueError("account_is_deleted")
 
-    return platform
+    login = str(account.login or "").strip()
+
+    if not login.isdigit():
+        raise ValueError("valid_exness_mt5_login_required")
+
+    server = str(account.server or "").strip()
+
+    if not server:
+        raise ValueError("exact_exness_mt5_server_required")
+
+    return {
+        "platform": "MT5",
+        "broker": "Exness",
+        "login": login,
+        "server": server,
+    }
 
 
 def get_active_credential(account_id):
+    """
+    Check that encrypted credentials exist.
+
+    The password is never decrypted or returned by this module.
+    """
+
     credential = AccountCredential.query.filter_by(
         account_id=account_id
     ).first()
@@ -249,109 +149,143 @@ def get_active_credential(account_id):
     if getattr(credential, "revoked", False):
         return None
 
-    if not getattr(credential, "password_ciphertext", None):
+    if not getattr(
+        credential,
+        "password_ciphertext",
+        None,
+    ):
         return None
 
     return credential
 
 
-def get_execution_manager():
-    """
-    Prefer an application-injected manager.
-
-    The application factory should eventually initialize:
-        app.extensions["cloud_execution_manager"]
-
-    Fallback import expects the folder to be named:
-        services/cloud_execution/worker.py
-
-    Python package names cannot contain a hyphen. If your current
-    folder is services/cloud-execution, rename it to
-    services/cloud_execution before using this import.
-    """
-
-    manager = current_app.extensions.get(
-        "cloud_execution_manager"
-    )
-
-    if manager is not None:
-        return manager
-
-    try:
-        from services.cloud_execution.worker import (
-            GoogleCloudExecutionManager,
-        )
-
-        manager = GoogleCloudExecutionManager()
-
-        current_app.extensions[
-            "cloud_execution_manager"
-        ] = manager
-
-        return manager
-
-    except Exception:
-        logger.exception(
-            "Google Cloud execution manager could not be loaded"
-        )
-        raise RuntimeError(
-            "cloud_execution_manager_not_configured"
-        )
-
-
-def extract_instance_value(instance, key, default=None):
-    if isinstance(instance, dict):
-        return instance.get(key, default)
-
-    return getattr(instance, key, default)
-
-
-def ensure_machine_record(account, platform):
-    machine = CloudExecutionMachine.query.filter_by(
-        account_id=account.id
+def get_account_telemetry(account_id):
+    return AccountTelemetry.query.filter_by(
+        account_id=account_id
     ).first()
 
-    if machine is None:
-        machine = CloudExecutionMachine(
-            account_id=account.id,
-            platform=platform,
-            provider="GOOGLE_CLOUD",
-            status="PENDING",
-        )
 
-        db.session.add(machine)
-        db.session.flush()
-
-    return machine
-
-
-def audit_event(event_name, account, details=None):
+def get_public_api_url():
     """
-    Audit failures must not expose credentials.
+    Use an explicitly configured public URL when available.
+    Otherwise use the URL through which this request arrived.
     """
 
-    try:
-        from ..security.audit_service import record_audit
+    configured = current_app.config.get(
+        "PUBLIC_API_BASE_URL"
+    )
 
-        user = current_user()
+    if configured:
+        return str(configured).strip().rstrip("/")
 
-        record_audit(
-            event_name,
-            user.id,
-            "account",
-            account.id,
-            details or {},
-            request.remote_addr,
-        )
+    return request.url_root.rstrip("/")
 
-    except Exception:
-        logger.exception(
-            "Could not write cloud execution audit event"
-        )
+
+def account_connection_status(account):
+    """
+    Determine whether the EA is currently communicating with Render.
+
+    A fresh heartbeat and broker-connected telemetry are required
+    before reporting the account as connected.
+    """
+
+    telemetry = get_account_telemetry(account.id)
+
+    heartbeat_time = (
+        telemetry.updated_at
+        if telemetry is not None
+        else account.last_seen
+    )
+
+    heartbeat_online = is_recent(heartbeat_time)
+
+    broker_connected = bool(
+        telemetry is not None
+        and telemetry.connected_to_broker
+    )
+
+    ea_connected = (
+        heartbeat_online
+        and broker_connected
+        and not account.is_deleted
+    )
+
+    if account.is_deleted:
+        connection_state = "ACCOUNT_REMOVED"
+    elif not heartbeat_online:
+        connection_state = "EA_OFFLINE"
+    elif not broker_connected:
+        connection_state = "BROKER_DISCONNECTED"
+    else:
+        connection_state = "CONNECTED"
+
+    return {
+        "provider": "EXNESS",
+        "execution_platform": "MT5",
+        "vps_type": "EXNESS_VPS",
+        "vps_provisioning_managed_by": "EXNESS",
+        "vps_identity_verified": False,
+        "ea_connected": ea_connected,
+        "broker_connected": broker_connected,
+        "heartbeat_online": heartbeat_online,
+        "connection_state": connection_state,
+        "last_heartbeat": (
+            heartbeat_time.isoformat()
+            if heartbeat_time else None
+        ),
+        "terminal_status": (
+            "RUNNING" if heartbeat_online else "UNKNOWN"
+        ),
+        "broker_status": (
+            "CONNECTED"
+            if broker_connected and heartbeat_online
+            else "NOT_CONNECTED"
+        ),
+    }
+
+
+def public_account_status(account):
+    telemetry = get_account_telemetry(account.id)
+
+    result = {
+        "account_id": account.id,
+        "broker": "Exness",
+        "platform": "MT5",
+        "login": account.login,
+        "server": account.server,
+        "mode": account.mode,
+        "desired_state": account.desired_state,
+        "actual_state": account.actual_state,
+        "is_deleted": account.is_deleted,
+        "connection": account_connection_status(account),
+        "telemetry": None,
+    }
+
+    if telemetry is not None:
+        result["telemetry"] = {
+            "balance": str(telemetry.balance),
+            "equity": str(telemetry.equity),
+            "free_margin": str(telemetry.free_margin),
+            "floating_pnl": str(telemetry.floating_pnl),
+            "open_positions_count": (
+                telemetry.open_positions_count
+            ),
+            "active_symbol": telemetry.active_symbol,
+            "entries_enabled": telemetry.entries_enabled,
+            "connected_to_broker": (
+                telemetry.connected_to_broker
+            ),
+            "updated_at": (
+                telemetry.updated_at.isoformat()
+                if telemetry.updated_at else None
+            ),
+        }
+
+    return result
 
 
 # ============================================================
-# PROVISION ACCOUNT MACHINE
+# PREPARE EXNESS VPS CONNECTION
 # ============================================================
 
 @bp.post("/accounts/<int:account_id>/provision")
@@ -359,22 +293,17 @@ def audit_event(event_name, account, details=None):
 @owner_account
 def provision_account(account):
     """
-    Provision a dedicated Google Cloud Windows VM for one account.
+    Prepare an account for use on Exness VPS.
 
-    The customer must already have registered the Exness account.
-    The account's encrypted credential must exist.
+    This does NOT create a VPS. Exness provides and manages
+    the VPS. The customer must activate it through Exness.
 
-    This endpoint does not return the trading password.
+    The existing EA connects directly to the Render API.
     """
 
-    if not can_start_new_entries(account.owner_id):
-        return error_response(
-            "active_licence_or_subscription_required",
-            403,
-        )
-
     try:
-        platform = validate_exness_account(account)
+        validate_exness_mt5_account(account)
+
     except ValueError as exc:
         return error_response(str(exc), 400)
 
@@ -382,232 +311,146 @@ def provision_account(account):
 
     if credential is None:
         return error_response(
-            "active_encrypted_exness_credential_required",
+            "active_encrypted_exness_mt5_credential_required",
             400,
         )
 
-    existing = CloudExecutionMachine.query.filter_by(
-        account_id=account.id
-    ).first()
-
-    if existing and existing.status in {
-        "PROVISIONING",
-        "RUNNING",
-        "STOPPING",
-    }:
-        return jsonify({
-            "ok": True,
-            "message": "machine_already_exists",
-            "machine": existing.to_public_dict(),
-        }), 200
-
-    try:
-        manager = get_execution_manager()
-
-        from services.cloud_execution.worker import (
-            ExecutionMachineConfig,
-        )
-
-        config = ExecutionMachineConfig(
-            account_id=str(account.id),
-            platform=platform,
-        )
-
-        machine = ensure_machine_record(
-            account,
-            platform,
-        )
-
-        machine.platform = platform
-        machine.status = "PROVISIONING"
-        machine.last_error = None
-
-        # Do not commit a fake RUNNING status.
-        db.session.commit()
-
-        # The manager creates the Windows VM.
-        # It does not, by itself, prove terminal login or EA readiness.
-        instance = manager.provision_account(config)
-
-        instance_name = extract_instance_value(
-            instance,
-            "name",
-        )
-
-        instance_zone = extract_instance_value(
-            instance,
-            "zone",
-        )
-
-        instance_status = extract_instance_value(
-            instance,
-            "status",
-            "PROVISIONING",
-        )
-
-        machine.instance_name = (
-            str(instance_name)[:120]
-            if instance_name else None
-        )
-
-        machine.zone = (
-            str(instance_zone)
-            if instance_zone else None
-        )
-
-        machine.status = (
-            str(instance_status).upper()
-            if instance_status else "PROVISIONING"
-        )
-
-        machine.terminal_status = "NOT_INSTALLED"
-        machine.broker_status = "NOT_CONNECTED"
-
-        machine.updated_at = utc_now()
-
-        audit_event(
-            "cloud_execution.machine.provision_requested",
-            account,
-            {
-                "platform": platform,
-                "provider": "GOOGLE_CLOUD",
-            },
-        )
-
-        db.session.commit()
-
-        return jsonify({
-            "ok": True,
-            "message": "cloud_machine_provisioning_started",
-            "notice": (
-                "The Windows machine is being provisioned. "
-                "Exness terminal installation, broker login and "
-                "EA verification are separate required steps."
-            ),
-            "machine": machine.to_public_dict(),
-        }), 202
-
-    except Exception as exc:
-        db.session.rollback()
-
-        logger.exception(
-            "Cloud machine provisioning failed for account %s",
-            account.id,
-        )
-
-        machine = CloudExecutionMachine.query.filter_by(
-            account_id=account.id
-        ).first()
-
-        if machine:
-            machine.status = "ERROR"
-            machine.last_error = (
-                "Cloud provisioning failed. Check server logs."
-            )
-            machine.updated_at = utc_now()
-
-            try:
-                db.session.commit()
-            except Exception:
-                db.session.rollback()
-
-        # Do not return raw provider errors to customers.
+    if not account.ea_token_hash:
         return error_response(
-            "cloud_machine_provisioning_failed",
-            502,
+            "ea_account_token_not_configured",
+            409,
         )
+
+    if not account.ea_token_ciphertext:
+        return error_response(
+            "ea_account_token_not_configured",
+            409,
+        )
+
+    mode = str(account.mode or "").strip().lower()
+
+    if mode not in {"demo", "live"}:
+        return error_response(
+            "account_mode_must_be_demo_or_live",
+            400,
+        )
+
+    api_url = get_public_api_url()
+
+    return jsonify({
+        "ok": True,
+        "message": "exness_mt5_vps_setup_ready",
+        "notice": (
+            "No VPS was created by this application. "
+            "Activate and access your Exness VPS through Exness. "
+            "Run the Gold Scalper EA in its MT5 terminal and "
+            "configure it to communicate with this Render API."
+        ),
+        "provider": "EXNESS",
+        "platform": "MT5",
+        "account_id": account.id,
+        "ea_settings": {
+            "InpApiBaseUrl": api_url,
+            "InpAgentId": f"exness-vps-{account.id}",
+            "InpAccountId": account.id,
+            "InpRequiredAccountMode": (
+                "ACCOUNT_TRADE_MODE_REAL"
+                if mode == "live"
+                else "ACCOUNT_TRADE_MODE_DEMO"
+            ),
+            "InpStartEnabled": False,
+        },
+        "ea_token_configured": True,
+        "ea_token_notice": (
+            "Use the account-specific EA token previously issued "
+            "when the trading account was registered. This endpoint "
+            "never reveals or regenerates that token."
+        ),
+        "setup_requirements": [
+            "Activate the Exness VPS through Exness.",
+            "Open the Exness MT5 terminal on that VPS.",
+            "Log in to the matching Exness MT5 trading account.",
+            "Install and attach the compiled Gold Scalper EA.",
+            "Allow the Render API URL in MT5 WebRequest settings.",
+            "Enter the matching account ID and EA token in the EA.",
+            "Wait for a successful heartbeat before starting trading.",
+        ],
+        "connection": account_connection_status(account),
+    }), 200
 
 
 # ============================================================
-# MACHINE STATUS
+# ACCOUNT / EXNESS VPS STATUS
 # ============================================================
 
 @bp.get("/accounts/<int:account_id>/status")
 @jwt_required()
 @owner_account
 def account_machine_status(account):
-    machine = CloudExecutionMachine.query.filter_by(
-        account_id=account.id
-    ).first()
+    """
+    Report the account's EA and broker connection status.
 
-    if machine is None:
-        return jsonify({
-            "ok": True,
-            "provisioned": False,
-            "status": "NOT_PROVISIONED",
-            "account_id": account.id,
-            "platform": account.platform,
-        }), 200
+    Does not claim to inspect or control the Exness VPS itself.
+    """
+
+    try:
+        validate_exness_mt5_account(account)
+
+    except ValueError as exc:
+        return error_response(str(exc), 400)
 
     return jsonify({
         "ok": True,
-        "provisioned": True,
-        "machine": machine.to_public_dict(),
+        "provider": "EXNESS",
+        "platform": "MT5",
+        "vps_type": "EXNESS_VPS",
+        "vps_provisioned_by_application": False,
+        "account": public_account_status(account),
     }), 200
 
 
 # ============================================================
-# REFRESH PROVIDER STATUS
+# REFRESH CONNECTION STATUS
 # ============================================================
 
 @bp.post("/accounts/<int:account_id>/refresh-status")
 @jwt_required()
 @owner_account
 def refresh_machine_status(account):
-    machine = CloudExecutionMachine.query.filter_by(
-        account_id=account.id
-    ).first()
-
-    if machine is None:
-        return error_response(
-            "cloud_machine_not_found",
-            404,
-        )
+    """
+    Refresh status using the latest EA heartbeat already stored
+    in the database. The EA itself reports to /api/ea/events.
+    """
 
     try:
-        manager = get_execution_manager()
+        validate_exness_mt5_account(account)
 
-        provider_status = manager.get_status(
-            str(account.id)
-        )
+    except ValueError as exc:
+        return error_response(str(exc), 400)
 
-        if isinstance(provider_status, dict):
-            status = provider_status.get("status")
-        else:
-            status = getattr(
-                provider_status,
-                "status",
-                None,
-            )
-
-        if status:
-            machine.status = str(status).upper()
-
-        machine.updated_at = utc_now()
-
-        db.session.commit()
+    try:
+        db_status = public_account_status(account)
 
         return jsonify({
             "ok": True,
-            "machine": machine.to_public_dict(),
+            "message": "connection_status_refreshed",
+            "account": db_status,
         }), 200
 
     except Exception:
-        db.session.rollback()
-
         logger.exception(
-            "Could not refresh cloud status for account %s",
+            "Could not refresh Exness MT5 status for account %s",
             account.id,
         )
 
         return error_response(
-            "cloud_status_refresh_failed",
-            502,
+            "exness_mt5_status_refresh_failed",
+            500,
         )
 
 
 # ============================================================
-# REQUEST MACHINE DELETION
+# VPS DELETION PROTECTION
 # ============================================================
 
 @bp.delete("/accounts/<int:account_id>/machine")
@@ -615,131 +458,42 @@ def refresh_machine_status(account):
 @owner_account
 def delete_account_machine(account):
     """
-    Requests deletion of the dedicated VM.
+    The application must never pretend to delete an Exness VPS.
 
-    A machine must not be deleted while the account has open
-    positions or while the broker connection is required to
-    manage existing positions.
-
-    This endpoint deliberately requires an explicit confirmation.
+    VPS subscriptions and VPS deletion are managed through Exness.
+    This endpoint is retained for compatibility with the old route.
     """
 
-    data = request.get_json(silent=True) or {}
-
-    if data.get("confirm") is not True:
-        return error_response(
-            "explicit_confirmation_required",
-            400,
-        )
-
-    machine = CloudExecutionMachine.query.filter_by(
-        account_id=account.id
-    ).first()
-
-    if machine is None:
-        return jsonify({
-            "ok": True,
-            "message": "no_cloud_machine_exists",
-        }), 200
-
-    if account.agent_id is not None:
-        return error_response(
-            "account_is_still_assigned_to_an_execution_worker",
-            409,
-        )
-
-    # Do not delete the only machine managing open positions.
-    from ..models import AccountTelemetry
-
-    telemetry = AccountTelemetry.query.filter_by(
-        account_id=account.id
-    ).first()
-
-    if telemetry is None:
-        return error_response(
-            "recent_flat_account_telemetry_required_before_machine_deletion",
-            409,
-        )
-
-    if telemetry.open_positions_count != 0:
-        return error_response(
-            "open_positions_must_be_closed_before_machine_deletion",
-            409,
-        )
-
-    if not telemetry.connected_to_broker:
-        return error_response(
-            "broker_connection_must_be_verified_before_machine_deletion",
-            409,
-        )
-
     try:
-        manager = get_execution_manager()
+        validate_exness_mt5_account(account)
 
-        machine.status = "STOPPING"
-        machine.updated_at = utc_now()
-        db.session.commit()
+    except ValueError as exc:
+        return error_response(str(exc), 400)
 
-        manager.delete_account_machine(
-            str(account.id),
-            confirm=True,
-        )
-
-        machine.status = "DELETION_REQUESTED"
-        machine.terminal_status = "STOPPED"
-        machine.broker_status = "DISCONNECTED"
-        machine.updated_at = utc_now()
-
-        audit_event(
-            "cloud_execution.machine.deletion_requested",
-            account,
-            {
-                "provider": "GOOGLE_CLOUD",
-            },
-        )
-
-        db.session.commit()
-
-        return jsonify({
-            "ok": True,
-            "message": "machine_deletion_requested",
-            "machine": machine.to_public_dict(),
-        }), 202
-
-    except Exception:
-        db.session.rollback()
-
-        logger.exception(
-            "Machine deletion failed for account %s",
-            account.id,
-        )
-
-        return error_response(
-            "cloud_machine_deletion_failed",
-            502,
-        )
+    return error_response(
+        "exness_vps_is_managed_directly_through_exness",
+        409,
+    )
 
 
 # ============================================================
-# ADMIN / HEALTH ENDPOINT
+# HEALTH
 # ============================================================
 
 @bp.get("/health")
 def cloud_execution_health():
     """
-    Does not expose cloud credentials or project secrets.
+    Public health endpoint. Contains no credentials or secrets.
     """
 
-    configured = (
-        "cloud_execution_manager"
-        in current_app.extensions
-    )
-
     return jsonify({
-        "service": "gold-scalper-cloud-execution",
+        "service": "gold-scalper-exness-mt5-integration",
         "status": "online",
-        "manager_initialized": configured,
-        "supported_broker": "Exness",
-        "supported_platforms": ["MT4", "MT5"],
-        "one_machine_per_account": True,
+        "provider": "EXNESS",
+        "platform": "MT5",
+        "vps_management": "EXNESS_MANAGED",
+        "backend": "RENDER",
+        "ea_communication": "DIRECT_TO_RENDER_API",
+        "automatic_vps_provisioning": False,
+        "supported_platforms": ["MT5"],
     }), 200
