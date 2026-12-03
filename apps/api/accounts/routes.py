@@ -1,5 +1,6 @@
 
 import hashlib
+import json
 import re
 import secrets
 
@@ -22,15 +23,170 @@ from ..licences.service import can_start_new_entries
 
 bp = Blueprint("accounts", __name__, url_prefix="/api/accounts")
 
+SUPPORTED_PLATFORMS = {"MT4", "MT5", "EXNESS_API"}
+EA_PLATFORMS = {"MT4", "MT5"}
+MAX_CREDENTIAL_LENGTH = 2048
+
+
+# ============================================================
+# GENERAL HELPERS
+# ============================================================
 
 def live_trading_allowed():
     return bool(current_app.config.get("ALLOW_LIVE_TRADING", False))
 
 
+def normalize_platform(value):
+    value = str(value or "MT5").strip().upper()
+
+    aliases = {
+        "EXNESS": "EXNESS_API",
+        "EXNESS API": "EXNESS_API",
+        "EXNESS-API": "EXNESS_API",
+        "METATRADER 4": "MT4",
+        "METATRADER4": "MT4",
+        "METATRADER 5": "MT5",
+        "METATRADER5": "MT5",
+    }
+
+    return aliases.get(value, value)
+
+
+def validate_label(value):
+    value = str(value or "").strip()
+    return value if 1 <= len(value) <= 80 else None
+
+
+def validate_symbol(value):
+    value = str(value or "AUTO").strip()
+
+    if not re.fullmatch(r"AUTO|[A-Za-z0-9._-]{1,40}", value):
+        return None
+
+    return value
+
+
+def validate_mode(value):
+    value = str(value or "demo").strip().lower()
+
+    if value not in ("demo", "live"):
+        return None
+
+    return value
+
+
+def validate_login(value):
+    value = str(value or "").strip()
+
+    if not value or len(value) > 40:
+        return None
+
+    if not value.isdigit():
+        return None
+
+    return value
+
+
+def validate_server(value):
+    value = str(value or "").strip()
+
+    if not re.fullmatch(r"[A-Za-z0-9 ._-]{1,120}", value):
+        return None
+
+    return value
+
+
+def validate_password(value):
+    if not isinstance(value, str):
+        return None
+
+    if (
+        not value
+        or len(value) > 512
+        or "\r" in value
+        or "\n" in value
+    ):
+        return None
+
+    return value
+
+
+def get_encrypted_credential(platform, credential_data, account_id):
+    """
+    Encrypt credentials using the platform-specific vault.
+
+    MT4/MT5:
+        Store the terminal trading password.
+
+    EXNESS_API:
+        Store a JSON credential bundle for the dedicated API
+        connector. Its exact fields must be validated by that
+        connector before it can authenticate.
+    """
+
+    from ..security.credential_vault import seal_credential
+
+    serialized = json.dumps(
+        credential_data,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+
+    if not serialized or len(serialized) > MAX_CREDENTIAL_LENGTH:
+        raise ValueError("credential_payload_invalid")
+
+    ciphertext = seal_credential(
+        serialized,
+        platform,
+        account_id,
+    )
+
+    if not ciphertext:
+        raise RuntimeError("credential_encryption_failed")
+
+    return ciphertext
+
+
+def preflight_encryption(platform, credential_data):
+    """
+    Test that the configured encryption key is usable before
+    creating the account.
+
+    This preflight ciphertext is discarded.
+    """
+
+    from ..security.credential_vault import seal_credential
+
+    serialized = json.dumps(
+        credential_data,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+
+    seal_credential(
+        serialized,
+        platform,
+        None,
+    )
+
+
+def create_ea_token():
+    token = secrets.token_urlsafe(32)
+
+    return (
+        token,
+        hashlib.sha256(token.encode()).hexdigest(),
+    )
+
+
 def _fresh_broker_flat(account_id, now=None):
-    """True only when recent broker telemetry proves the account is flat."""
+    """Require recent connected telemetry proving no open positions."""
+
     now = now or datetime.now(timezone.utc)
-    telemetry = AccountTelemetry.query.filter_by(account_id=account_id).first()
+
+    telemetry = AccountTelemetry.query.filter_by(
+        account_id=account_id
+    ).first()
 
     if telemetry is None or telemetry.updated_at is None:
         return False
@@ -50,23 +206,57 @@ def _fresh_broker_flat(account_id, now=None):
     )
 
 
+def record_account_audit(action, user_id, account_id, details=None):
+    from ..security.audit_service import record_audit
+
+    record_audit(
+        action,
+        user_id,
+        "account",
+        account_id,
+        details or {},
+        request.remote_addr,
+    )
+
+
+def encryption_error_response():
+    current_app.logger.error(
+        "Account credential encryption is unavailable"
+    )
+
+    return jsonify(
+        error="credential_encryption_not_configured",
+        message=(
+            "Configure CREDENTIAL_ENCRYPTION_KEY as a URL-safe "
+            "base64-encoded 32-byte key in the API environment."
+        ),
+    ), 503
+
+
+# ============================================================
+# LIST ACCOUNTS
+# ============================================================
+
 @bp.get("")
 @jwt_required()
 def list_accounts():
     user = current_user()
 
     rows = TradingAccount.query.filter_by(
-        owner_id=user.id
+        owner_id=user.id,
+        is_deleted=False,
+    ).order_by(
+        TradingAccount.id.desc()
     ).all()
 
     telemetry = {}
 
     if rows:
         telemetry = {
-            t.account_id: t
-            for t in AccountTelemetry.query.filter(
+            item.account_id: item
+            for item in AccountTelemetry.query.filter(
                 AccountTelemetry.account_id.in_(
-                    [x.id for x in rows]
+                    [account.id for account in rows]
                 )
             ).all()
         }
@@ -79,214 +269,256 @@ def list_accounts():
     )
 
 
+# ============================================================
+# CREATE ACCOUNT
+# ============================================================
+
 @bp.post("")
 @jwt_required()
 def create_account():
-    """Create an MT5 account without ever persisting plaintext credentials."""
+    """
+    Create an account for MT4, MT5 or an eligible Exness API
+    integration.
+
+    MT4/MT5:
+        label, login, server, password
+
+    EXNESS_API:
+        label, api_credentials object
+
+    API credentials are encrypted before database storage.
+    Plaintext credentials are never returned.
+    """
+
     user = current_user()
     data = request.get_json(silent=True) or {}
 
-    required = ("label", "login", "server", "mt5_password")
+    if not isinstance(data, dict):
+        return jsonify(error="invalid_request_body"), 400
 
-    if any(not str(data.get(key, "")).strip() for key in required):
-        return jsonify(error="label_login_server_and_mt5_password_required"), 400
+    platform = normalize_platform(data.get("platform"))
 
-    login = str(data["login"]).strip()
-    server = str(data["server"]).strip()
-    label = str(data["label"]).strip()
-    symbol = str(data.get("symbol", "AUTO")).strip()
-    broker = str(data.get("broker", "Exness")).strip()
-    mode = str(data.get("mode", "demo")).strip().lower()
-    password = str(data.get("mt5_password", ""))
+    if platform not in SUPPORTED_PLATFORMS:
+        return jsonify(
+            error="unsupported_platform",
+            supported=sorted(SUPPORTED_PLATFORMS),
+        ), 400
 
-    if not login.isdigit() or len(login) > 40:
-        return jsonify(error="mt5_login_must_be_numeric"), 400
+    label = validate_label(data.get("label"))
 
-    if not re.fullmatch(r"[A-Za-z0-9 ._-]{1,120}", server):
-        return jsonify(error="valid_mt5_server_required"), 400
-
-    if not re.fullmatch(r"AUTO|[A-Za-z0-9._-]{1,40}", symbol):
-        return jsonify(error="valid_mt5_symbol_required"), 400
-
-    if not label or len(label) > 80:
+    if not label:
         return jsonify(error="valid_account_label_required"), 400
+
+    broker = str(data.get("broker", "Exness")).strip()
 
     if not broker or len(broker) > 80:
         return jsonify(error="valid_broker_required"), 400
 
-    if mode not in ("demo", "live"):
+    mode = validate_mode(data.get("mode"))
+
+    if mode is None:
         return jsonify(error="mode_must_be_demo_or_live"), 400
 
     if mode == "live" and not live_trading_allowed():
         return jsonify(error="live_trading_disabled_by_server"), 403
 
-    if (
-        not password
-        or len(password) > 512
-        or "\r" in password
-        or "\n" in password
-    ):
-        return jsonify(error="valid_mt5_password_required"), 400
+    symbol = validate_symbol(data.get("symbol", "AUTO"))
 
-    try:
-        from ..security.credential_vault import seal_mt5_password
-        from ..security.encryption import encrypt_secret
+    if symbol is None:
+        return jsonify(error="valid_symbol_required"), 400
 
-        encrypted_password = seal_mt5_password(password, "preflight")
+    login = None
+    server = None
+    credential_data = {}
+    credential_type = None
 
-        if not encrypted_password:
-            raise RuntimeError("credential_encryption_unavailable")
+    # --------------------------------------------------------
+    # MT4 / MT5 credentials
+    # --------------------------------------------------------
 
-        ea_token = secrets.token_urlsafe(32)
+    if platform in EA_PLATFORMS:
+        login = validate_login(data.get("login"))
+        server = validate_server(data.get("server"))
 
-    except Exception:
-        current_app.logger.exception(
-            "MT5 credential encryption is not configured"
+        password_key = (
+            "mt4_password" if platform == "MT4"
+            else "mt5_password"
         )
 
-        return jsonify(
-            error="credential_encryption_not_configured",
-            message=(
-                "Set CREDENTIAL_ENCRYPTION_KEY to a valid "
-                "URL-safe base64-encoded 32-byte key in the API "
-                "service environment, then redeploy. No account was created."
-            ),
-        ), 503
+        password = validate_password(
+            data.get(password_key, data.get("password"))
+        )
+
+        if not login:
+            return jsonify(
+                error=f"{platform.lower()}_login_must_be_numeric"
+            ), 400
+
+        if not server:
+            return jsonify(
+                error=f"valid_{platform.lower()}_server_required"
+            ), 400
+
+        if not password:
+            return jsonify(
+                error=f"valid_{platform.lower()}_password_required"
+            ), 400
+
+        credential_data = {
+            "password": password,
+        }
+
+        credential_type = "PASSWORD"
+
+    # --------------------------------------------------------
+    # Exness API credentials
+    # --------------------------------------------------------
+
+    elif platform == "EXNESS_API":
+        if broker.lower() != "exness":
+            return jsonify(
+                error="exness_api_requires_exness_broker"
+            ), 400
+
+        api_credentials = data.get("api_credentials")
+
+        if not isinstance(api_credentials, dict) or not api_credentials:
+            return jsonify(
+                error="api_credentials_object_required"
+            ), 400
+
+        if len(api_credentials) > 20:
+            return jsonify(error="too_many_api_credential_fields"), 400
+
+        for key, value in api_credentials.items():
+            if (
+                not isinstance(key, str)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{1,60}", key)
+                or not isinstance(value, str)
+                or not value
+                or len(value) > 512
+                or "\r" in value
+                or "\n" in value
+            ):
+                return jsonify(
+                    error="invalid_api_credential_field",
+                    field=key if isinstance(key, str) else None,
+                ), 400
+
+        credential_data = api_credentials
+        credential_type = "API_BUNDLE"
+
+        # API accounts may not have a MetaTrader login/server.
+        # The dedicated API connector must resolve and validate
+        # the actual account identity during connection setup.
+
+    # --------------------------------------------------------
+    # Encryption preflight
+    # --------------------------------------------------------
+
+    try:
+        preflight_encryption(platform, credential_data)
+
+    except Exception:
+        return encryption_error_response()
+
+    ea_token = None
+    ea_token_hash = None
+
+    if platform in EA_PLATFORMS:
+        ea_token, ea_token_hash = create_ea_token()
+
+    # --------------------------------------------------------
+    # Save account and encrypted credentials
+    # --------------------------------------------------------
 
     try:
         account = TradingAccount(
             owner_id=user.id,
             label=label,
+            broker=broker,
+            platform=platform,
             login=login,
             server=server,
-            broker=broker,
             mode=mode,
             symbol=symbol,
             agent_id=None,
             desired_state="STOPPED",
-            ea_token_hash=hashlib.sha256(ea_token.encode()).hexdigest(),
+            actual_state="UNKNOWN",
+            ea_token_hash=ea_token_hash,
         )
 
         db.session.add(account)
         db.session.flush()
 
-        account.ea_token_ciphertext = encrypt_secret(
-            ea_token,
-            f"ea-token:{account.id}",
+        encrypted_credentials = get_encrypted_credential(
+            platform,
+            credential_data,
+            account.id,
         )
+
+        if ea_token:
+            from ..security.encryption import encrypt_secret
+
+            account.ea_token_ciphertext = encrypt_secret(
+                ea_token,
+                f"ea-token:{account.id}",
+            )
 
         credential = AccountCredential(
             account_id=account.id,
-            password_ciphertext=seal_mt5_password(password, account.id),
+            password_ciphertext=encrypted_credentials,
+            credential_type=credential_type,
         )
 
         db.session.add(credential)
 
-        from ..security.audit_service import record_audit
-
-        record_audit(
+        record_account_audit(
             "account.created",
             user.id,
-            "account",
             account.id,
-            {"mode": mode, "broker": broker},
-            request.remote_addr,
+            {
+                "platform": platform,
+                "mode": mode,
+                "broker": broker,
+            },
         )
 
         db.session.commit()
 
-        return jsonify(
-            account=serialize(account),
-            ea_token=ea_token,
-            ea_token_notice=(
-                "Copy this token into the EA input. It is shown only once."
-            ),
-        ), 201
+        response = {
+            "account": serialize(account),
+            "credential_saved": True,
+        }
+
+        if ea_token:
+            response["ea_token"] = ea_token
+            response["ea_token_notice"] = (
+                "Copy this token into the matching MT4 or MT5 EA. "
+                "It is shown only once."
+            )
+
+        return jsonify(response), 201
 
     except Exception:
         db.session.rollback()
 
         current_app.logger.exception(
-            "MT5 account creation failed; transaction rolled back"
+            "Trading account creation failed"
         )
 
         return jsonify(
             error="account_creation_failed",
             message=(
-                "The account could not be saved. Check the API logs "
-                "for the server-side cause; the MT5 password was not "
-                "returned or logged."
+                "The account could not be saved. "
+                "Check server logs for the cause. "
+                "Credentials were not returned."
             ),
         ), 500
 
 
-@bp.post("/<int:account_id>/ea-token/regenerate")
-@jwt_required()
-@owner_account
-def regenerate_ea_token(account):
-    if account.agent_id:
-        from ..models import Agent
-
-        Agent.query.filter_by(
-            agent_id=account.agent_id
-        ).with_for_update().first()
-
-    if account.agent_id and (
-        account.desired_state != "STOPPED"
-        or not _fresh_broker_flat(account.id)
-    ):
-        return jsonify(
-            error=(
-                "stop_entries_and_wait_for_fresh_flat_telemetry_"
-                "before_token_rotation"
-            ),
-            existing_positions_remain_managed=True,
-        ), 409
-
-    ea_token = secrets.token_urlsafe(32)
-
-    from ..security.encryption import encrypt_secret
-
-    account.ea_token_hash = hashlib.sha256(
-        ea_token.encode()
-    ).hexdigest()
-
-    account.ea_token_ciphertext = encrypt_secret(
-        ea_token,
-        f"ea-token:{account.id}",
-    )
-
-    account.ea_token_version = (
-        account.ea_token_version or 0
-    ) + 1
-
-    account.desired_state = "STOPPED"
-
-    from ..security.audit_service import record_audit
-
-    record_audit(
-        "account.ea_token.rotated",
-        current_user().id,
-        "account",
-        account.id,
-        {},
-        request.remote_addr,
-    )
-
-    db.session.commit()
-
-    return jsonify(
-        ea_token=ea_token,
-        notice=(
-            "Old EA token is invalid. "
-            "Copy the new token into the EA input."
-        ),
-    ), 200
-
-
 # ============================================================
 # GET ONE ACCOUNT
-# Added missing endpoint: GET /api/accounts/<account_id>
 # ============================================================
 
 @bp.get("/<int:account_id>")
@@ -301,6 +533,10 @@ def get_account(account):
         account=serialize(account, telemetry)
     ), 200
 
+
+# ============================================================
+# ACCOUNT STATUS
+# ============================================================
 
 @bp.get("/<int:account_id>/status")
 @jwt_required()
@@ -327,11 +563,90 @@ def status(account):
     )
 
 
+# ============================================================
+# REGENERATE EA TOKEN
+# ============================================================
+
+@bp.post("/<int:account_id>/ea-token/regenerate")
+@jwt_required()
+@owner_account
+def regenerate_ea_token(account):
+    platform = normalize_platform(account.platform)
+
+    if platform not in EA_PLATFORMS:
+        return jsonify(
+            error="ea_token_not_used_by_this_platform"
+        ), 409
+
+    if account.agent_id and (
+        account.desired_state != "STOPPED"
+        or not _fresh_broker_flat(account.id)
+    ):
+        return jsonify(
+            error=(
+                "stop_entries_and_wait_for_fresh_flat_telemetry_"
+                "before_token_rotation"
+            ),
+            existing_positions_remain_managed=True,
+        ), 409
+
+    ea_token, token_hash = create_ea_token()
+
+    try:
+        from ..security.encryption import encrypt_secret
+
+        account.ea_token_hash = token_hash
+
+        account.ea_token_ciphertext = encrypt_secret(
+            ea_token,
+            f"ea-token:{account.id}",
+        )
+
+        account.ea_token_version = (
+            account.ea_token_version or 0
+        ) + 1
+
+        account.desired_state = "STOPPED"
+
+        record_account_audit(
+            "account.ea_token.rotated",
+            current_user().id,
+            account.id,
+            {"platform": platform},
+        )
+
+        db.session.commit()
+
+        return jsonify(
+            ea_token=ea_token,
+            notice=(
+                "The previous token is invalid. "
+                "Copy the new token into the matching EA."
+            ),
+        ), 200
+
+    except Exception:
+        db.session.rollback()
+
+        current_app.logger.exception(
+            "EA token rotation failed"
+        )
+
+        return jsonify(error="ea_token_rotation_failed"), 500
+
+
+# ============================================================
+# ACCOUNT COMMANDS
+# ============================================================
+
 @bp.post("/<int:account_id>/commands")
 @jwt_required()
 @owner_account
 def command(account):
     data = request.get_json(silent=True) or {}
+
+    if not isinstance(data, dict):
+        return jsonify(error="invalid_request_body"), 400
 
     name = str(data.get("command", "")).strip().upper()
 
@@ -363,6 +678,16 @@ def command(account):
             return jsonify(
                 error="active_licence_or_subscription_required"
             ), 403
+
+        credential = AccountCredential.query.filter_by(
+            account_id=account.id,
+            revoked=False,
+        ).first()
+
+        if not credential:
+            return jsonify(
+                error="active_account_credentials_required"
+            ), 409
 
     if name == "EMERGENCY_RESET":
         pending_close = Command.query.filter(
@@ -401,13 +726,9 @@ def command(account):
         previous = account.risk_settings or {}
 
         if isinstance(previous, dict):
-            if "max_positions" in previous:
-                current["max_positions"] = previous["max_positions"]
-
-            if "one_entry_per_m1_bar" in previous:
-                current["one_entry_per_m1_bar"] = previous[
-                    "one_entry_per_m1_bar"
-                ]
+            for key in current:
+                if key in previous:
+                    current[key] = previous[key]
 
         if "max_positions" in payload:
             value = payload["max_positions"]
@@ -426,11 +747,7 @@ def command(account):
                     key="max_positions",
                 ), 400
 
-            if (
-                not number.is_integer()
-                or number < 0
-                or number > 18
-            ):
+            if not number.is_integer() or number < 0 or number > 18:
                 return jsonify(
                     error="setting_out_of_range",
                     key="max_positions",
@@ -479,15 +796,11 @@ def command(account):
 
     db.session.add(row)
 
-    from ..security.audit_service import record_audit
-
-    record_audit(
+    record_account_audit(
         "account.command.queued",
         current_user().id,
-        "account",
         account.id,
         {"command": name},
-        request.remote_addr,
     )
 
     db.session.commit()
@@ -499,69 +812,110 @@ def command(account):
     ), 202
 
 
+# ============================================================
+# UPDATE CREDENTIALS
+# ============================================================
+
 @bp.put("/<int:account_id>/credentials")
 @jwt_required()
 @owner_account
 def update_credentials(account):
+    platform = normalize_platform(account.platform)
     data = request.get_json(silent=True) or {}
-    password = str(data.get("mt5_password", ""))
 
-    if (
-        not password
-        or len(password) > 512
-        or "\r" in password
-        or "\n" in password
-    ):
-        return jsonify(error="valid_mt5_password_required"), 400
+    if not isinstance(data, dict):
+        return jsonify(error="invalid_request_body"), 400
 
-    try:
-        from ..security.credential_vault import seal_mt5_password
-
-        seal_mt5_password(password, "preflight")
-
-    except Exception:
-        current_app.logger.exception(
-            "MT5 credential encryption is not configured"
+    if platform in EA_PLATFORMS:
+        password_key = (
+            "mt4_password" if platform == "MT4"
+            else "mt5_password"
         )
 
-        return jsonify(
-            error="credential_encryption_not_configured",
-            message=(
-                "Set CREDENTIAL_ENCRYPTION_KEY to a valid "
-                "URL-safe base64-encoded 32-byte key in the API "
-                "service environment, then redeploy."
-            ),
-        ), 503
+        password = validate_password(
+            data.get(password_key, data.get("password"))
+        )
+
+        if not password:
+            return jsonify(
+                error=f"valid_{platform.lower()}_password_required"
+            ), 400
+
+        credential_data = {"password": password}
+        credential_type = "PASSWORD"
+
+    elif platform == "EXNESS_API":
+        api_credentials = data.get("api_credentials")
+
+        if not isinstance(api_credentials, dict) or not api_credentials:
+            return jsonify(
+                error="api_credentials_object_required"
+            ), 400
+
+        if len(api_credentials) > 20:
+            return jsonify(error="too_many_api_credential_fields"), 400
+
+        for key, value in api_credentials.items():
+            if (
+                not isinstance(key, str)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{1,60}", key)
+                or not isinstance(value, str)
+                or not value
+                or len(value) > 512
+                or "\r" in value
+                or "\n" in value
+            ):
+                return jsonify(
+                    error="invalid_api_credential_field"
+                ), 400
+
+        credential_data = api_credentials
+        credential_type = "API_BUNDLE"
+
+    else:
+        return jsonify(error="unsupported_platform"), 400
+
+    try:
+        preflight_encryption(platform, credential_data)
+
+    except Exception:
+        return encryption_error_response()
 
     try:
         row = AccountCredential.query.filter_by(
             account_id=account.id
         ).first()
 
-        ciphertext = seal_mt5_password(password, account.id)
+        ciphertext = get_encrypted_credential(
+            platform,
+            credential_data,
+            account.id,
+        )
 
         if row is None:
             row = AccountCredential(
                 account_id=account.id,
                 password_ciphertext=ciphertext,
+                credential_type=credential_type,
             )
         else:
             row.password_ciphertext = ciphertext
+            row.credential_type = credential_type
             row.version += 1
             row.revoked = False
 
         account.desired_state = "STOPPED"
+
         db.session.add(row)
 
-        from ..security.audit_service import record_audit
-
-        record_audit(
+        record_account_audit(
             "account.credentials.updated",
             current_user().id,
-            "account",
             account.id,
-            {"credential_version": row.version},
-            request.remote_addr,
+            {
+                "platform": platform,
+                "credential_version": row.version,
+            },
         )
 
         db.session.commit()
@@ -575,17 +929,17 @@ def update_credentials(account):
         db.session.rollback()
 
         current_app.logger.exception(
-            "MT5 credential update failed; transaction rolled back"
+            "Account credential update failed"
         )
 
         return jsonify(
-            error="credential_update_failed",
-            message=(
-                "The credential could not be saved. "
-                "Check the API logs for the server-side cause."
-            ),
+            error="credential_update_failed"
         ), 500
 
+
+# ============================================================
+# REVOKE CREDENTIALS
+# ============================================================
 
 @bp.delete("/<int:account_id>/credentials")
 @jwt_required()
@@ -600,15 +954,11 @@ def revoke_credentials(account):
         row.version += 1
         account.desired_state = "STOPPED"
 
-        from ..security.audit_service import record_audit
-
-        record_audit(
+        record_account_audit(
             "account.credentials.revoked",
             current_user().id,
-            "account",
             account.id,
             {},
-            request.remote_addr,
         )
 
         db.session.commit()
@@ -619,67 +969,9 @@ def revoke_credentials(account):
     )
 
 
-def serialize(account, telemetry=None):
-    actual = (
-        "REMOVED"
-        if account.is_deleted and account.agent_id is None
-        else account.actual_state
-    )
-
-    if (
-        account.last_seen
-        and not (
-            account.is_deleted
-            and account.agent_id is None
-        )
-    ):
-        seen = account.last_seen
-
-        if seen.tzinfo is None:
-            seen = seen.replace(tzinfo=timezone.utc)
-
-        if (
-            datetime.now(timezone.utc) - seen
-            > timedelta(seconds=90)
-        ):
-            actual = "STALE"
-
-    live = None
-
-    if telemetry:
-        live = {
-            "balance": str(telemetry.balance),
-            "equity": str(telemetry.equity),
-            "free_margin": str(telemetry.free_margin),
-            "floating_pnl": str(telemetry.floating_pnl),
-            "open_positions_count": telemetry.open_positions_count,
-            "active_symbol": telemetry.active_symbol,
-            "entries_enabled": telemetry.entries_enabled,
-            "connected_to_broker": telemetry.connected_to_broker,
-            "updated_at": telemetry.updated_at.isoformat(),
-        }
-
-    return {
-        "id": account.id,
-        "label": account.label,
-        "broker": account.broker,
-        "login": account.login,
-        "server": account.server,
-        "mode": account.mode,
-        "symbol": account.symbol,
-        "desired_state": account.desired_state,
-        "actual_state": actual,
-        "agent_id": account.agent_id,
-        "is_deleted": account.is_deleted,
-        "risk_settings": account.risk_settings or {},
-        "telemetry": live,
-        "last_seen": (
-            account.last_seen.isoformat()
-            if account.last_seen
-            else None
-        ),
-    }
-
+# ============================================================
+# DELETE ACCOUNT
+# ============================================================
 
 @bp.delete("/<int:account_id>")
 @jwt_required()
@@ -756,19 +1048,15 @@ def delete_account(account_id):
             credential.revoked = True
             credential.version += 1
 
-        account.ea_token_hash = hashlib.sha256(
-            secrets.token_urlsafe(32).encode()
-        ).hexdigest()
-
+        account.ea_token_hash = None
         account.ea_token_ciphertext = None
-        account.ea_token_version += 1
+        account.ea_token_version = (
+            account.ea_token_version or 0
+        ) + 1
 
-    from ..security.audit_service import record_audit
-
-    record_audit(
+    record_account_audit(
         "account.removal.requested",
         user.id,
-        "account",
         account.id,
         {
             "detached": bool(can_detach),
@@ -778,17 +1066,14 @@ def delete_account(account_id):
                 else None
             ),
         },
-        request.remote_addr,
     )
 
     if can_detach:
-        record_audit(
+        record_account_audit(
             "account.removal.completed",
             user.id,
-            "account",
             account.id,
             {},
-            request.remote_addr,
         )
 
     db.session.commit()
@@ -807,3 +1092,79 @@ def delete_account(account_id):
             else None
         ),
     ), 202
+
+
+# ============================================================
+# ACCOUNT SERIALIZATION
+# ============================================================
+
+def serialize(account, telemetry=None):
+    platform = normalize_platform(
+        getattr(account, "platform", "MT5")
+    )
+
+    actual = (
+        "REMOVED"
+        if account.is_deleted and account.agent_id is None
+        else account.actual_state
+    )
+
+    if (
+        account.last_seen
+        and not (
+            account.is_deleted
+            and account.agent_id is None
+        )
+    ):
+        seen = account.last_seen
+
+        if seen.tzinfo is None:
+            seen = seen.replace(tzinfo=timezone.utc)
+
+        if (
+            datetime.now(timezone.utc) - seen
+            > timedelta(seconds=90)
+        ):
+            actual = "STALE"
+
+    live = None
+
+    if telemetry:
+        live = {
+            "balance": str(telemetry.balance),
+            "equity": str(telemetry.equity),
+            "free_margin": str(telemetry.free_margin),
+            "floating_pnl": str(telemetry.floating_pnl),
+            "open_positions_count": telemetry.open_positions_count,
+            "active_symbol": telemetry.active_symbol,
+            "entries_enabled": telemetry.entries_enabled,
+            "connected_to_broker": telemetry.connected_to_broker,
+            "updated_at": (
+                telemetry.updated_at.isoformat()
+                if telemetry.updated_at
+                else None
+            ),
+        }
+
+    return {
+        "id": account.id,
+        "label": account.label,
+        "platform": platform,
+        "broker": account.broker,
+        "login": account.login,
+        "server": account.server,
+        "mode": account.mode,
+        "symbol": account.symbol,
+        "desired_state": account.desired_state,
+        "actual_state": actual,
+        "worker_id": account.agent_id,
+        "agent_id": account.agent_id,
+        "is_deleted": account.is_deleted,
+        "risk_settings": account.risk_settings or {},
+        "telemetry": live,
+        "last_seen": (
+            account.last_seen.isoformat()
+            if account.last_seen
+            else None
+        ),
+    }
