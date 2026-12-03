@@ -1,13 +1,5 @@
 
-"""Security services for credentials, tokens and authorization.
-
-Provides:
-- JWT user lookup
-- Trading-account ownership authorization
-- Persistent execution-worker authentication
-
-Legacy agent authentication remains available temporarily for compatibility.
-"""
+"""Gold Scalper AI — security and authorization services."""
 
 import hashlib
 import hmac
@@ -18,7 +10,7 @@ from flask_jwt_extended import get_jwt_identity
 
 
 # =========================================================
-# Authenticated user
+# AUTHENTICATED USER
 # =========================================================
 
 def current_user():
@@ -41,16 +33,11 @@ def current_user():
 
 
 # =========================================================
-# Account ownership authorization
+# ACCOUNT OWNERSHIP
 # =========================================================
 
 def owner_account(view_function):
-    """
-    Load an account and authorize its owner or an administrator.
-
-    The decorated route receives the authorized account as its first
-    argument instead of receiving account_id.
-    """
+    """Authorize the account owner or an administrator."""
 
     @wraps(view_function)
     def decorated_function(*args, **kwargs):
@@ -61,7 +48,9 @@ def owner_account(view_function):
         account_id = kwargs.pop("account_id", None)
 
         if account_id is None:
-            account_id = (request.view_args or {}).get("account_id")
+            account_id = (request.view_args or {}).get(
+                "account_id"
+            )
 
         if account_id is None and args:
             account_id, *args = args
@@ -74,6 +63,11 @@ def owner_account(view_function):
         try:
             account_id = int(account_id)
         except (TypeError, ValueError):
+            return jsonify(
+                error="invalid_account_id"
+            ), 400
+
+        if account_id <= 0:
             return jsonify(
                 error="invalid_account_id"
             ), 400
@@ -110,27 +104,17 @@ def owner_account(view_function):
 
 
 # =========================================================
-# Execution-worker authentication
+# EXECUTION WORKER AUTHENTICATION
 # =========================================================
 
 def _get_worker_credentials():
-    """
-    Read worker credentials.
-
-    New header format:
-        X-Worker-ID
-        X-Worker-Secret
-
-    Legacy compatibility:
-        X-Agent-ID
-        X-Agent-Secret
-    """
+    """Read current worker headers with legacy header support."""
 
     worker_id = (
         request.headers.get("X-Worker-ID")
         or request.headers.get("X-Agent-ID")
         or ""
-    ).strip()[:80]
+    ).strip()
 
     supplied_secret = (
         request.headers.get("X-Worker-Secret")
@@ -138,23 +122,25 @@ def _get_worker_credentials():
         or ""
     )
 
+    if (
+        not worker_id
+        or len(worker_id) > 80
+        or not supplied_secret
+        or len(supplied_secret) > 4096
+    ):
+        return None, None
+
     return worker_id, supplied_secret
 
 
 def _authenticate_worker():
-    """
-    Authenticate a registered persistent execution worker.
-
-    Returns:
-        (worker, None) on success
-        (None, response) on failure
-    """
+    """Authenticate a registered persistent execution worker."""
 
     from ..models import Agent
 
     worker_id, supplied_secret = _get_worker_credentials()
 
-    if not worker_id or not supplied_secret:
+    if worker_id is None:
         return None, (
             jsonify(error="worker_unauthorized"),
             401,
@@ -176,7 +162,7 @@ def _authenticate_worker():
 
     if not hmac.compare_digest(
         candidate_hash,
-        worker.secret_hash,
+        str(worker.secret_hash),
     ):
         return None, (
             jsonify(error="worker_unauthorized"),
@@ -187,12 +173,7 @@ def _authenticate_worker():
 
 
 def worker_required(view_function):
-    """
-    Require a valid registered execution-worker credential.
-
-    The authenticated worker is stored in Flask's request-local `g`
-    object so existing route signatures do not need to change.
-    """
+    """Require an authenticated registered execution worker."""
 
     @wraps(view_function)
     def decorated_function(*args, **kwargs):
@@ -212,14 +193,14 @@ def worker_required(view_function):
 
 
 # =========================================================
-# Legacy compatibility
+# LEGACY ROUTE COMPATIBILITY
 # =========================================================
 
 def agent_required(view_function):
     """
-    Backwards-compatible alias for existing agent route imports.
+    Preserve existing imports while using worker authentication.
 
-    New code should use worker_required.
+    New routes should use worker_required.
     """
 
     return worker_required(view_function)
