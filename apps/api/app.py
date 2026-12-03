@@ -1,16 +1,20 @@
 
-"""Gold Trading Bot Flask application factory.
+"""Gold Scalper AI Flask application factory.
 
 Central API control plane for:
 - User authentication and licences
 - Trading-account management
-- MT4 / MT5 execution-worker coordination
-- Exness API connector coordination
+- Exness MT5 account coordination
+- Exness VPS / EA connection status
 - Dashboard, administration and EA configuration
 
-Tick-by-tick strategy execution must remain close to the broker
-terminal or connector. This API is not intended to process every
-market tick.
+Architecture:
+- Render hosts this Flask API.
+- Exness VPS runs the desktop MT5 terminal.
+- Gold Scalper EA communicates directly with Render.
+- Trading decisions remain inside the original EA.
+
+The API does not create or provision VPS machines.
 """
 
 import os
@@ -64,6 +68,9 @@ def _register_blueprints(app):
     from .admin.routes import bp as admin_bp
     from .ea.routes import bp as ea_bp
 
+    # Exness MT5 / Exness VPS integration.
+    from .cloud_execution.routes import bp as cloud_execution_bp
+
     blueprints = (
         auth_bp,
         accounts_bp,
@@ -73,6 +80,7 @@ def _register_blueprints(app):
         dashboard_bp,
         admin_bp,
         ea_bp,
+        cloud_execution_bp,
     )
 
     for blueprint in blueprints:
@@ -133,7 +141,6 @@ def _register_jwt_callbacks(app):
             else:
                 expiry = expiry.astimezone(timezone.utc)
 
-            # A blocklist record revokes its token until expiration.
             return expiry > datetime.now(timezone.utc)
 
         except Exception:
@@ -151,7 +158,10 @@ def _register_health_endpoints(app):
     def live():
         return jsonify(
             status="alive",
-            service="gold-trading-api",
+            service="gold-scalper-api",
+            backend="RENDER",
+            execution_provider="EXNESS_VPS",
+            platform="MT5",
         ), 200
 
     @app.get("/api/health/ready")
@@ -161,12 +171,14 @@ def _register_health_endpoints(app):
 
             return jsonify(
                 status="ready",
-                service="gold-trading-api",
+                service="gold-scalper-api",
                 database_connected=True,
                 execution_architecture={
-                    "mt4": "persistent_worker_required",
-                    "mt5": "persistent_worker_required",
-                    "exness_api": "dedicated_connector_required",
+                    "backend": "RENDER",
+                    "vps_provider": "EXNESS",
+                    "terminal": "MT5",
+                    "ea_communication": "DIRECT_API",
+                    "trading_strategy": "RUNS_INSIDE_EXISTING_EA",
                 },
                 live_trading_enabled=bool(
                     app.config.get("ALLOW_LIVE_TRADING", False)
@@ -179,12 +191,13 @@ def _register_health_endpoints(app):
 
             return jsonify(
                 status="not_ready",
-                service="gold-trading-api",
+                service="gold-scalper-api",
                 database_connected=False,
                 execution_architecture={
-                    "mt4": "persistent_worker_required",
-                    "mt5": "persistent_worker_required",
-                    "exness_api": "dedicated_connector_required",
+                    "backend": "RENDER",
+                    "vps_provider": "EXNESS",
+                    "terminal": "MT5",
+                    "ea_communication": "DIRECT_API",
                 },
                 live_trading_enabled=bool(
                     app.config.get("ALLOW_LIVE_TRADING", False)
@@ -297,9 +310,7 @@ def create_app(settings=None):
         JWT_REFRESH_TOKEN_EXPIRES=timedelta(days=14),
         JWT_TOKEN_LOCATION=["headers"],
 
-        # Temporary compatibility setting for existing worker routes.
-        # It will be replaced by connector-specific authentication
-        # when the worker and connector files are updated.
+        # Retained for compatibility with existing agent routes.
         AGENT_SHARED_SECRET=s.agent_shared_secret,
     )
 
