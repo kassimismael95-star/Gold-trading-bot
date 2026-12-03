@@ -3,29 +3,27 @@
 GOLD SCALPER AI
 File: trading/broker_adapter.py
 
-Broker execution adapter interfaces.
+Platform-independent broker execution interfaces.
 
-Supported architecture:
-    MT4       -> dedicated MT4 execution connector
-    MT5       -> dedicated MT5 execution connector
-    Exness API -> dedicated Exness API connector
+MT4        -> Dedicated MT4 execution connector
+MT5        -> Dedicated MT5 execution connector
+EXNESS_API -> Dedicated eligible Exness API connector
 
-Important:
-- MT4 and MT5 are separate execution platforms.
-- Exness API is not an MT4/MT5 terminal connection.
-- Tick-level strategy execution must remain close to the broker.
-- Central API services should handle account control and telemetry,
-  not forward every market tick.
-- Unknown command outcomes must never trigger blind order retries.
-- Reconcile broker state before retrying an uncertain command.
+The central API coordinates accounts, commands and telemetry.
+Tick-level strategy execution remains close to the broker.
 
-Legacy MT5 bridge classes remain temporarily for compatibility.
-They are not an endorsement of Oracle infrastructure.
+Safety:
+- One connector instance per trading account.
+- No cross-account credential sharing.
+- No blind retry after an uncertain execution result.
+- Reconcile broker orders and positions before retrying.
+- Connector implementations must be registered explicitly.
 """
 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import math
 
 from abc import ABC, abstractmethod
@@ -42,7 +40,7 @@ class BrokerAdapterError(Exception):
 
 
 class BrokerAuthenticationError(BrokerAdapterError):
-    """Broker connector authentication failed."""
+    """Broker authentication failed."""
 
 
 class BrokerConnectionError(BrokerAdapterError):
@@ -50,7 +48,7 @@ class BrokerConnectionError(BrokerAdapterError):
 
 
 class BrokerRequestError(BrokerAdapterError):
-    """Broker rejected or could not process a request."""
+    """Broker rejected a request."""
 
 
 class BrokerResponseError(BrokerRequestError):
@@ -59,10 +57,9 @@ class BrokerResponseError(BrokerRequestError):
 
 class BrokerCommandTimeout(BrokerAdapterError):
     """
-    Execution state is unknown.
+    Execution outcome is unknown.
 
-    The caller must reconcile broker positions and order history
-    before considering another submission.
+    The caller must reconcile broker state before retrying.
     """
 
     def __init__(self, message, command_id=None):
@@ -75,11 +72,15 @@ class BrokerStateUnavailable(BrokerAdapterError):
 
 
 class BrokerPlatformNotImplemented(BrokerAdapterError):
-    """The requested platform connector is not implemented."""
+    """No connector implementation is registered for this platform."""
+
+
+class BrokerAccountConflict(BrokerAdapterError):
+    """An account is already registered with another platform."""
 
 
 # ============================================================
-# VALIDATION
+# PLATFORM VALIDATION
 # ============================================================
 
 SUPPORTED_PLATFORMS = {
@@ -91,16 +92,17 @@ SUPPORTED_PLATFORMS = {
 
 def normalize_platform(value: str) -> str:
     if not isinstance(value, str):
-        raise ValueError("platform must be a string")
+        raise ValueError("platform_must_be_string")
 
     platform = value.strip().upper().replace("-", "_")
 
     aliases = {
         "EXNESS": "EXNESS_API",
         "EXNESSAPI": "EXNESS_API",
-        "EXNESS_API": "EXNESS_API",
         "METATRADER4": "MT4",
         "METATRADER5": "MT5",
+        "MT_4": "MT4",
+        "MT_5": "MT5",
     }
 
     platform = aliases.get(platform, platform)
@@ -113,27 +115,34 @@ def normalize_platform(value: str) -> str:
 
 def finite_number(value, name, minimum=None):
     if isinstance(value, bool):
-        raise ValueError(f"{name} must be numeric")
+        raise ValueError(f"{name}_must_be_numeric")
 
     try:
         number = float(value)
     except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError(f"{name} must be numeric") from exc
+        raise ValueError(f"{name}_must_be_numeric") from exc
 
     if not math.isfinite(number):
-        raise ValueError(f"{name} must be finite")
+        raise ValueError(f"{name}_must_be_finite")
 
     if minimum is not None and number < minimum:
-        raise ValueError(f"{name} must be at least {minimum}")
+        raise ValueError(f"{name}_below_minimum")
 
     return number
 
 
 def required_text(value, name):
     if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{name} is required")
+        raise ValueError(f"{name}_required")
 
     return value.strip()
+
+
+def validate_dictionary(value, name):
+    if not isinstance(value, dict):
+        raise ValueError(f"{name}_must_be_dictionary")
+
+    return dict(value)
 
 
 # ============================================================
@@ -171,19 +180,20 @@ class BrokerAccountConfig:
 
 
 # ============================================================
-# BROKER ADAPTER INTERFACE
+# COMMON BROKER CONNECTOR INTERFACE
 # ============================================================
 
 class BrokerAdapterBase(ABC):
     """
-    Common interface for broker-specific execution connectors.
+    Common asynchronous interface for broker connectors.
 
-    Each implementation must be isolated to one trading account.
+    Each instance belongs to exactly one trading account.
+    Implementations must not access another account's credentials.
     """
 
     def __init__(self, config: BrokerAccountConfig):
         if not isinstance(config, BrokerAccountConfig):
-            raise TypeError("config must be BrokerAccountConfig")
+            raise TypeError("config_must_be_BrokerAccountConfig")
 
         self.config = config
         self.account_id = config.account_id
@@ -193,23 +203,27 @@ class BrokerAdapterBase(ABC):
     def _ensure_open(self):
         if self._closed:
             raise BrokerConnectionError(
-                "Broker adapter has been closed"
+                "broker_adapter_closed"
             )
 
     @abstractmethod
     async def health_check(self) -> dict[str, Any]:
+        """Return connector and broker connection health."""
         raise NotImplementedError
 
     @abstractmethod
     async def get_account_information(self) -> dict[str, Any]:
+        """Return balance, equity, margin and account information."""
         raise NotImplementedError
 
     @abstractmethod
     async def get_positions(self) -> list[dict[str, Any]]:
+        """Return currently open broker positions."""
         raise NotImplementedError
 
     @abstractmethod
     async def get_symbol_price(self, symbol: str) -> dict[str, Any]:
+        """Return a broker price snapshot for a symbol."""
         raise NotImplementedError
 
     @abstractmethod
@@ -217,10 +231,17 @@ class BrokerAdapterBase(ABC):
         self,
         action: dict[str, Any],
     ) -> dict[str, Any]:
+        """
+        Execute one validated broker action.
+
+        Implementations must raise BrokerCommandTimeout when the
+        outcome is uncertain. They must not blindly resubmit.
+        """
         raise NotImplementedError
 
     @abstractmethod
     async def close(self):
+        """Release connector resources."""
         raise NotImplementedError
 
     async def get_broker_snapshot(
@@ -242,7 +263,9 @@ class BrokerAdapterBase(ABC):
         }
 
         if symbol:
-            snapshot["price"] = await self.get_symbol_price(symbol)
+            snapshot["price"] = await self.get_symbol_price(
+                required_text(symbol, "symbol")
+            )
 
         return snapshot
 
@@ -253,24 +276,33 @@ class BrokerAdapterBase(ABC):
 
 class BrokerConnectorRegistry:
     """
-    Stores one isolated adapter per trading account.
+    Maintains isolated connector instances by trading account.
 
-    Connector factories must be registered by the application
-    after their implementations are available.
+    Factories are registered by platform.
+
+    A factory may be either:
+    - A normal function returning a connector.
+    - An asynchronous function returning a connector.
+
+    No real broker connector is provided by this registry itself.
     """
 
     def __init__(self):
         self._clients: dict[str, BrokerAdapterBase] = {}
-        self._factories = {}
+        self._platforms: dict[str, str] = {}
+        self._factories: dict[str, Any] = {}
         self._lock = asyncio.Lock()
 
     def register_factory(self, platform: str, factory):
         platform = normalize_platform(platform)
 
         if not callable(factory):
-            raise TypeError("factory must be callable")
+            raise TypeError("factory_must_be_callable")
 
         self._factories[platform] = factory
+
+    def has_factory(self, platform: str) -> bool:
+        return normalize_platform(platform) in self._factories
 
     async def register_account(
         self,
@@ -279,23 +311,29 @@ class BrokerConnectorRegistry:
         credentials: dict[str, Any],
         settings: Optional[dict[str, Any]] = None,
     ) -> BrokerAdapterBase:
-        account_id = required_text(account_id, "account_id")
+
+        account_id = required_text(
+            account_id,
+            "account_id",
+        )
+
         platform = normalize_platform(platform)
 
-        if not isinstance(credentials, dict):
-            raise ValueError("credentials must be a dictionary")
+        credentials = validate_dictionary(
+            credentials,
+            "credentials",
+        )
 
-        if settings is None:
-            settings = {}
-
-        if not isinstance(settings, dict):
-            raise ValueError("settings must be a dictionary")
+        settings = validate_dictionary(
+            settings if settings is not None else {},
+            "settings",
+        )
 
         factory = self._factories.get(platform)
 
         if factory is None:
             raise BrokerPlatformNotImplemented(
-                f"No {platform} connector has been registered"
+                f"No {platform} connector implementation is registered"
             )
 
         config = BrokerAccountConfig(
@@ -304,25 +342,54 @@ class BrokerConnectorRegistry:
             timeout=settings.get("timeout", 10.0),
         )
 
-        # Build the replacement before removing the current adapter.
+        # Create the new connector before replacing an existing one.
+        # A failed factory must not destroy a working connection.
         client = factory(
             config=config,
-            credentials=dict(credentials),
-            settings=dict(settings),
+            credentials=credentials,
+            settings=settings,
         )
+
+        if inspect.isawaitable(client):
+            client = await client
 
         if not isinstance(client, BrokerAdapterBase):
             raise TypeError(
-                "Connector factory must return BrokerAdapterBase"
+                "connector_factory_must_return_BrokerAdapterBase"
             )
+
+        if client.account_id != account_id:
+            try:
+                await client.close()
+            finally:
+                raise BrokerAccountConflict(
+                    "connector_account_identity_mismatch"
+                )
+
+        if client.platform != platform:
+            try:
+                await client.close()
+            finally:
+                raise BrokerAccountConflict(
+                    "connector_platform_identity_mismatch"
+                )
+
+        previous = None
 
         async with self._lock:
             previous = self._clients.get(account_id)
 
             self._clients[account_id] = client
+            self._platforms[account_id] = platform
 
-            if previous is not None:
+        # Close the previous connector after replacing it.
+        # A failure to close the old instance does not remove the
+        # newly registered connector.
+        if previous is not None and previous is not client:
+            try:
                 await previous.close()
+            except Exception:
+                pass
 
         return client
 
@@ -331,31 +398,42 @@ class BrokerConnectorRegistry:
         account_id: str,
         platform: Optional[str] = None,
     ) -> BrokerAdapterBase:
-        account_id = required_text(account_id, "account_id")
 
-        client = self._clients.get(account_id)
+        account_id = required_text(
+            account_id,
+            "account_id",
+        )
+
+        async with self._lock:
+            client = self._clients.get(account_id)
+            registered_platform = self._platforms.get(account_id)
 
         if client is None:
             raise BrokerConnectionError(
-                "No broker connector registered for this account"
+                "no_connector_registered_for_account"
             )
 
         if platform is not None:
             expected = normalize_platform(platform)
 
-            if client.platform != expected:
+            if registered_platform != expected:
                 raise BrokerRequestError(
-                    "Account platform does not match connector"
+                    "account_platform_mismatch"
                 )
 
         client._ensure_open()
+
         return client
 
     async def remove_account(self, account_id: str):
-        account_id = required_text(account_id, "account_id")
+        account_id = required_text(
+            account_id,
+            "account_id",
+        )
 
         async with self._lock:
             client = self._clients.pop(account_id, None)
+            self._platforms.pop(account_id, None)
 
         if client is not None:
             await client.close()
@@ -372,9 +450,15 @@ class BrokerConnectorRegistry:
         client = await self.get_account_client(account_id)
         return await client.get_account_information()
 
-    async def get_symbol_price(self, account_id: str, symbol: str):
+    async def get_symbol_price(
+        self,
+        account_id: str,
+        symbol: str,
+    ):
         client = await self.get_account_client(account_id)
-        return await client.get_symbol_price(symbol)
+        return await client.get_symbol_price(
+            required_text(symbol, "symbol")
+        )
 
     async def get_broker_snapshot(
         self,
@@ -390,17 +474,41 @@ class BrokerConnectorRegistry:
         action: dict[str, Any],
     ):
         client = await self.get_account_client(account_id)
-        return await client.execute_action(action)
+
+        action = validate_dictionary(
+            action,
+            "action",
+        )
+
+        try:
+            return await client.execute_action(action)
+
+        except BrokerCommandTimeout:
+            # Unknown result: never automatically retry.
+            raise
 
     async def close(self):
         async with self._lock:
             clients = list(self._clients.values())
-            self._clients.clear()
 
-        await asyncio.gather(
+            self._clients.clear()
+            self._platforms.clear()
+
+        results = await asyncio.gather(
             *(client.close() for client in clients),
             return_exceptions=True,
         )
+
+        failures = [
+            result
+            for result in results
+            if isinstance(result, Exception)
+        ]
+
+        if failures:
+            raise BrokerConnectionError(
+                f"{len(failures)} connector(s) failed to close"
+            )
 
 
 # ============================================================
@@ -409,13 +517,12 @@ class BrokerConnectorRegistry:
 
 class MT5BridgeClient:
     """
-    Legacy bridge client retained for existing imports.
+    Retired legacy bridge compatibility class.
 
-    This class is transitional. It must not be used as the
-    final MT4, MT5 and Exness multi-platform architecture.
+    This class deliberately refuses to create a connection.
 
-    The actual bridge URL and API key must come from secure
-    server-side configuration, never from customer browser code.
+    Register an actual MT5 BrokerAdapterBase implementation
+    through BrokerConnectorRegistry instead.
     """
 
     def __init__(
@@ -425,32 +532,30 @@ class MT5BridgeClient:
         api_key: str,
         timeout: float = 10.0,
     ):
-        self.account_id = required_text(account_id, "account_id")
-        self.bridge_url = required_text(bridge_url, "bridge_url").rstrip("/")
-        self.api_key = required_text(api_key, "api_key")
-        self.timeout = finite_number(timeout, "timeout", 0.000001)
-        self._closed = False
+        required_text(account_id, "account_id")
+        required_text(bridge_url, "bridge_url")
+        required_text(api_key, "api_key")
+        finite_number(
+            timeout,
+            "timeout",
+            minimum=0.000001,
+        )
 
         raise BrokerPlatformNotImplemented(
-            "The legacy Oracle MT5 bridge is disabled in this "
-            "architecture. Register a supported MT5 connector instead."
+            "Legacy MT5 bridge is retired. "
+            "Register a dedicated MT5 connector instead."
         )
 
     async def close(self):
-        self._closed = True
+        return None
 
 
 # ============================================================
-# COMPATIBILITY NAMES
+# BACKWARD-COMPATIBILITY NAMES
 # ============================================================
 
 class MetaTraderBrokerAdapter(BrokerConnectorRegistry):
-    """
-    Compatibility name for older imports.
-
-    New code should use BrokerConnectorRegistry.
-    """
-
+    """Compatibility name for older application imports."""
     pass
 
 
