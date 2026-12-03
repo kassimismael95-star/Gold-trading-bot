@@ -1,3 +1,4 @@
+
 #ifndef GOLD_ENTRY_MANAGER
 #define GOLD_ENTRY_MANAGER
 
@@ -22,17 +23,14 @@ public:
       int currentPositions,
       int maximumPositions,
       bool enabled,
-      bool emergency,
       bool riskLocked
    )
    {
-      // Respect existing manual controls.
+      // Respect the normal START / STOP control.
       if(!enabled)
          return false;
 
-      if(emergency)
-         return false;
-
+      // Respect the existing risk lock.
       if(riskLocked)
          return false;
 
