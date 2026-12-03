@@ -1,13 +1,20 @@
 
-"""Gold Scalper AI — administrator API.
+"""
+Gold Scalper AI — administrator API.
 
 All administrator operations require an authenticated admin account.
-Existing broker positions remain managed during administrative actions.
+
+Execution workers are infrastructure records used to coordinate persistent
+MT4/MT5 execution. The legacy Agent model is retained temporarily for
+database compatibility.
+
+Existing broker positions must remain managed during administrative actions.
 """
 
 import hashlib
 import secrets
 from datetime import datetime, timedelta, timezone
+from functools import wraps
 
 from flask import Blueprint, jsonify, request, current_app
 from flask_jwt_extended import jwt_required
@@ -30,13 +37,12 @@ from ..licences.vip_service import assign_vip
 bp = Blueprint("admin", __name__, url_prefix="/api/admin")
 
 
-# ---------------------------------------------------------
+# =========================================================
 # Authentication and shared helpers
-# ---------------------------------------------------------
+# =========================================================
 
 def admin_required(view):
-    """Require a valid JWT belonging to an administrator."""
-    from functools import wraps
+    """Require an authenticated administrator."""
 
     @wraps(view)
     @jwt_required()
@@ -68,6 +74,10 @@ def normalize_datetime(value):
     return value.astimezone(timezone.utc)
 
 
+def safe_json(value):
+    return value if isinstance(value, dict) else {}
+
+
 def audit(action, target_type=None, target_id=None, details=None):
     user = current_user()
 
@@ -85,12 +95,12 @@ def page_parameters():
     try:
         page = max(
             1,
-            min(int(request.args.get("page", 1)), 100000)
+            min(int(request.args.get("page", 1)), 100000),
         )
 
         per_page = max(
             1,
-            min(int(request.args.get("per_page", 50)), 200)
+            min(int(request.args.get("per_page", 50)), 200),
         )
 
     except (TypeError, ValueError):
@@ -117,10 +127,6 @@ def paginated(query):
     }
 
 
-def safe_json(value):
-    return value if isinstance(value, dict) else {}
-
-
 def serialize_user(user):
     return {
         "id": user.id,
@@ -137,7 +143,7 @@ def serialize_user(user):
 def serialize_account(account):
     telemetry = db.session.get(
         AccountTelemetry,
-        account.id
+        account.id,
     )
 
     return {
@@ -170,42 +176,56 @@ def serialize_account(account):
                 "connected_to_broker": (
                     telemetry.connected_to_broker
                 ),
-                "updated_at": telemetry.updated_at.isoformat(),
+                "updated_at": (
+                    telemetry.updated_at.isoformat()
+                    if telemetry.updated_at else None
+                ),
             }
             if telemetry else None
         ),
     }
 
 
-def serialize_agent(agent):
+def serialize_worker(worker):
+    """
+    Serialize a persistent execution worker.
+
+    The underlying Agent model is retained temporarily so this replacement
+    does not require an unprepared database migration.
+    """
+
     return {
-        "id": agent.id,
-        "agent_id": agent.agent_id,
-        "hostname": agent.hostname,
-        "status": agent.status,
-        "capacity": agent.capacity,
+        "id": worker.id,
+        "worker_id": worker.agent_id,
+        "agent_id": worker.agent_id,
+        "hostname": worker.hostname,
+        "status": worker.status,
+        "capacity": worker.capacity,
         "last_seen": (
-            agent.last_seen.isoformat()
-            if agent.last_seen else None
+            worker.last_seen.isoformat()
+            if worker.last_seen else None
         ),
-        "metrics": safe_json(agent.metrics),
+        "metrics": safe_json(worker.metrics),
     }
 
 
 def fresh_flat_telemetry(account_id):
-    """Require recent broker confirmation that no positions remain open."""
+    """
+    Require recent broker confirmation that no positions remain open.
+
+    Administrative reassignment must not interrupt management of
+    existing broker positions.
+    """
+
     telemetry = db.session.get(
         AccountTelemetry,
-        account_id
+        account_id,
     )
 
     if telemetry is None or telemetry.updated_at is None:
         return False
 
-    updated = normalize_datetime(
-        telemetry.updated_at
-    )
-
+    updated = normalize_datetime(telemetry.updated_at)
     age = utc_now() - updated
 
     return bool(
@@ -218,6 +238,7 @@ def fresh_flat_telemetry(account_id):
 
 def generate_ea_token(account):
     """Rotate an EA token only after the account is safely flat."""
+
     if (
         account.desired_state != "STOPPED"
         or not fresh_flat_telemetry(account.id)
@@ -248,13 +269,29 @@ def generate_ea_token(account):
     return token
 
 
-# ---------------------------------------------------------
+def get_worker_identifier(data):
+    """Accept the new worker_id field and the legacy agent_id field."""
+
+    return str(
+        data.get("worker_id")
+        or data.get("agent_id")
+        or ""
+    ).strip()
+
+
+# =========================================================
 # Administrator overview
-# ---------------------------------------------------------
+# =========================================================
 
 @bp.get("/overview")
 @admin_required
 def overview():
+    total_workers = Agent.query.count()
+
+    online_workers = Agent.query.filter_by(
+        status="ONLINE"
+    ).count()
+
     return jsonify(
         ok=True,
         overview={
@@ -275,27 +312,28 @@ def overview():
                 is_deleted=False,
             ).count(),
 
-            "agents": Agent.query.count(),
+            "execution_workers": total_workers,
+            "online_execution_workers": online_workers,
 
-            "online_agents": Agent.query.filter_by(
-                status="ONLINE"
-            ).count(),
+            # Temporary compatibility fields.
+            "agents": total_workers,
+            "online_agents": online_workers,
         },
     )
 
 
-# ---------------------------------------------------------
+# =========================================================
 # Customers
-# ---------------------------------------------------------
+# =========================================================
 
 @bp.get("/customers")
 @admin_required
 def customers():
-    query = User.query.order_by(
-        User.created_at.desc()
+    result = paginated(
+        User.query.order_by(
+            User.created_at.desc()
+        )
     )
-
-    result = paginated(query)
 
     return jsonify(
         items=[
@@ -309,9 +347,9 @@ def customers():
     )
 
 
-# ---------------------------------------------------------
+# =========================================================
 # Trading accounts
-# ---------------------------------------------------------
+# =========================================================
 
 @bp.get("/accounts")
 @admin_required
@@ -339,13 +377,11 @@ def accounts():
 def reassign_account(account_id):
     data = request.get_json(silent=True) or {}
 
-    new_agent_id = str(
-        data.get("agent_id", "")
-    ).strip()
+    new_worker_id = get_worker_identifier(data)
 
-    if not new_agent_id:
+    if not new_worker_id:
         return jsonify(
-            error="agent_id_required"
+            error="worker_id_required"
         ), 400
 
     try:
@@ -353,7 +389,7 @@ def reassign_account(account_id):
             TradingAccount.query
             .filter_by(
                 id=account_id,
-                is_deleted=False
+                is_deleted=False,
             )
             .with_for_update()
             .first()
@@ -364,15 +400,12 @@ def reassign_account(account_id):
                 error="account_not_found"
             ), 404
 
-        if account.agent_id == new_agent_id:
+        if account.agent_id == new_worker_id:
             return jsonify(
-                error="account_already_assigned_to_agent"
+                error="account_already_assigned_to_worker"
             ), 409
 
-        if (
-            account.agent_id
-            and not fresh_flat_telemetry(account.id)
-        ):
+        if account.agent_id and not fresh_flat_telemetry(account.id):
             return jsonify(
                 error=(
                     "account_must_be_stopped_and_confirmed_flat"
@@ -387,48 +420,45 @@ def reassign_account(account_id):
                 existing_positions_remain_managed=True,
             ), 409
 
-        agent = (
+        worker = (
             Agent.query
-            .filter_by(agent_id=new_agent_id)
+            .filter_by(agent_id=new_worker_id)
             .with_for_update()
             .first()
         )
 
-        if agent is None:
+        if worker is None:
             return jsonify(
-                error="agent_not_found"
+                error="execution_worker_not_found"
             ), 404
 
-        if str(agent.status).upper() != "ONLINE":
+        if str(worker.status).upper() != "ONLINE":
             return jsonify(
-                error="target_agent_not_online"
+                error="target_execution_worker_not_online"
             ), 409
 
-        last_seen = normalize_datetime(
-            agent.last_seen
-        )
+        last_seen = normalize_datetime(worker.last_seen)
 
         if (
             last_seen is None
-            or utc_now() - last_seen
-            > timedelta(seconds=120)
+            or utc_now() - last_seen > timedelta(seconds=120)
         ):
             return jsonify(
-                error="target_agent_heartbeat_is_stale"
+                error="target_worker_heartbeat_is_stale"
             ), 409
 
         token = generate_ea_token(account)
-        old_agent_id = account.agent_id
+        old_worker_id = account.agent_id
 
-        account.agent_id = new_agent_id
+        account.agent_id = new_worker_id
 
         audit(
             "admin.account.reassigned",
             "account",
             account.id,
             {
-                "previous_agent_id": old_agent_id,
-                "new_agent_id": new_agent_id,
+                "previous_worker_id": old_worker_id,
+                "new_worker_id": new_worker_id,
             },
         )
 
@@ -437,11 +467,12 @@ def reassign_account(account_id):
         return jsonify(
             ok=True,
             account_id=account.id,
-            agent_id=new_agent_id,
+            worker_id=new_worker_id,
+            agent_id=new_worker_id,
             ea_token=token,
             notice=(
-                "New EA token generated. Configure it "
-                "on the target execution agent."
+                "A new EA token was generated. "
+                "Configure it securely on the target worker."
             ),
         ), 200
 
@@ -456,7 +487,7 @@ def reassign_account(account_id):
         db.session.rollback()
 
         current_app.logger.exception(
-            "Account reassignment failed"
+            "Execution worker reassignment failed"
         )
 
         return jsonify(
@@ -471,7 +502,7 @@ def risk_unlock(account_id):
         TradingAccount.query
         .filter_by(
             id=account_id,
-            is_deleted=False
+            is_deleted=False,
         )
         .with_for_update()
         .first()
@@ -482,9 +513,7 @@ def risk_unlock(account_id):
             error="account_not_found"
         ), 404
 
-    settings = safe_json(
-        account.risk_settings
-    )
+    settings = safe_json(account.risk_settings)
 
     known_flags = (
         "risk_locked",
@@ -525,29 +554,32 @@ def risk_unlock(account_id):
         ok=True,
         notice=(
             "Administrative risk lock cleared. "
-            "Account remains stopped until customer starts it."
+            "The account remains stopped until the customer starts it."
         ),
     )
 
 
-# ---------------------------------------------------------
-# Oracle execution agents
-# ---------------------------------------------------------
+# =========================================================
+# Persistent execution workers
+# =========================================================
 
+@bp.get("/workers")
 @bp.get("/agents")
 @admin_required
-def agents():
+def workers():
     result = paginated(
         Agent.query.order_by(
             Agent.agent_id.asc()
         )
     )
 
+    items = [
+        serialize_worker(item)
+        for item in result["items"]
+    ]
+
     return jsonify(
-        items=[
-            serialize_agent(item)
-            for item in result["items"]
-        ],
+        items=items,
         page=result["page"],
         per_page=result["per_page"],
         total=result["total"],
@@ -555,42 +587,41 @@ def agents():
     )
 
 
+@bp.post("/workers/rotate-secret")
 @bp.post("/agents/rotate-secret")
 @admin_required
-def rotate_agent_secret():
+def rotate_worker_secret():
     data = request.get_json(silent=True) or {}
 
-    agent_id = str(
-        data.get("agent_id", "")
-    ).strip()
+    worker_id = get_worker_identifier(data)
 
-    if not agent_id:
+    if not worker_id:
         return jsonify(
-            error="agent_id_required"
+            error="worker_id_required"
         ), 400
 
-    agent = (
+    worker = (
         Agent.query
-        .filter_by(agent_id=agent_id)
+        .filter_by(agent_id=worker_id)
         .with_for_update()
         .first()
     )
 
-    if agent is None:
+    if worker is None:
         return jsonify(
-            error="agent_not_found"
+            error="execution_worker_not_found"
         ), 404
 
     secret = secrets.token_urlsafe(48)
 
-    agent.secret_hash = hashlib.sha256(
+    worker.secret_hash = hashlib.sha256(
         secret.encode("utf-8")
     ).hexdigest()
 
     audit(
-        "admin.agent.secret_rotated",
-        "agent",
-        agent.agent_id,
+        "admin.execution_worker.secret_rotated",
+        "execution_worker",
+        worker.agent_id,
         {},
     )
 
@@ -598,18 +629,21 @@ def rotate_agent_secret():
 
     return jsonify(
         ok=True,
-        agent_id=agent.agent_id,
+        worker_id=worker.agent_id,
+        agent_id=worker.agent_id,
+        worker_secret=secret,
         agent_secret=secret,
         notice=(
             "This secret is shown only once. "
-            "Update the Oracle agent configuration securely."
+            "Store it securely in the worker's environment."
         ),
     )
 
 
-@bp.put("/agents/<string:agent_id>/capacity")
+@bp.put("/workers/<string:worker_id>/capacity")
+@bp.put("/agents/<string:worker_id>/capacity")
 @admin_required
-def set_agent_capacity(agent_id):
+def set_worker_capacity(worker_id):
     data = request.get_json(silent=True) or {}
     value = data.get("capacity")
 
@@ -630,24 +664,24 @@ def set_agent_capacity(agent_id):
             error="capacity_must_be_between_1_and_1000"
         ), 400
 
-    agent = (
+    worker = (
         Agent.query
-        .filter_by(agent_id=agent_id)
+        .filter_by(agent_id=worker_id)
         .with_for_update()
         .first()
     )
 
-    if agent is None:
+    if worker is None:
         return jsonify(
-            error="agent_not_found"
+            error="execution_worker_not_found"
         ), 404
 
-    agent.capacity = capacity
+    worker.capacity = capacity
 
     audit(
-        "admin.agent.capacity_changed",
-        "agent",
-        agent.agent_id,
+        "admin.execution_worker.capacity_changed",
+        "execution_worker",
+        worker.agent_id,
         {"capacity": capacity},
     )
 
@@ -655,14 +689,14 @@ def set_agent_capacity(agent_id):
 
     return jsonify(
         ok=True,
-        agent_id=agent.agent_id,
-        capacity=agent.capacity,
+        worker_id=worker.agent_id,
+        capacity=worker.capacity,
     )
 
 
-# ---------------------------------------------------------
+# =========================================================
 # VIP licences
-# ---------------------------------------------------------
+# =========================================================
 
 @bp.post("/vip/assign")
 @admin_required
@@ -698,7 +732,7 @@ def assign_vip_to_customer():
         entitlement = assign_vip(
             user.id,
             code,
-            commit=False
+            commit=False,
         )
 
         audit(
@@ -743,9 +777,7 @@ def revoke_vip():
     data = request.get_json(silent=True) or {}
 
     try:
-        user_id = int(
-            data.get("user_id")
-        )
+        user_id = int(data.get("user_id"))
     except (TypeError, ValueError):
         return jsonify(
             error="valid_user_id_required"
@@ -765,7 +797,7 @@ def revoke_vip():
         .filter_by(
             user_id=user_id,
             code=code,
-            status="ACTIVE"
+            status="ACTIVE",
         )
         .with_for_update()
         .order_by(Entitlement.id.desc())
@@ -798,9 +830,9 @@ def revoke_vip():
     )
 
 
-# ---------------------------------------------------------
+# =========================================================
 # Audit records
-# ---------------------------------------------------------
+# =========================================================
 
 @bp.get("/audit")
 @admin_required
@@ -821,7 +853,10 @@ def audit_logs():
                 "target_id": item.target_id,
                 "details": safe_json(item.details),
                 "remote_addr": item.remote_addr,
-                "created_at": item.created_at.isoformat(),
+                "created_at": (
+                    item.created_at.isoformat()
+                    if item.created_at else None
+                ),
             }
             for item in result["items"]
         ],
