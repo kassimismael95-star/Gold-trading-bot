@@ -1,3 +1,4 @@
+HTML
 
 <!doctype html>
 <html lang="en">
@@ -15,7 +16,7 @@
     <div>
       <small>MT5 CLOUD CONTROL</small>
       <h1>Gold Scalper AI</h1>
-      <p>Account operations · telemetry · subscriptions</p>
+      <p>Account operations · telemetry · licence management</p>
     </div>
     <span id="apiState" class="pill">Connecting…</span>
     <button class="secondary" onclick="logout()">Log out</button>
@@ -88,7 +89,7 @@
   </section>
 
   <section class="panel">
-    <h2>Licence / trial</h2>
+    <h2>Licence activation</h2>
 
     <div class="grid">
       <input id="licenseCode"
@@ -105,45 +106,18 @@
     </p>
 
     <p class="muted">
-      BOSSMODE98 and BOSSMODE99 — VIP lifetime access codes.
-      BOSSMODE01D — 24-hour trial code, subject to the trial cooldown.
-      BOSSMODE30D — opens the paid subscription plans.
-      Paid access requires successful payment verification.
-    </p>
-  </section>
-
-  <section class="panel">
-    <h2>Subscription plans</h2>
-
-    <div id="plans" class="plans">
-      <p class="muted">Loading available plans…</p>
-    </div>
-
-    <p class="muted">
-      Choose a plan and complete checkout. Your paid entitlement
-      activates only after the payment provider confirms the payment.
-    </p>
-  </section>
-
-  <section class="panel">
-    <h2>Subscription status</h2>
-    <p id="subscriptionState" class="muted">
-      Sign in to view subscription status.
+      BOSSMODE98 and BOSSMODE99 — VIP access codes.
+      BOSSMODE01D — 24-hour trial, subject to trial limits.
+      No payments, subscriptions or paid plans are supported.
     </p>
   </section>
 
   <section class="panel">
     <h2>Account activity</h2>
 
-    <button class="secondary" onclick="loadPaymentsHistory()">
-      Load my payment history
-    </button>
-
     <button class="secondary" onclick="loadTradeHistory()">
       Load trade history
     </button>
-
-    <div id="paymentHistory" class="muted"></div>
   </section>
 
   <section class="panel" id="adminPanel" hidden>
@@ -168,27 +142,11 @@
     </div>
 
     <div class="grid">
-      <input id="refundPaymentId" placeholder="Payment ID">
-      <input id="refundAmount" placeholder="Refund amount">
-      <input id="refundCurrency" value="USD">
-      <input id="refundComment" placeholder="Refund reason">
-      <button onclick="adminRefund()">Initiate refund</button>
-    </div>
-
-    <div class="grid">
       <input id="agentIdRotate" placeholder="Oracle agent ID">
       <button onclick="adminRotateAgent()">Rotate agent secret</button>
       <input id="agentCapacity" type="number" min="1" max="1000"
              value="20" placeholder="Agent capacity">
       <button onclick="adminSetCapacity()">Set capacity</button>
-    </div>
-
-    <div class="grid">
-      <input id="subscriptionId" placeholder="Subscription ID">
-      <input id="subscriptionDays" type="number" min="1" max="365"
-             value="30">
-      <button onclick="adminExtendSubscription()">Extend subscription</button>
-      <button onclick="adminRevokeSubscription()">Revoke subscription</button>
     </div>
 
     <div class="grid">
@@ -199,32 +157,17 @@
     </div>
 
     <div class="actions">
-      <button onclick="adminLoad('wallet')">Wallet summary</button>
-      <button onclick="adminLoad('reconciliations')">Reconciliation reports</button>
-      <button onclick="adminLoad('snapshots')">Balance snapshots</button>
-      <input id="reconciliationId" type="number"
-             placeholder="Reconciliation ID">
-      <input id="reconciliationNote" placeholder="Resolution note">
-      <button onclick="adminResolveReconciliation()">Resolve reconciliation</button>
-      <button onclick="adminSyncWallet()">Sync merchant balance</button>
-    </div>
-
-    <div class="actions">
       <button onclick="adminLoad('customers')">Customers</button>
-      <button onclick="adminLoad('payments')">Payments</button>
       <button onclick="adminLoad('accounts')">Accounts</button>
       <button onclick="adminLoad('agents')">Oracle agents</button>
       <button onclick="adminLoad('audit')">Audit events</button>
-      <button onclick="adminLoad('disputes')">Disputes</button>
-      <button onclick="adminLoad('refunds')">Refunds</button>
-      <button onclick="adminLoad('subscriptions')">Subscriptions</button>
     </div>
 
     <pre id="adminData" class="muted"></pre>
   </section>
 
   <footer>
-    Demo-first build · Live trading is locked pending independent validation.
+    Gold Scalper AI · Account and licence management
   </footer>
 
 </main>
