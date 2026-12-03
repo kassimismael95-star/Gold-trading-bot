@@ -1,32 +1,26 @@
 
 """
 GOLD SCALPER AI
-File: services/cloud-execution/windows/guest_agent.py
+File: services/cloud_execution/windows/guest_agent.py
 
-Windows guest agent for Google Cloud MT4 / MT5 machines.
+Windows guest supervisor for dedicated Exness MT4 / MT5 machines.
 
 Responsibilities:
-    - Validate the assigned account configuration.
-    - Monitor the assigned MetaTrader terminal.
-    - Start the terminal when required.
-    - Install a supplied, compiled EA into the terminal's Experts folder.
-    - Deliver validated commands through terminal Common Files.
-    - Collect EA outbox messages.
-    - Publish local machine and terminal health information.
-
-Security:
-    - Never logs broker passwords.
-    - Never stores broker passwords in configuration.
-    - Never exposes an RDP port.
-    - Never executes arbitrary shell commands from the API.
-    - Rejects commands for another account or platform.
+- Validate account-specific configuration.
+- Start and monitor the correct MetaTrader terminal.
+- Install the correct compiled EA artifact.
+- Deliver validated commands through terminal Common Files.
+- Collect EA outbox messages.
+- Publish local health status.
 
 IMPORTANT:
-    This is the Windows-side terminal supervisor.
-    It does not implement broker authentication or trading logic.
-    The EA must implement the matching file protocol.
-    Backend guest enrollment and command acknowledgement
-    endpoints must also be implemented separately.
+This is a local Windows supervisor, not a complete cloud connector.
+
+Backend enrollment, authenticated command retrieval, secure credential
+delivery, broker login, EA chart attachment and command acknowledgement
+must be integrated and tested separately.
+
+Never put broker passwords in account.json or VM metadata.
 """
 
 from __future__ import annotations
@@ -35,6 +29,7 @@ import json
 import logging
 import os
 import platform
+import re
 import shutil
 import signal
 import subprocess
@@ -55,12 +50,20 @@ except ImportError:
 # CONFIGURATION
 # ============================================================
 
-CONFIG_PATH = Path(
-    os.getenv(
-        "GOLD_SCALPER_GUEST_CONFIG",
-        r"C:\ProgramData\GoldScalper\account.json",
-    )
-)
+CONFIG_PATH = Path(os.getenv(
+    "GOLD_SCALPER_GUEST_CONFIG",
+    r"C:\ProgramData\GoldScalper\account.json",
+))
+
+ROOT_DIRECTORY = Path(os.getenv(
+    "GOLD_SCALPER_ROOT",
+    r"C:\ProgramData\GoldScalper",
+))
+
+LOG_DIRECTORY = Path(os.getenv(
+    "GOLD_SCALPER_LOG_DIR",
+    str(ROOT_DIRECTORY / "logs"),
+))
 
 POLL_SECONDS = max(
     1.0,
@@ -77,27 +80,28 @@ RESTART_DELAY = max(
     float(os.getenv("GUEST_RESTART_DELAY", "10")),
 )
 
-MAX_COMMAND_BYTES = 256_000
-MAX_OUTBOX_BYTES = 256_000
+MAX_JSON_BYTES = 256_000
+AGENT_VERSION = "1.1.0"
 
-AGENT_VERSION = "1.0.0"
-
-
-# ============================================================
-# LOGGING
-# ============================================================
-
-LOG_DIRECTORY = Path(
-    os.getenv(
-        "GOLD_SCALPER_LOG_DIR",
-        r"C:\ProgramData\GoldScalper\logs",
-    )
-)
+ALLOWED_COMMANDS = {
+    "START",
+    "STOP",
+    "CLOSE_ALL",
+    "EMERGENCY_STOP",
+    "EMERGENCY_RESET",
+    "RISK_RESET",
+    "SETTINGS",
+}
 
 LOG_DIRECTORY.mkdir(
     parents=True,
     exist_ok=True,
 )
+
+
+# ============================================================
+# LOGGING
+# ============================================================
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -118,7 +122,7 @@ logger = logging.getLogger("gold_scalper.guest")
 
 
 # ============================================================
-# ERRORS
+# EXCEPTIONS
 # ============================================================
 
 class GuestAgentError(Exception):
@@ -143,7 +147,7 @@ class CommandError(GuestAgentError):
 
 def read_json(
     path: Path,
-    maximum_bytes: int = MAX_COMMAND_BYTES,
+    maximum_bytes: int = MAX_JSON_BYTES,
 ) -> dict:
 
     if not path.is_file():
@@ -152,10 +156,7 @@ def read_json(
     if path.stat().st_size > maximum_bytes:
         raise ValueError("JSON file exceeds size limit")
 
-    with path.open(
-        "r",
-        encoding="utf-8",
-    ) as file:
+    with path.open("r", encoding="utf-8") as file:
         result = json.load(file)
 
     if not isinstance(result, dict):
@@ -185,40 +186,34 @@ def atomic_write_json(
         allow_nan=False,
     )
 
-    with temporary.open(
-        "x",
-        encoding="utf-8",
-    ) as file:
-        file.write(encoded)
-        file.flush()
-        os.fsync(file.fileno())
+    try:
+        with temporary.open("x", encoding="utf-8") as file:
+            file.write(encoded)
+            file.flush()
+            os.fsync(file.fileno())
 
-    os.replace(
-        temporary,
-        path,
-    )
+        os.replace(temporary, path)
+
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
-def safe_identifier(value: Any, field: str) -> str:
+def safe_identifier(
+    value: Any,
+    field: str,
+) -> str:
+
     value = str(value or "").strip()
 
-    if not value:
-        raise ConfigurationError(
-            f"{field} is required"
-        )
-
-    allowed = (
-        "abcdefghijklmnopqrstuvwxyz"
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-        "0123456789_-"
-    )
-
-    if len(value) > 100 or any(
-        character not in allowed
-        for character in value
+    if not re.fullmatch(
+        r"[A-Za-z0-9_-]{1,100}",
+        value,
     ):
         raise ConfigurationError(
-            f"{field} contains invalid characters"
+            f"{field} is missing or invalid"
         )
 
     return value
@@ -241,43 +236,67 @@ class GuestConfig:
             data.get("platform", "")
         ).strip().upper()
 
-        if self.platform not in ("MT4", "MT5"):
+        if self.platform not in {"MT4", "MT5"}:
             raise ConfigurationError(
-                "platform must be MT4 or MT5"
+                "Platform must be MT4 or MT5"
             )
 
         terminal_value = data.get("terminal_exe")
 
         if not isinstance(terminal_value, str):
             raise ConfigurationError(
-                "terminal_exe is required"
+                "terminal_exe must be configured"
             )
 
-        self.terminal_exe = (
-            Path(terminal_value)
-            .expanduser()
-            .resolve()
-        )
+        self.terminal_exe = Path(
+            terminal_value
+        ).expanduser().resolve()
 
         if not self.terminal_exe.is_file():
             raise ConfigurationError(
-                "MetaTrader terminal executable not found"
+                "MetaTrader executable does not exist"
             )
 
-        expected_name = (
-            "terminal.exe"
-            if self.platform == "MT5"
-            else "terminal.exe"
+        executable_name = (
+            self.terminal_exe.name.lower()
         )
 
-        if self.terminal_exe.name.lower() != expected_name:
+        if self.platform == "MT4":
+            valid_names = {"terminal.exe"}
+        else:
+            valid_names = {
+                "terminal64.exe",
+                "terminal.exe",
+            }
+
+        if executable_name not in valid_names:
             raise ConfigurationError(
-                "Unexpected MetaTrader executable name"
+                f"Incorrect executable for {self.platform}"
             )
 
         self.terminal_directory = (
             self.terminal_exe.parent
         )
+
+        self.portable_mode = bool(
+            data.get("portable_mode", True)
+        )
+
+        # The EA must use the same Common Files directory.
+        # Obtain the correct path for this terminal installation
+        # and configure it explicitly.
+        common_files_value = data.get(
+            "common_files_dir"
+        )
+
+        if not isinstance(common_files_value, str):
+            raise ConfigurationError(
+                "common_files_dir must be configured"
+            )
+
+        self.common_files_root = Path(
+            common_files_value
+        ).expanduser().resolve()
 
         self.ea_source = None
 
@@ -289,9 +308,9 @@ class GuestConfig:
                     "ea_source must be a file path"
                 )
 
-            self.ea_source = (
-                Path(ea_source).expanduser().resolve()
-            )
+            self.ea_source = Path(
+                ea_source
+            ).expanduser().resolve()
 
         self.ea_name = str(
             data.get(
@@ -300,25 +319,18 @@ class GuestConfig:
             )
         ).strip()
 
-        if not self.ea_name.replace("_", "").isalnum():
+        if not re.fullmatch(
+            r"[A-Za-z0-9_-]{1,80}",
+            self.ea_name,
+        ):
             raise ConfigurationError(
                 "Invalid EA name"
             )
 
-        self.account_directory = Path(
-            data.get(
-                "account_directory",
-                str(
-                    Path(
-                        r"C:\ProgramData\GoldScalper"
-                    ) / self.account_id
-                ),
-            )
+        self.account_directory = (
+            ROOT_DIRECTORY / self.account_id
         ).resolve()
 
-        # Commands are staged here by the provisioning/control
-        # component. They are not downloaded directly from
-        # an unimplemented backend endpoint.
         self.command_inbox = (
             self.account_directory / "inbox"
         )
@@ -335,53 +347,32 @@ class GuestConfig:
             self.account_directory / "status.json"
         )
 
-        # The terminal uses this directory to communicate
-        # with the guest agent.
-        self.common_files = (
-            self.terminal_directory
-            / "Common"
-            / "Files"
+        self.terminal_account_directory = (
+            self.common_files_root
             / "GoldScalperAI"
             / self.account_id
         )
 
         self.terminal_command_directory = (
-            self.common_files / "commands"
+            self.terminal_account_directory / "commands"
         )
 
         self.terminal_outbox_directory = (
-            self.common_files / "outbox"
+            self.terminal_account_directory / "outbox"
         )
 
-        self.account_directory.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
-
-        self.command_inbox.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
-
-        self.command_archive.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
-
-        self.outbox.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
-
-        self.terminal_command_directory.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
-
-        self.terminal_outbox_directory.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
+        for directory in (
+            self.account_directory,
+            self.command_inbox,
+            self.command_archive,
+            self.outbox,
+            self.terminal_command_directory,
+            self.terminal_outbox_directory,
+        ):
+            directory.mkdir(
+                parents=True,
+                exist_ok=True,
+            )
 
 
 # ============================================================
@@ -390,7 +381,10 @@ class GuestConfig:
 
 class TerminalSupervisor:
 
-    def __init__(self, config: GuestConfig):
+    def __init__(
+        self,
+        config: GuestConfig,
+    ):
 
         self.config = config
         self.process: Optional[subprocess.Popen] = None
@@ -398,18 +392,12 @@ class TerminalSupervisor:
         self.last_start_attempt = 0.0
         self.restart_count = 0
 
-        self.terminal_name = (
-            self.config.terminal_exe.name.lower()
-        )
-
     def is_running(self) -> bool:
 
         if psutil is None:
-            if self.process is None:
-                return False
-
             return (
-                self.process.poll() is None
+                self.process is not None
+                and self.process.poll() is None
             )
 
         expected_path = str(
@@ -422,10 +410,14 @@ class TerminalSupervisor:
             try:
                 executable = process.info.get("exe")
 
-                if not executable:
-                    continue
-
-                if str(executable).lower() == expected_path:
+                if executable and (
+                    os.path.normcase(
+                        str(executable)
+                    )
+                    == os.path.normcase(
+                        expected_path
+                    )
+                ):
                     return True
 
             except (
@@ -441,7 +433,7 @@ class TerminalSupervisor:
         if self.is_running():
             return True
 
-        now = time.time()
+        now = time.monotonic()
 
         if (
             now - self.last_start_attempt
@@ -451,6 +443,13 @@ class TerminalSupervisor:
 
         self.last_start_attempt = now
 
+        arguments = [
+            str(self.config.terminal_exe)
+        ]
+
+        if self.config.portable_mode:
+            arguments.append("/portable")
+
         logger.info(
             "Starting %s terminal for account %s",
             self.config.platform,
@@ -459,10 +458,7 @@ class TerminalSupervisor:
 
         try:
             self.process = subprocess.Popen(
-                [
-                    str(self.config.terminal_exe),
-                    "/portable",
-                ],
+                arguments,
                 cwd=str(
                     self.config.terminal_directory
                 ),
@@ -483,42 +479,43 @@ class TerminalSupervisor:
 
         except OSError:
             logger.exception(
-                "Terminal launch failed"
+                "Could not start MetaTrader"
             )
 
             return False
 
-    def stop(self) -> None:
-
-        # Do not force-close a terminal during normal operation.
-        # The guest agent must not close customer positions
-        # merely because its own process is shutting down.
-
-        logger.info(
-            "Terminal supervisor stopping"
-        )
-
     def health(self) -> dict:
-
-        running = self.is_running()
 
         return {
             "platform": self.config.platform,
-            "terminal_running": running,
-            "restart_count": self.restart_count,
-            "terminal_path": str(
-                self.config.terminal_exe
+            "terminal_running": self.is_running(),
+            "terminal_executable": (
+                self.config.terminal_exe.name
             ),
+            "restart_count": self.restart_count,
         }
+
+    def stop(self) -> None:
+
+        # Deliberately do not terminate MetaTrader here.
+        # An agent restart must not unexpectedly close a
+        # customer's trading terminal or positions.
+
+        logger.info(
+            "Terminal supervisor stopped"
+        )
 
 
 # ============================================================
-# EA INSTALLATION
+# EA INSTALLER
 # ============================================================
 
 class EAInstaller:
 
-    def __init__(self, config: GuestConfig):
+    def __init__(
+        self,
+        config: GuestConfig,
+    ):
         self.config = config
 
     def install(self) -> dict:
@@ -528,44 +525,48 @@ class EAInstaller:
         if source is None:
             return {
                 "installed": False,
-                "reason": "EA source was not configured",
+                "reason": "EA source not configured",
             }
 
         if not source.is_file():
             raise TerminalError(
-                "Compiled EA artifact was not found"
+                "Compiled EA file was not found"
             )
 
-        if self.config.platform == "MT5":
-            expected_suffix = ".ex5"
-            destination_folder = (
-                self.config.terminal_directory
-                / "MQL5"
-                / "Experts"
-            )
+        if self.config.platform == "MT4":
 
-        else:
-            expected_suffix = ".ex4"
-            destination_folder = (
+            required_extension = ".ex4"
+
+            experts_directory = (
                 self.config.terminal_directory
                 / "MQL4"
                 / "Experts"
             )
 
-        if source.suffix.lower() != expected_suffix:
-            raise TerminalError(
-                f"{self.config.platform} requires "
-                f"a compiled {expected_suffix} EA"
+        else:
+
+            required_extension = ".ex5"
+
+            experts_directory = (
+                self.config.terminal_directory
+                / "MQL5"
+                / "Experts"
             )
 
-        destination_folder.mkdir(
+        if source.suffix.lower() != required_extension:
+            raise TerminalError(
+                f"{self.config.platform} requires "
+                f"a compiled {required_extension} EA"
+            )
+
+        experts_directory.mkdir(
             parents=True,
             exist_ok=True,
         )
 
         destination = (
-            destination_folder
-            / f"{self.config.ea_name}{expected_suffix}"
+            experts_directory
+            / f"{self.config.ea_name}{required_extension}"
         )
 
         if source.resolve() != destination.resolve():
@@ -575,65 +576,66 @@ class EAInstaller:
             )
 
         logger.info(
-            "EA artifact installed for account %s",
-            self.config.account_id,
+            "Compiled EA copied into %s Experts directory",
+            self.config.platform,
         )
 
         return {
             "installed": True,
             "filename": destination.name,
             "platform": self.config.platform,
+            "attached_to_chart": False,
         }
 
 
 # ============================================================
-# COMMAND VALIDATION AND DELIVERY
+# COMMAND ROUTER
 # ============================================================
-
-ALLOWED_COMMANDS = {
-    "START",
-    "STOP",
-    "CLOSE_ALL",
-    "EMERGENCY_STOP",
-    "EMERGENCY_RESET",
-    "RISK_RESET",
-    "SETTINGS",
-}
-
 
 class CommandRouter:
 
-    def __init__(self, config: GuestConfig):
+    def __init__(
+        self,
+        config: GuestConfig,
+    ):
+
         self.config = config
 
-    def validate(self, data: dict) -> dict:
+    def validate(
+        self,
+        data: dict,
+    ) -> dict:
 
-        command_id = data.get("command_id")
-        account_id = data.get("account_id")
-        platform_name = data.get("platform")
+        command_id = safe_identifier(
+            data.get("command_id"),
+            "command_id",
+        )
+
+        account_id = str(
+            data.get("account_id", "")
+        )
+
+        platform_name = str(
+            data.get("platform", "")
+        ).upper()
+
         command_name = data.get("command")
+
         payload = data.get("payload", {})
 
-        if command_id is None:
+        if account_id != self.config.account_id:
             raise CommandError(
-                "command_id is required"
+                "Command account mismatch"
             )
 
-        if str(account_id) != self.config.account_id:
-            raise CommandError(
-                "Command belongs to another account"
-            )
-
-        if str(platform_name).upper() != (
-            self.config.platform
-        ):
+        if platform_name != self.config.platform:
             raise CommandError(
                 "Command platform mismatch"
             )
 
         if not isinstance(command_name, str):
             raise CommandError(
-                "Command name is invalid"
+                "Invalid command name"
             )
 
         command_name = command_name.upper()
@@ -645,18 +647,21 @@ class CommandRouter:
 
         if not isinstance(payload, dict):
             raise CommandError(
-                "Command payload must be an object"
+                "Payload must be a JSON object"
             )
 
-        if len(
-            json.dumps(payload)
-        ) > 100_000:
+        encoded_payload = json.dumps(
+            payload,
+            allow_nan=False,
+        )
+
+        if len(encoded_payload) > 100_000:
             raise CommandError(
                 "Command payload is too large"
             )
 
         return {
-            "command_id": str(command_id),
+            "command_id": command_id,
             "account_id": self.config.account_id,
             "platform": self.config.platform,
             "command": command_name,
@@ -664,12 +669,13 @@ class CommandRouter:
             "received_at": time.time(),
         }
 
-    def deliver(self, command: dict) -> Path:
-
-        command_id = command["command_id"]
+    def deliver(
+        self,
+        command: dict,
+    ) -> Path:
 
         filename = (
-            f"command_{command_id}.json"
+            f"command_{command['command_id']}.json"
         )
 
         destination = (
@@ -679,7 +685,7 @@ class CommandRouter:
 
         if destination.exists():
             raise CommandError(
-                "Command already exists in terminal inbox"
+                "Duplicate command delivery"
             )
 
         atomic_write_json(
@@ -688,6 +694,30 @@ class CommandRouter:
         )
 
         return destination
+
+    def write_event(
+        self,
+        event_type: str,
+        payload: dict,
+    ) -> None:
+
+        event_id = str(uuid.uuid4())
+
+        event = {
+            "event_id": event_id,
+            "event_type": event_type,
+            "event_key": event_id,
+            "account_id": self.config.account_id,
+            "platform": self.config.platform,
+            "payload": payload,
+            "created_at": time.time(),
+        }
+
+        atomic_write_json(
+            self.config.outbox
+            / f"event_{event_id}.json",
+            event,
+        )
 
     def process_inbox(self) -> int:
 
@@ -698,26 +728,24 @@ class CommandRouter:
         ):
 
             try:
-                command_data = read_json(path)
+                raw_command = read_json(path)
 
                 command = self.validate(
-                    command_data
+                    raw_command
                 )
 
                 destination = self.deliver(
                     command
                 )
 
-                archive_name = (
-                    path.stem
-                    + "_"
-                    + uuid.uuid4().hex
-                    + path.suffix
-                )
-
                 archive_path = (
                     self.config.command_archive
-                    / archive_name
+                    / (
+                        path.stem
+                        + "_"
+                        + uuid.uuid4().hex
+                        + ".json"
+                    )
                 )
 
                 os.replace(
@@ -725,24 +753,25 @@ class CommandRouter:
                     archive_path,
                 )
 
-                self.write_local_event(
+                self.write_event(
                     "command_delivered_to_terminal",
                     {
                         "command_id": command["command_id"],
                         "command": command["command"],
-                        "delivery_file": destination.name,
+                        "filename": destination.name,
                     },
                 )
 
                 processed += 1
 
             except Exception as exc:
+
                 logger.error(
-                    "Command rejected: %s",
+                    "Command rejected (%s)",
                     type(exc).__name__,
                 )
 
-                self.write_local_event(
+                self.write_event(
                     "command_delivery_error",
                     {
                         "filename": path.name,
@@ -750,49 +779,27 @@ class CommandRouter:
                     },
                 )
 
-                # Invalid messages are moved out of the inbox.
-                # They are never executed.
-                rejected = (
+                rejected_path = (
                     self.config.command_archive
                     / (
                         path.stem
                         + "_rejected_"
                         + uuid.uuid4().hex
-                        + path.suffix
+                        + ".json"
                     )
                 )
 
                 try:
-                    os.replace(path, rejected)
+                    os.replace(
+                        path,
+                        rejected_path,
+                    )
                 except OSError:
                     logger.exception(
                         "Could not archive rejected command"
                     )
 
         return processed
-
-    def write_local_event(
-        self,
-        event_type: str,
-        payload: dict,
-    ) -> None:
-
-        event = {
-            "event_id": str(uuid.uuid4()),
-            "event_type": event_type,
-            "event_key": str(uuid.uuid4()),
-            "payload": payload,
-            "created_at": time.time(),
-        }
-
-        filename = (
-            f"event_{event['event_id']}.json"
-        )
-
-        atomic_write_json(
-            self.config.outbox / filename,
-            event,
-        )
 
 
 # ============================================================
@@ -801,7 +808,10 @@ class CommandRouter:
 
 class EAOutboxCollector:
 
-    def __init__(self, config: GuestConfig):
+    def __init__(
+        self,
+        config: GuestConfig,
+    ):
         self.config = config
 
     def collect(self) -> int:
@@ -809,15 +819,13 @@ class EAOutboxCollector:
         count = 0
 
         for path in sorted(
-            self.config.terminal_outbox_directory.glob(
-                "*.json"
-            )
+            self.config.terminal_outbox_directory.glob("*.json")
         ):
 
             try:
                 event = read_json(
                     path,
-                    MAX_OUTBOX_BYTES,
+                    MAX_JSON_BYTES,
                 )
 
                 event_type = event.get("event_type")
@@ -833,11 +841,9 @@ class EAOutboxCollector:
                         "Invalid event payload"
                     )
 
-                event_id = str(
-                    event.get(
-                        "event_id",
-                        uuid.uuid4(),
-                    )
+                event_id = safe_identifier(
+                    event.get("event_id", uuid.uuid4().hex),
+                    "event_id",
                 )
 
                 destination = (
@@ -846,8 +852,7 @@ class EAOutboxCollector:
                 )
 
                 if destination.exists():
-                    # Preserve the existing message rather than
-                    # overwrite a message awaiting delivery.
+                    # Preserve the existing queued event.
                     path.unlink(missing_ok=True)
                     continue
 
@@ -860,6 +865,8 @@ class EAOutboxCollector:
                             "event_key",
                             event_id,
                         ),
+                        "account_id": self.config.account_id,
+                        "platform": self.config.platform,
                         "payload": payload,
                         "created_at": event.get(
                             "created_at",
@@ -872,21 +879,25 @@ class EAOutboxCollector:
 
                 count += 1
 
-            except Exception:
-                logger.exception(
-                    "Could not collect EA outbox message"
+            except Exception as exc:
+                logger.error(
+                    "EA outbox collection failed (%s)",
+                    type(exc).__name__,
                 )
 
         return count
 
 
 # ============================================================
-# GUEST AGENT
+# MAIN GUEST AGENT
 # ============================================================
 
 class GoldScalperGuestAgent:
 
-    def __init__(self, config: GuestConfig):
+    def __init__(
+        self,
+        config: GuestConfig,
+    ):
 
         self.config = config
 
@@ -924,6 +935,7 @@ class GoldScalperGuestAgent:
             "operating_system": platform.platform(),
             "terminal": self.terminal.health(),
             "ea_installation": self.installation_status,
+            "backend_connected": False,
             "timestamp": time.time(),
         }
 
@@ -935,7 +947,7 @@ class GoldScalperGuestAgent:
     def startup(self) -> None:
 
         logger.info(
-            "Starting guest agent for account %s (%s)",
+            "Starting guest supervisor for account %s (%s)",
             self.config.account_id,
             self.config.platform,
         )
@@ -955,9 +967,10 @@ class GoldScalperGuestAgent:
         while self.running:
 
             try:
+
                 if not self.terminal.is_running():
                     logger.warning(
-                        "Terminal stopped; attempting restart"
+                        "MetaTrader is not running"
                     )
 
                     self.terminal.start()
@@ -966,7 +979,7 @@ class GoldScalperGuestAgent:
 
                 self.outbox.collect()
 
-                now = time.time()
+                now = time.monotonic()
 
                 if (
                     now - self.last_health
@@ -977,7 +990,7 @@ class GoldScalperGuestAgent:
 
             except Exception:
                 logger.exception(
-                    "Guest agent processing error"
+                    "Guest agent cycle failed"
                 )
 
             time.sleep(POLL_SECONDS)
@@ -1011,17 +1024,18 @@ def main() -> int:
 
     if os.name != "nt":
         logger.critical(
-            "This guest agent must run on Windows"
+            "This agent must run on Windows"
         )
         return 2
 
     if psutil is None:
         logger.critical(
-            "Missing dependency: install psutil"
+            "Install the psutil dependency"
         )
         return 2
 
     try:
+
         data = read_json(
             CONFIG_PATH,
             64_000,
