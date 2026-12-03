@@ -13,92 +13,96 @@ load_dotenv()
 
 def _env_bool(name, default=False):
     """Read a boolean environment variable safely."""
-
     value = os.getenv(name)
 
     if value is None:
         return default
 
     return value.strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
+        "1", "true", "yes", "on",
     }
 
 
 def _env_int(name, default):
     """Read an integer environment variable safely."""
-
     value = os.getenv(name, str(default)).strip()
 
     try:
         return int(value)
     except (TypeError, ValueError):
-        raise RuntimeError(
-            f"{name}_must_be_an_integer"
-        )
+        raise RuntimeError(f"{name}_must_be_an_integer")
 
 
 @dataclass(frozen=True)
 class Settings:
     app_env: str = os.getenv(
-        "APP_ENV",
-        "development",
+        "APP_ENV", "development"
     ).strip().lower()
 
     secret_key: str = os.getenv(
-        "APP_SECRET_KEY",
-        "dev-only-change-me",
+        "APP_SECRET_KEY", "dev-only-change-me"
     )
 
     jwt_secret_key: str = os.getenv(
-        "JWT_SECRET_KEY",
-        "dev-jwt-change-me",
+        "JWT_SECRET_KEY", "dev-jwt-change-me"
     )
 
     database_url: str = os.getenv(
-        "DATABASE_URL",
-        "sqlite:///gold_scalper_dev.db",
+        "DATABASE_URL", "sqlite:///gold_scalper_dev.db"
     )
 
     cors_origins: str = os.getenv(
-        "CORS_ORIGINS",
-        "http://localhost:5000",
+        "CORS_ORIGINS", "http://localhost:5000"
     )
 
     agent_shared_secret: str = os.getenv(
-        "AGENT_SHARED_SECRET",
-        "",
+        "AGENT_SHARED_SECRET", ""
     )
 
     bootstrap_admin_email: str = os.getenv(
-        "BOOTSTRAP_ADMIN_EMAIL",
-        "",
+        "BOOTSTRAP_ADMIN_EMAIL", ""
     )
 
     bootstrap_admin_password: str = os.getenv(
-        "BOOTSTRAP_ADMIN_PASSWORD",
-        "",
+        "BOOTSTRAP_ADMIN_PASSWORD", ""
     )
 
-    smtp_port: int = _env_int(
-        "SMTP_PORT",
-        587,
-    )
+    smtp_port: int = _env_int("SMTP_PORT", 587)
 
     allow_live_trading: bool = _env_bool(
-        "ALLOW_LIVE_TRADING",
-        False,
+        "ALLOW_LIVE_TRADING", False
     )
+
+    # Flutterwave configuration.
+    # Keep secret values in environment variables, never in source code.
+    flw_secret_key: str = os.getenv(
+        "FLW_SECRET_KEY", ""
+    )
+
+    flw_public_key: str = os.getenv(
+        "FLW_PUBLIC_KEY", ""
+    )
+
+    flw_webhook_hash: str = os.getenv(
+        "FLW_WEBHOOK_HASH", ""
+    )
+
+    flw_base_url: str = os.getenv(
+        "FLW_BASE_URL",
+        "https://api.flutterwave.com/v3"
+    ).rstrip("/")
+
+    flw_currency: str = os.getenv(
+        "FLW_CURRENCY", "USD"
+    ).strip().upper()
 
 
 def validate_production_settings(settings):
     """
-    Validate all mandatory production configuration.
+    Validate mandatory production configuration.
 
-    Production startup fails closed when secrets, database,
-    encryption, email, or origin configuration is invalid.
+    Production startup fails closed when required secrets,
+    database, encryption, email, or origin configuration is invalid.
     """
 
     required = {
@@ -106,17 +110,10 @@ def validate_production_settings(settings):
         "JWT_SECRET_KEY": settings.jwt_secret_key,
         "AGENT_SHARED_SECRET": settings.agent_shared_secret,
         "CREDENTIAL_ENCRYPTION_KEY": os.getenv(
-            "CREDENTIAL_ENCRYPTION_KEY",
-            "",
+            "CREDENTIAL_ENCRYPTION_KEY", ""
         ),
-        "SMTP_HOST": os.getenv(
-            "SMTP_HOST",
-            "",
-        ),
-        "EMAIL_FROM": os.getenv(
-            "EMAIL_FROM",
-            "",
-        ),
+        "SMTP_HOST": os.getenv("SMTP_HOST", ""),
+        "EMAIL_FROM": os.getenv("EMAIL_FROM", ""),
         "CORS_ORIGINS": settings.cors_origins,
         "BOOTSTRAP_ADMIN_EMAIL": settings.bootstrap_admin_email,
         "BOOTSTRAP_ADMIN_PASSWORD": settings.bootstrap_admin_password,
@@ -134,10 +131,7 @@ def validate_production_settings(settings):
             + ",".join(missing)
         )
 
-    # --------------------------------------------------------
-    # APPLICATION AND AGENT SECRETS
-    # --------------------------------------------------------
-
+    # Application and agent secrets.
     for name in (
         "APP_SECRET_KEY",
         "JWT_SECRET_KEY",
@@ -147,8 +141,7 @@ def validate_production_settings(settings):
 
         if len(value) < 32:
             raise RuntimeError(
-                name
-                + "_must_be_at_least_32_characters"
+                name + "_must_be_at_least_32_characters"
             )
 
         if value in {
@@ -168,10 +161,7 @@ def validate_production_settings(settings):
             "production_secrets_must_be_different"
         )
 
-    # --------------------------------------------------------
-    # CORS
-    # --------------------------------------------------------
-
+    # CORS.
     origins = [
         origin.strip().rstrip("/")
         for origin in str(
@@ -192,27 +182,18 @@ def validate_production_settings(settings):
             )
 
         if any(char.isspace() for char in origin):
-            raise RuntimeError(
-                "invalid_CORS_ORIGINS"
-            )
+            raise RuntimeError("invalid_CORS_ORIGINS")
 
-    # --------------------------------------------------------
-    # SMTP
-    # --------------------------------------------------------
-
+    # SMTP.
     if not 1 <= settings.smtp_port <= 65535:
-        raise RuntimeError(
-            "SMTP_PORT_out_of_range"
-        )
+        raise RuntimeError("SMTP_PORT_out_of_range")
 
     smtp_host = str(
         os.getenv("SMTP_HOST", "")
     ).strip()
 
     if any(char.isspace() for char in smtp_host):
-        raise RuntimeError(
-            "invalid_SMTP_HOST"
-        )
+        raise RuntimeError("invalid_SMTP_HOST")
 
     email_from = str(
         required["EMAIL_FROM"]
@@ -228,10 +209,7 @@ def validate_production_settings(settings):
             "EMAIL_FROM_must_be_a_valid_email_address"
         )
 
-    # --------------------------------------------------------
-    # BOOTSTRAP ADMINISTRATOR
-    # --------------------------------------------------------
-
+    # Bootstrap administrator.
     admin_email = str(
         settings.bootstrap_admin_email
     ).strip()
@@ -246,17 +224,12 @@ def validate_production_settings(settings):
             "BOOTSTRAP_ADMIN_EMAIL_must_be_valid"
         )
 
-    if len(
-        str(settings.bootstrap_admin_password)
-    ) < 12:
+    if len(str(settings.bootstrap_admin_password)) < 12:
         raise RuntimeError(
             "BOOTSTRAP_ADMIN_PASSWORD_must_be_at_least_12_characters"
         )
 
-    # --------------------------------------------------------
-    # DATABASE
-    # --------------------------------------------------------
-
+    # Persistent production database.
     database_url = str(
         settings.database_url or ""
     ).strip()
@@ -270,10 +243,7 @@ def validate_production_settings(settings):
             "production_requires_persistent_postgresql"
         )
 
-    # --------------------------------------------------------
-    # CREDENTIAL ENCRYPTION KEY
-    # --------------------------------------------------------
-
+    # Credential encryption key.
     raw_key = str(
         required["CREDENTIAL_ENCRYPTION_KEY"]
     ).strip()
@@ -301,6 +271,20 @@ def validate_production_settings(settings):
     if len(key) != 32:
         raise RuntimeError(
             "CREDENTIAL_ENCRYPTION_KEY_must_decode_to_32_bytes"
+        )
+
+    # Flutterwave configuration is validated when payment
+    # endpoints are enabled. Never hardcode these credentials.
+    if settings.flw_base_url and not settings.flw_base_url.startswith(
+        "https://"
+    ):
+        raise RuntimeError(
+            "FLW_BASE_URL_must_use_HTTPS"
+        )
+
+    if settings.flw_currency and len(settings.flw_currency) != 3:
+        raise RuntimeError(
+            "FLW_CURRENCY_must_be_three_letters"
         )
 
     return True
