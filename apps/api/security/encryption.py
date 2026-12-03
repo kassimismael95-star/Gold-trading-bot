@@ -2,14 +2,14 @@
 """
 Gold Scalper AI — authenticated encryption.
 
-AES-256-GCM encryption for stored broker credentials and application
-secrets.
+AES-256-GCM encryption for stored broker credentials and
+application secrets.
 
-Compatibility requirements:
-- Preserve the existing nonce + ciphertext + authentication-tag format.
-- Preserve URL-safe Base64 encoding.
-- Preserve existing associated-data behavior.
-- Keep existing encrypted credentials decryptable with the same key.
+Compatibility:
+- Preserves the existing nonce + ciphertext + tag format.
+- Preserves URL-safe Base64 encoding.
+- Preserves associated-data behavior.
+- Keeps existing ciphertext decryptable with the same key.
 
 Never log plaintext secrets or encryption keys.
 """
@@ -28,17 +28,8 @@ KEY_LENGTH = 32
 MAX_SECRET_BYTES = 16384
 
 
-# =========================================================
-# Encryption key
-# =========================================================
-
 def _key():
-    """
-    Load the application encryption key.
-
-    CREDENTIAL_ENCRYPTION_KEY must contain a URL-safe Base64-encoded
-    32-byte key.
-    """
+    """Load the existing URL-safe Base64-encoded 32-byte key."""
 
     raw = os.environ.get(
         "CREDENTIAL_ENCRYPTION_KEY",
@@ -52,10 +43,7 @@ def _key():
 
     try:
         encoded = raw.encode("ascii")
-
-        encoded += b"=" * (
-            (4 - len(encoded) % 4) % 4
-        )
+        encoded += b"=" * ((4 - len(encoded) % 4) % 4)
 
         key = base64.b64decode(
             encoded,
@@ -80,17 +68,8 @@ def _key():
     return key
 
 
-# =========================================================
-# Associated data
-# =========================================================
-
 def _associated_data(value):
-    """
-    Normalize optional authenticated associated data.
-
-    This preserves the original AAD bytes exactly, which is essential
-    for decrypting existing account-bound ciphertext.
-    """
+    """Preserve the exact existing associated-data bytes."""
 
     if value is None:
         return None
@@ -106,24 +85,19 @@ def _associated_data(value):
     )
 
 
-# =========================================================
-# Encryption
-# =========================================================
-
 def encrypt_secret(value, associated_data=None):
-    """
-    Encrypt a secret using AES-256-GCM.
-
-    Stored format:
-        12-byte nonce + encrypted plaintext + 16-byte GCM tag
-
-    The resulting bytes are encoded using URL-safe Base64.
-    """
+    """Encrypt a secret using AES-256-GCM."""
 
     if value is None:
         raise ValueError("secret_required")
 
-    plaintext = str(value).encode("utf-8")
+    if not isinstance(value, (str, bytes)):
+        raise TypeError("secret_must_be_string_or_bytes")
+
+    plaintext = (
+        value if isinstance(value, bytes)
+        else value.encode("utf-8")
+    )
 
     if not plaintext:
         raise ValueError("secret_required")
@@ -133,41 +107,26 @@ def encrypt_secret(value, associated_data=None):
 
     nonce = os.urandom(NONCE_LENGTH)
 
-    aad = _associated_data(
-        associated_data
-    )
-
-    cipher = AESGCM(_key())
-
-    encrypted = cipher.encrypt(
+    encrypted = AESGCM(_key()).encrypt(
         nonce,
         plaintext,
-        aad,
+        _associated_data(associated_data),
     )
 
-    payload = nonce + encrypted
-
     return base64.urlsafe_b64encode(
-        payload
+        nonce + encrypted
     ).decode("ascii")
 
 
-# =========================================================
-# Ciphertext decoding
-# =========================================================
-
 def _decode_ciphertext(value):
-    """Decode and validate existing URL-safe Base64 ciphertext."""
+    """Decode and validate URL-safe Base64 ciphertext."""
 
     if not isinstance(value, str) or not value:
         raise ValueError("invalid_ciphertext")
 
     try:
         encoded = value.encode("ascii")
-
-        encoded += b"=" * (
-            (4 - len(encoded) % 4) % 4
-        )
+        encoded += b"=" * ((4 - len(encoded) % 4) % 4)
 
         raw = base64.b64decode(
             encoded,
@@ -184,42 +143,25 @@ def _decode_ciphertext(value):
             "invalid_ciphertext"
         ) from exc
 
-    minimum_length = NONCE_LENGTH + TAG_LENGTH
-
-    if len(raw) < minimum_length:
+    if len(raw) < NONCE_LENGTH + TAG_LENGTH:
         raise ValueError("invalid_ciphertext")
 
     return raw
 
 
-# =========================================================
-# Decryption
-# =========================================================
-
 def decrypt_secret(value, associated_data=None):
-    """
-    Authenticate and decrypt a stored secret.
-
-    Invalid ciphertext, an incorrect key, or incorrect associated data
-    must never result in returning unverified plaintext.
-    """
+    """Authenticate and decrypt a stored secret."""
 
     raw = _decode_ciphertext(value)
 
     nonce = raw[:NONCE_LENGTH]
     encrypted = raw[NONCE_LENGTH:]
 
-    aad = _associated_data(
-        associated_data
-    )
-
-    cipher = AESGCM(_key())
-
     try:
-        plaintext = cipher.decrypt(
+        plaintext = AESGCM(_key()).decrypt(
             nonce,
             encrypted,
-            aad,
+            _associated_data(associated_data),
         )
 
     except InvalidTag as exc:
