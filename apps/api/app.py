@@ -1,5 +1,17 @@
 
-"""Gold Trading Bot Flask application factory."""
+"""Gold Trading Bot Flask application factory.
+
+Central API control plane for:
+- User authentication and licences
+- Trading-account management
+- MT4 / MT5 execution-worker coordination
+- Exness API connector coordination
+- Dashboard, administration and EA configuration
+
+Tick-by-tick strategy execution must remain close to the broker
+terminal or connector. This API is not intended to process every
+market tick.
+"""
 
 import os
 from datetime import datetime, timedelta, timezone
@@ -21,16 +33,10 @@ def _normalize_database_url(database_url):
     database_url = database_url.strip()
 
     if database_url.startswith("postgres://"):
-        return (
-            "postgresql+psycopg://"
-            + database_url[len("postgres://"):]
-        )
+        return "postgresql+psycopg://" + database_url[len("postgres://"):]
 
     if database_url.startswith("postgresql://"):
-        return (
-            "postgresql+psycopg://"
-            + database_url[len("postgresql://"):]
-        )
+        return "postgresql+psycopg://" + database_url[len("postgresql://"):]
 
     return database_url
 
@@ -46,65 +52,35 @@ def _is_enabled(value):
     }
 
 
-def create_app(settings=None):
-    """Create and configure the Flask application."""
+def _register_blueprints(app):
+    """Register the API's application blueprints."""
 
-    s = settings or Settings()
+    from .auth.routes import bp as auth_bp
+    from .accounts.routes import bp as accounts_bp
+    from .trading.commands.routes import bp as command_bp
+    from .agent.routes import bp as execution_worker_bp
+    from .licences.routes import bp as licences_bp
+    from .dashboard.routes import bp as dashboard_bp
+    from .admin.routes import bp as admin_bp
+    from .ea.routes import bp as ea_bp
 
-    if s.app_env == "production":
-        from .config import validate_production_settings
-
-        validate_production_settings(s)
-
-    database_url = _normalize_database_url(s.database_url)
-
-    app = Flask(
-        __name__,
-        static_folder="../web",
-        static_url_path="/",
+    blueprints = (
+        auth_bp,
+        accounts_bp,
+        command_bp,
+        execution_worker_bp,
+        licences_bp,
+        dashboard_bp,
+        admin_bp,
+        ea_bp,
     )
 
-    app.config.update(
-        APP_ENV=s.app_env,
-        SECRET_KEY=s.secret_key,
+    for blueprint in blueprints:
+        app.register_blueprint(blueprint)
 
-        SQLALCHEMY_DATABASE_URI=database_url,
-        SQLALCHEMY_TRACK_MODIFICATIONS=False,
 
-        ALLOW_LIVE_TRADING=s.allow_live_trading,
-
-        MAX_CONTENT_LENGTH=1048576,
-
-        JWT_SECRET_KEY=s.jwt_secret_key,
-        JWT_ACCESS_TOKEN_EXPIRES=timedelta(minutes=30),
-        JWT_REFRESH_TOKEN_EXPIRES=timedelta(days=14),
-        JWT_TOKEN_LOCATION=["headers"],
-
-        AGENT_SHARED_SECRET=s.agent_shared_secret,
-    )
-
-    origins = [
-        origin.strip()
-        for origin in (s.cors_origins or "").split(",")
-        if origin.strip()
-    ]
-
-    CORS(
-        app,
-        resources={
-            r"/api/*": {
-                "origins": origins,
-            }
-        },
-    )
-
-    db.init_app(app)
-    migrate.init_app(app, db)
-    jwt.init_app(app)
-
-    # ========================================================
-    # JWT REVOCATION AND SESSION VERSION VALIDATION
-    # ========================================================
+def _register_jwt_callbacks(app):
+    """Register JWT revocation and session-version validation."""
 
     @jwt.token_in_blocklist_loader
     def is_token_revoked(jwt_header, jwt_payload):
@@ -142,9 +118,7 @@ def create_app(settings=None):
             if not isinstance(jti, str) or not jti.strip():
                 return True
 
-            row = TokenBlocklist.query.filter_by(
-                jti=jti
-            ).first()
+            row = TokenBlocklist.query.filter_by(jti=jti).first()
 
             if row is None:
                 return False
@@ -155,69 +129,29 @@ def create_app(settings=None):
                 return True
 
             if expiry.tzinfo is None:
-                expiry = expiry.replace(
-                    tzinfo=timezone.utc
-                )
+                expiry = expiry.replace(tzinfo=timezone.utc)
             else:
                 expiry = expiry.astimezone(timezone.utc)
 
-            # A blocklist entry revokes its token until expiration.
+            # A blocklist record revokes its token until expiration.
             return expiry > datetime.now(timezone.utc)
 
         except Exception:
-            app.logger.exception(
-                "JWT blocklist check failed"
-            )
-
+            app.logger.exception("JWT blocklist check failed")
             db.session.rollback()
+
+            # Fail closed if revocation status cannot be verified.
             return True
 
-    # ========================================================
-    # MODEL REGISTRATION
-    # ========================================================
 
-    # Ensure all models are imported before migrations and
-    # application blueprints are used.
-    from . import models  # noqa: F401
-
-    # ========================================================
-    # BLUEPRINT REGISTRATION
-    # ========================================================
-
-    from .auth.routes import bp as auth_bp
-    from .accounts.routes import bp as accounts_bp
-
-    from .trading.commands.routes import bp as agent_bp
-    from .agent.routes import bp as agent_control_bp
-
-    from .licences.routes import bp as licences_bp
-
-    from .dashboard.routes import bp as dashboard_bp
-    from .admin.routes import bp as admin_bp
-    from .ea.routes import bp as ea_bp
-
-    blueprints = (
-        auth_bp,
-        accounts_bp,
-        agent_bp,
-        agent_control_bp,
-        licences_bp,
-        dashboard_bp,
-        admin_bp,
-        ea_bp,
-    )
-
-    for blueprint in blueprints:
-        app.register_blueprint(blueprint)
-
-    # ========================================================
-    # HEALTH ENDPOINTS
-    # ========================================================
+def _register_health_endpoints(app):
+    """Register liveness and readiness endpoints."""
 
     @app.get("/api/health/live")
     def live():
         return jsonify(
             status="alive",
+            service="gold-trading-api",
         ), 200
 
     @app.get("/api/health/ready")
@@ -227,38 +161,39 @@ def create_app(settings=None):
 
             return jsonify(
                 status="ready",
+                service="gold-trading-api",
                 database_connected=True,
-                mt5_execution="external_agent_required",
+                execution_architecture={
+                    "mt4": "persistent_worker_required",
+                    "mt5": "persistent_worker_required",
+                    "exness_api": "dedicated_connector_required",
+                },
                 live_trading_enabled=bool(
-                    app.config.get(
-                        "ALLOW_LIVE_TRADING",
-                        False,
-                    )
+                    app.config.get("ALLOW_LIVE_TRADING", False)
                 ),
             ), 200
 
         except Exception:
-            app.logger.exception(
-                "Database readiness check failed"
-            )
-
+            app.logger.exception("Database readiness check failed")
             db.session.rollback()
 
             return jsonify(
                 status="not_ready",
+                service="gold-trading-api",
                 database_connected=False,
-                mt5_execution="external_agent_required",
+                execution_architecture={
+                    "mt4": "persistent_worker_required",
+                    "mt5": "persistent_worker_required",
+                    "exness_api": "dedicated_connector_required",
+                },
                 live_trading_enabled=bool(
-                    app.config.get(
-                        "ALLOW_LIVE_TRADING",
-                        False,
-                    )
+                    app.config.get("ALLOW_LIVE_TRADING", False)
                 ),
             ), 503
 
-    # ========================================================
-    # MAIN WEB APPLICATION
-    # ========================================================
+
+def _register_web_routes(app):
+    """Register the main web application route."""
 
     @app.get("/")
     def home():
@@ -267,33 +202,33 @@ def create_app(settings=None):
             "index.html",
         )
 
-    # ========================================================
-    # API ERROR HANDLING
-    # ========================================================
+
+def _register_error_handlers(app):
+    """Register consistent API error responses."""
 
     @app.errorhandler(404)
     def not_found(error):
-        return jsonify(
-            error="not_found",
-        ), 404
+        return jsonify(error="not_found"), 404
 
-    # ========================================================
-    # DATABASE INITIALIZATION AND ADMIN BOOTSTRAP
-    # ========================================================
+    @app.errorhandler(413)
+    def request_too_large(error):
+        return jsonify(error="request_too_large"), 413
+
+
+def _initialize_database(app, settings):
+    """Initialize development tables and optionally bootstrap an admin."""
 
     with app.app_context():
         try:
-            auto_create = _is_enabled(
-                os.getenv("AUTO_CREATE_DB")
-            )
+            auto_create = _is_enabled(os.getenv("AUTO_CREATE_DB"))
 
-            # Production schema changes must be applied through
-            # numbered migrations, not silently during startup.
-            if s.app_env != "production" or auto_create:
+            # Production schema changes must normally be applied using
+            # numbered database migrations.
+            if settings.app_env != "production" or auto_create:
                 db.create_all()
 
-            email = s.bootstrap_admin_email
-            password = s.bootstrap_admin_password
+            email = settings.bootstrap_admin_email
+            password = settings.bootstrap_admin_password
 
             if email and password:
                 from .models import User
@@ -322,12 +257,81 @@ def create_app(settings=None):
 
         except Exception:
             db.session.rollback()
-
             app.logger.exception(
                 "Application database initialization failed"
             )
-
             raise
+
+
+def create_app(settings=None):
+    """Create and configure the Flask application."""
+
+    s = settings or Settings()
+
+    if s.app_env == "production":
+        from .config import validate_production_settings
+
+        validate_production_settings(s)
+
+    database_url = _normalize_database_url(s.database_url)
+
+    app = Flask(
+        __name__,
+        static_folder="../web",
+        static_url_path="/",
+    )
+
+    app.config.update(
+        APP_ENV=s.app_env,
+        SECRET_KEY=s.secret_key,
+
+        SQLALCHEMY_DATABASE_URI=database_url,
+        SQLALCHEMY_TRACK_MODIFICATIONS=False,
+
+        ALLOW_LIVE_TRADING=s.allow_live_trading,
+
+        MAX_CONTENT_LENGTH=1048576,
+
+        JWT_SECRET_KEY=s.jwt_secret_key,
+        JWT_ACCESS_TOKEN_EXPIRES=timedelta(minutes=30),
+        JWT_REFRESH_TOKEN_EXPIRES=timedelta(days=14),
+        JWT_TOKEN_LOCATION=["headers"],
+
+        # Temporary compatibility setting for existing worker routes.
+        # It will be replaced by connector-specific authentication
+        # when the worker and connector files are updated.
+        AGENT_SHARED_SECRET=s.agent_shared_secret,
+    )
+
+    origins = [
+        origin.strip()
+        for origin in (s.cors_origins or "").split(",")
+        if origin.strip()
+    ]
+
+    CORS(
+        app,
+        resources={
+            r"/api/*": {
+                "origins": origins,
+            }
+        },
+    )
+
+    db.init_app(app)
+    migrate.init_app(app, db)
+    jwt.init_app(app)
+
+    # Import all models before migrations and route operations.
+    from . import models  # noqa: F401
+
+    _register_jwt_callbacks(app)
+    _register_blueprints(app)
+    _register_health_endpoints(app)
+    _register_web_routes(app)
+    _register_error_handlers(app)
+
+    _initialize_database(app, s)
 
     return app
 
