@@ -3,37 +3,40 @@
 GOLD SCALPER AI
 File: trading/mt5_connector.py
 
-MT5 account connection and lifecycle manager.
+MT5 account connection lifecycle manager.
 
 Responsibilities:
-    - Register account-specific Oracle bridge connections.
-    - Check bridge health.
-    - Verify MT5 account information.
-    - Maintain isolated connection status.
-    - Support reconnecting after temporary failures.
+    - Register isolated MT5 account connections.
+    - Verify broker account information.
+    - Track connection health and status.
+    - Support controlled reconnection.
     - Safely remove account connections.
 
+The actual MT5 execution connector must be registered
+with BrokerConnectorRegistry separately.
+
+No Oracle bridge.
 No MetaApi.
 No trading strategy.
-No order execution rules.
+No tick forwarding through the central API.
 """
 
 from __future__ import annotations
 
 import asyncio
-import inspect
 import logging
-import math
 import time
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Optional
+from typing import Any, Optional
 
 from trading.broker_adapter import (
-    MetaTraderBrokerAdapter,
-    MT5BridgeClient,
+    BrokerConnectorRegistry,
+    BrokerAdapterBase,
     BrokerAdapterError,
+    BrokerConnectionError,
+    BrokerPlatformNotImplemented,
 )
 
 
@@ -52,9 +55,18 @@ class ConnectionState(str, Enum):
 @dataclass
 class MT5AccountConnection:
     account_id: str
-    bridge_url: str
-    api_key: str = field(repr=False)
-    timeout: float = 10.0
+
+    # Never expose credentials in repr or public status.
+    credentials: dict[str, Any] = field(
+        default_factory=dict,
+        repr=False,
+    )
+
+    settings: dict[str, Any] = field(
+        default_factory=dict,
+        repr=False,
+    )
+
     symbol: str = "XAUUSD"
 
     state: ConnectionState = ConnectionState.DISCONNECTED
@@ -66,7 +78,7 @@ class MT5AccountConnection:
     broker_login: Optional[str] = None
     broker_server: Optional[str] = None
 
-    _client: Optional[MT5BridgeClient] = field(
+    _client: Optional[BrokerAdapterBase] = field(
         default=None,
         repr=False,
     )
@@ -76,9 +88,10 @@ class MT5AccountConnection:
         repr=False,
     )
 
-    def public_status(self) -> dict:
+    def public_status(self) -> dict[str, Any]:
         return {
             "account_id": self.account_id,
+            "platform": "MT5",
             "symbol": self.symbol,
             "state": self.state.value,
             "connected": self.state == ConnectionState.CONNECTED,
@@ -92,13 +105,25 @@ class MT5AccountConnection:
 
 
 class MT5Connector:
+    """
+    Lifecycle manager for MT5 accounts.
+
+    A real MT5 connector factory must first be registered:
+
+        registry.register_factory("MT5", mt5_factory)
+
+    The factory must return a BrokerAdapterBase implementation.
+
+    This manager does not implement MT5 terminal communication
+    itself. That belongs to the dedicated MT5 connector.
+    """
 
     def __init__(
         self,
-        broker_adapter: Optional[MetaTraderBrokerAdapter] = None,
+        broker_adapter: Optional[BrokerConnectorRegistry] = None,
     ):
         self.broker_adapter = (
-            broker_adapter or MetaTraderBrokerAdapter()
+            broker_adapter or BrokerConnectorRegistry()
         )
 
         self._accounts: dict[str, MT5AccountConnection] = {}
@@ -113,19 +138,8 @@ class MT5Connector:
     def _validate_text(value, name):
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"{name} is required")
+
         return value.strip()
-
-    @staticmethod
-    def _validate_timeout(timeout):
-        try:
-            timeout = float(timeout)
-        except (TypeError, ValueError, OverflowError):
-            raise ValueError("timeout must be numeric")
-
-        if not math.isfinite(timeout) or timeout <= 0:
-            raise ValueError("timeout must be finite and positive")
-
-        return timeout
 
     @staticmethod
     def _validate_account_information(account_info):
@@ -149,33 +163,6 @@ class MT5Connector:
 
         return str(login).strip(), str(server).strip()
 
-    async def _adapter_call(self, method_name, *args, **kwargs):
-        method = getattr(self.broker_adapter, method_name, None)
-
-        if not callable(method):
-            raise BrokerAdapterError(
-                f"Broker adapter does not implement {method_name}"
-            )
-
-        result = method(*args, **kwargs)
-
-        if inspect.isawaitable(result):
-            result = await result
-
-        return result
-
-    async def _verify_client(self, client):
-        if client is None:
-            raise BrokerAdapterError(
-                "Broker adapter returned no bridge client"
-            )
-
-        await client.health_check()
-
-        account_info = await client.get_account_information()
-
-        return self._validate_account_information(account_info)
-
     # --------------------------------------------------------
     # REGISTER ACCOUNT
     # --------------------------------------------------------
@@ -183,23 +170,37 @@ class MT5Connector:
     async def register_account(
         self,
         account_id: str,
-        bridge_url: str,
-        api_key: str,
+        credentials: dict[str, Any],
         symbol: str = "XAUUSD",
-        timeout: float = 10.0,
+        settings: Optional[dict[str, Any]] = None,
     ) -> MT5AccountConnection:
 
         if self._shutdown:
             raise RuntimeError("Connector has been shut down")
 
-        account_id = self._validate_text(account_id, "account_id")
-        bridge_url = self._validate_text(bridge_url, "bridge_url")
-        api_key = self._validate_text(api_key, "api_key")
-        symbol = self._validate_text(symbol, "symbol")
-        timeout = self._validate_timeout(timeout)
+        account_id = self._validate_text(
+            account_id,
+            "account_id",
+        )
 
-        if not bridge_url.startswith(("http://", "https://")):
-            raise ValueError("bridge_url must use HTTP or HTTPS")
+        symbol = self._validate_text(symbol, "symbol")
+
+        if not isinstance(credentials, dict) or not credentials:
+            raise ValueError("MT5 credentials are required")
+
+        if settings is None:
+            settings = {}
+
+        if not isinstance(settings, dict):
+            raise ValueError("settings must be a dictionary")
+
+        # Keep only a private in-memory copy.
+        record = MT5AccountConnection(
+            account_id=account_id,
+            credentials=dict(credentials),
+            settings=dict(settings),
+            symbol=symbol,
+        )
 
         async with self._registry_lock:
             if self._shutdown:
@@ -210,17 +211,8 @@ class MT5Connector:
             if existing is not None:
                 async with existing._lock:
                     await self._disconnect_record(existing)
-
                     existing.state = ConnectionState.STOPPED
-                    existing.api_key = ""
-
-            record = MT5AccountConnection(
-                account_id=account_id,
-                bridge_url=bridge_url.rstrip("/"),
-                api_key=api_key,
-                symbol=symbol,
-                timeout=timeout,
-            )
+                    existing.credentials.clear()
 
             self._accounts[account_id] = record
 
@@ -245,20 +237,23 @@ class MT5Connector:
             record.state = ConnectionState.CONNECTING
             record.last_error = None
 
-            client = None
-
             try:
-                client = await self._adapter_call(
-                    "register_account",
+                client = await self.broker_adapter.register_account(
                     account_id=record.account_id,
-                    bridge_url=record.bridge_url,
-                    api_key=record.api_key,
-                    timeout=record.timeout,
+                    platform="MT5",
+                    credentials=record.credentials,
+                    settings=record.settings,
                 )
 
                 record._client = client
 
-                login, server = await self._verify_client(client)
+                await client.health_check()
+
+                account_info = await client.get_account_information()
+
+                login, server = self._validate_account_information(
+                    account_info
+                )
 
                 record.broker_login = login
                 record.broker_server = server
@@ -269,7 +264,7 @@ class MT5Connector:
                 record.reconnect_attempts = 0
 
                 logger.info(
-                    "MT5 bridge connected for account %s",
+                    "MT5 connector established for account %s",
                     record.account_id,
                 )
 
@@ -277,20 +272,17 @@ class MT5Connector:
 
             except Exception as exc:
                 record.state = ConnectionState.ERROR
-                record.last_error = str(exc)
+                record.last_error = type(exc).__name__
 
-                # Clean up a partially registered client.
-                if client is not None:
-                    try:
-                        await self._adapter_call(
-                            "remove_account",
-                            record.account_id,
-                        )
-                    except Exception:
-                        logger.exception(
-                            "Failed to clean up partial connection for %s",
-                            record.account_id,
-                        )
+                try:
+                    await self.broker_adapter.remove_account(
+                        record.account_id
+                    )
+                except Exception:
+                    logger.exception(
+                        "MT5 connection cleanup failed for account %s",
+                        record.account_id,
+                    )
 
                 record._client = None
                 record.connected_at = None
@@ -298,8 +290,9 @@ class MT5Connector:
                 logger.warning(
                     "MT5 connection failed for account %s: %s",
                     record.account_id,
-                    exc,
+                    type(exc).__name__,
                 )
+
                 raise
 
     # --------------------------------------------------------
@@ -311,9 +304,8 @@ class MT5Connector:
         record: MT5AccountConnection,
     ):
         if record._client is not None:
-            await self._adapter_call(
-                "remove_account",
-                record.account_id,
+            await self.broker_adapter.remove_account(
+                record.account_id
             )
 
         record._client = None
@@ -332,7 +324,7 @@ class MT5Connector:
 
             except Exception as exc:
                 record.state = ConnectionState.ERROR
-                record.last_error = str(exc)
+                record.last_error = type(exc).__name__
                 raise
 
             return record.public_status()
@@ -352,8 +344,14 @@ class MT5Connector:
                 return record.public_status()
 
             try:
-                login, server = await self._verify_client(
-                    record._client
+                await record._client.health_check()
+
+                account_info = (
+                    await record._client.get_account_information()
+                )
+
+                login, server = self._validate_account_information(
+                    account_info
                 )
 
                 record.broker_login = login
@@ -364,12 +362,12 @@ class MT5Connector:
 
             except Exception as exc:
                 record.state = ConnectionState.ERROR
-                record.last_error = str(exc)
+                record.last_error = type(exc).__name__
 
                 logger.warning(
-                    "Connection check failed for account %s: %s",
+                    "MT5 health check failed for account %s: %s",
                     record.account_id,
-                    exc,
+                    type(exc).__name__,
                 )
 
             return record.public_status()
@@ -393,17 +391,22 @@ class MT5Connector:
             try:
                 await self._disconnect_record(record)
 
-                client = await self._adapter_call(
-                    "register_account",
+                client = await self.broker_adapter.register_account(
                     account_id=record.account_id,
-                    bridge_url=record.bridge_url,
-                    api_key=record.api_key,
-                    timeout=record.timeout,
+                    platform="MT5",
+                    credentials=record.credentials,
+                    settings=record.settings,
                 )
 
                 record._client = client
 
-                login, server = await self._verify_client(client)
+                await client.health_check()
+
+                account_info = await client.get_account_information()
+
+                login, server = self._validate_account_information(
+                    account_info
+                )
 
                 record.broker_login = login
                 record.broker_server = server
@@ -413,7 +416,7 @@ class MT5Connector:
                 record.last_error = None
 
                 logger.info(
-                    "MT5 bridge reconnected for account %s",
+                    "MT5 connector reconnected for account %s",
                     record.account_id,
                 )
 
@@ -421,40 +424,47 @@ class MT5Connector:
 
             except Exception as exc:
                 record.state = ConnectionState.ERROR
-                record.last_error = str(exc)
+                record.last_error = type(exc).__name__
 
-                # Do not silently retain a partially connected client.
                 try:
-                    await self._disconnect_record(record)
+                    await self.broker_adapter.remove_account(
+                        record.account_id
+                    )
                 except Exception:
                     logger.exception(
-                        "Reconnect cleanup failed for account %s",
+                        "MT5 reconnect cleanup failed for account %s",
                         record.account_id,
                     )
 
+                record._client = None
+
                 logger.warning(
-                    "Reconnect failed for account %s: %s",
+                    "MT5 reconnect failed for account %s: %s",
                     record.account_id,
-                    exc,
+                    type(exc).__name__,
                 )
+
                 raise
 
     # --------------------------------------------------------
     # GET ACCOUNT CLIENT
     # --------------------------------------------------------
 
-    async def get_client(self, account_id: str) -> MT5BridgeClient:
+    async def get_client(
+        self,
+        account_id: str,
+    ) -> BrokerAdapterBase:
         record = self._get_record(account_id)
 
         async with record._lock:
             if record.state != ConnectionState.CONNECTED:
-                raise BrokerAdapterError(
-                    f"Account {account_id} is not connected"
+                raise BrokerConnectionError(
+                    "MT5 account is not connected"
                 )
 
             if record._client is None:
-                raise BrokerAdapterError(
-                    f"No bridge client exists for account {account_id}"
+                raise BrokerConnectionError(
+                    "MT5 account has no active connector"
                 )
 
             return record._client
@@ -477,7 +487,10 @@ class MT5Connector:
     # --------------------------------------------------------
 
     async def remove_account(self, account_id: str) -> dict:
-        account_id = self._validate_text(account_id, "account_id")
+        account_id = self._validate_text(
+            account_id,
+            "account_id",
+        )
 
         async with self._registry_lock:
             record = self._accounts.get(account_id)
@@ -490,11 +503,11 @@ class MT5Connector:
                 }
 
             async with record._lock:
-                # Only remove the record after adapter cleanup succeeds.
                 await self._disconnect_record(record)
 
                 record.state = ConnectionState.STOPPED
-                record.api_key = ""
+                record.credentials.clear()
+                record.settings.clear()
 
                 if self._accounts.get(account_id) is record:
                     del self._accounts[account_id]
@@ -540,25 +553,27 @@ class MT5Connector:
         for account_id in account_ids:
             try:
                 await self.remove_account(account_id)
-            except Exception as exc:
-                errors.append((account_id, str(exc)))
+            except Exception:
+                errors.append(account_id)
 
                 logger.exception(
-                    "Error shutting down account %s",
+                    "MT5 account shutdown failed for %s",
                     account_id,
                 )
 
         try:
-            await self._adapter_call("close")
-        except Exception as exc:
-            errors.append(("broker_adapter", str(exc)))
-            logger.exception("Broker adapter shutdown failed")
+            await self.broker_adapter.close()
+        except Exception:
+            errors.append("broker_adapter")
+
+            logger.exception(
+                "MT5 broker registry shutdown failed"
+            )
 
         if errors:
             raise RuntimeError(
-                f"Connector shutdown had {len(errors)} error(s)"
+                f"MT5 shutdown had {len(errors)} error(s)"
             )
 
 
-# Compatibility alias
 MT5ConnectionManager = MT5Connector
