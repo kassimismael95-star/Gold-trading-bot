@@ -11,6 +11,7 @@ Responsibilities:
     - Track connection health and status.
     - Support controlled reconnection.
     - Safely remove account connections.
+    - Clean up connectors during shutdown.
 
 The actual MT5 execution connector must be registered
 with BrokerConnectorRegistry separately.
@@ -24,6 +25,7 @@ No tick forwarding through the central API.
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 import time
 
@@ -36,7 +38,6 @@ from trading.broker_adapter import (
     BrokerAdapterBase,
     BrokerAdapterError,
     BrokerConnectionError,
-    BrokerPlatformNotImplemented,
 )
 
 
@@ -56,7 +57,7 @@ class ConnectionState(str, Enum):
 class MT5AccountConnection:
     account_id: str
 
-    # Never expose credentials in repr or public status.
+    # Sensitive information is never included in repr or public status.
     credentials: dict[str, Any] = field(
         default_factory=dict,
         repr=False,
@@ -108,14 +109,13 @@ class MT5Connector:
     """
     Lifecycle manager for MT5 accounts.
 
-    A real MT5 connector factory must first be registered:
+    A real MT5 connector factory must be registered first:
 
         registry.register_factory("MT5", mt5_factory)
 
     The factory must return a BrokerAdapterBase implementation.
 
-    This manager does not implement MT5 terminal communication
-    itself. That belongs to the dedicated MT5 connector.
+    This class does not implement MT5 terminal communication.
     """
 
     def __init__(
@@ -135,14 +135,17 @@ class MT5Connector:
     # --------------------------------------------------------
 
     @staticmethod
-    def _validate_text(value, name):
+    def _validate_text(value: Any, name: str) -> str:
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"{name} is required")
 
         return value.strip()
 
     @staticmethod
-    def _validate_account_information(account_info):
+    def _validate_account_information(
+        account_info: Any,
+    ) -> tuple[str, str]:
+
         if not isinstance(account_info, dict):
             raise BrokerAdapterError(
                 "Invalid MT5 account information"
@@ -151,17 +154,54 @@ class MT5Connector:
         login = account_info.get("login")
         server = account_info.get("server")
 
-        if login is None or str(login).strip() == "":
+        if login is None or not str(login).strip():
             raise BrokerAdapterError(
                 "MT5 account information has no login"
             )
 
-        if server is None or str(server).strip() == "":
+        if server is None or not str(server).strip():
             raise BrokerAdapterError(
                 "MT5 account information has no server"
             )
 
         return str(login).strip(), str(server).strip()
+
+    @staticmethod
+    def _validate_credentials(
+        credentials: Any,
+    ) -> dict[str, Any]:
+
+        if not isinstance(credentials, dict) or not credentials:
+            raise ValueError("MT5 credentials are required")
+
+        try:
+            result = copy.deepcopy(credentials)
+        except Exception as exc:
+            raise ValueError(
+                "MT5 credentials could not be copied"
+            ) from exc
+
+        if not all(isinstance(key, str) for key in result):
+            raise ValueError(
+                "Credential field names must be strings"
+            )
+
+        return result
+
+    @staticmethod
+    def _validate_settings(settings: Any) -> dict[str, Any]:
+        if settings is None:
+            return {}
+
+        if not isinstance(settings, dict):
+            raise ValueError("settings must be a dictionary")
+
+        try:
+            return copy.deepcopy(settings)
+        except Exception as exc:
+            raise ValueError(
+                "Account settings could not be copied"
+            ) from exc
 
     # --------------------------------------------------------
     # REGISTER ACCOUNT
@@ -175,55 +215,74 @@ class MT5Connector:
         settings: Optional[dict[str, Any]] = None,
     ) -> MT5AccountConnection:
 
-        if self._shutdown:
-            raise RuntimeError("Connector has been shut down")
-
         account_id = self._validate_text(
             account_id,
             "account_id",
         )
-
         symbol = self._validate_text(symbol, "symbol")
 
-        if not isinstance(credentials, dict) or not credentials:
-            raise ValueError("MT5 credentials are required")
-
-        if settings is None:
-            settings = {}
-
-        if not isinstance(settings, dict):
-            raise ValueError("settings must be a dictionary")
-
-        # Keep only a private in-memory copy.
-        record = MT5AccountConnection(
-            account_id=account_id,
-            credentials=dict(credentials),
-            settings=dict(settings),
-            symbol=symbol,
+        private_credentials = self._validate_credentials(
+            credentials
         )
+        private_settings = self._validate_settings(settings)
 
         async with self._registry_lock:
             if self._shutdown:
-                raise RuntimeError("Connector has been shut down")
+                raise RuntimeError(
+                    "MT5 connector has been shut down"
+                )
 
             existing = self._accounts.get(account_id)
 
             if existing is not None:
                 async with existing._lock:
                     await self._disconnect_record(existing)
+
                     existing.state = ConnectionState.STOPPED
                     existing.credentials.clear()
+                    existing.settings.clear()
+
+            record = MT5AccountConnection(
+                account_id=account_id,
+                credentials=private_credentials,
+                settings=private_settings,
+                symbol=symbol,
+            )
 
             self._accounts[account_id] = record
 
-        return record
+            return record
+
+    # --------------------------------------------------------
+    # INTERNAL ACCOUNT LOOKUP
+    # --------------------------------------------------------
+
+    async def _get_record(
+        self,
+        account_id: str,
+    ) -> MT5AccountConnection:
+
+        account_id = self._validate_text(
+            account_id,
+            "account_id",
+        )
+
+        async with self._registry_lock:
+            record = self._accounts.get(account_id)
+
+            if record is None:
+                raise KeyError(
+                    f"Account {account_id} is not registered"
+                )
+
+            return record
 
     # --------------------------------------------------------
     # CONNECT ACCOUNT
     # --------------------------------------------------------
 
     async def connect_account(self, account_id: str) -> dict:
-        record = self._get_record(account_id)
+        record = await self._get_record(account_id)
 
         async with record._lock:
             if record.state == ConnectionState.CONNECTED:
@@ -249,7 +308,9 @@ class MT5Connector:
 
                 await client.health_check()
 
-                account_info = await client.get_account_information()
+                account_info = (
+                    await client.get_account_information()
+                )
 
                 login, server = self._validate_account_information(
                     account_info
@@ -264,7 +325,7 @@ class MT5Connector:
                 record.reconnect_attempts = 0
 
                 logger.info(
-                    "MT5 connector established for account %s",
+                    "MT5 connection established for account %s",
                     record.account_id,
                 )
 
@@ -274,18 +335,7 @@ class MT5Connector:
                 record.state = ConnectionState.ERROR
                 record.last_error = type(exc).__name__
 
-                try:
-                    await self.broker_adapter.remove_account(
-                        record.account_id
-                    )
-                except Exception:
-                    logger.exception(
-                        "MT5 connection cleanup failed for account %s",
-                        record.account_id,
-                    )
-
-                record._client = None
-                record.connected_at = None
+                await self._cleanup_failed_connection(record)
 
                 logger.warning(
                     "MT5 connection failed for account %s: %s",
@@ -296,13 +346,34 @@ class MT5Connector:
                 raise
 
     # --------------------------------------------------------
-    # DISCONNECT ACCOUNT
+    # CLEANUP
     # --------------------------------------------------------
+
+    async def _cleanup_failed_connection(
+        self,
+        record: MT5AccountConnection,
+    ) -> None:
+
+        try:
+            await self.broker_adapter.remove_account(
+                record.account_id
+            )
+        except Exception:
+            logger.exception(
+                "MT5 connection cleanup failed for account %s",
+                record.account_id,
+            )
+
+        record._client = None
+        record.connected_at = None
+        record.broker_login = None
+        record.broker_server = None
 
     async def _disconnect_record(
         self,
         record: MT5AccountConnection,
-    ):
+    ) -> None:
+
         if record._client is not None:
             await self.broker_adapter.remove_account(
                 record.account_id
@@ -313,12 +384,17 @@ class MT5Connector:
         record.broker_login = None
         record.broker_server = None
 
+    # --------------------------------------------------------
+    # DISCONNECT ACCOUNT
+    # --------------------------------------------------------
+
     async def disconnect_account(self, account_id: str) -> dict:
-        record = self._get_record(account_id)
+        record = await self._get_record(account_id)
 
         async with record._lock:
             try:
                 await self._disconnect_record(record)
+
                 record.state = ConnectionState.DISCONNECTED
                 record.last_error = None
 
@@ -330,11 +406,11 @@ class MT5Connector:
             return record.public_status()
 
     # --------------------------------------------------------
-    # CONNECTION CHECK
+    # CONNECTION HEALTH CHECK
     # --------------------------------------------------------
 
     async def check_connection(self, account_id: str) -> dict:
-        record = self._get_record(account_id)
+        record = await self._get_record(account_id)
 
         async with record._lock:
             if record._client is None:
@@ -377,7 +453,7 @@ class MT5Connector:
     # --------------------------------------------------------
 
     async def reconnect_account(self, account_id: str) -> dict:
-        record = self._get_record(account_id)
+        record = await self._get_record(account_id)
 
         async with record._lock:
             if record.state == ConnectionState.STOPPED:
@@ -387,6 +463,7 @@ class MT5Connector:
 
             record.state = ConnectionState.RECONNECTING
             record.reconnect_attempts += 1
+            record.last_error = None
 
             try:
                 await self._disconnect_record(record)
@@ -402,7 +479,9 @@ class MT5Connector:
 
                 await client.health_check()
 
-                account_info = await client.get_account_information()
+                account_info = (
+                    await client.get_account_information()
+                )
 
                 login, server = self._validate_account_information(
                     account_info
@@ -416,7 +495,7 @@ class MT5Connector:
                 record.last_error = None
 
                 logger.info(
-                    "MT5 connector reconnected for account %s",
+                    "MT5 connection restored for account %s",
                     record.account_id,
                 )
 
@@ -426,20 +505,10 @@ class MT5Connector:
                 record.state = ConnectionState.ERROR
                 record.last_error = type(exc).__name__
 
-                try:
-                    await self.broker_adapter.remove_account(
-                        record.account_id
-                    )
-                except Exception:
-                    logger.exception(
-                        "MT5 reconnect cleanup failed for account %s",
-                        record.account_id,
-                    )
-
-                record._client = None
+                await self._cleanup_failed_connection(record)
 
                 logger.warning(
-                    "MT5 reconnect failed for account %s: %s",
+                    "MT5 reconnection failed for account %s: %s",
                     record.account_id,
                     type(exc).__name__,
                 )
@@ -447,14 +516,15 @@ class MT5Connector:
                 raise
 
     # --------------------------------------------------------
-    # GET ACCOUNT CLIENT
+    # GET CONNECTED CLIENT
     # --------------------------------------------------------
 
     async def get_client(
         self,
         account_id: str,
     ) -> BrokerAdapterBase:
-        record = self._get_record(account_id)
+
+        record = await self._get_record(account_id)
 
         async with record._lock:
             if record.state != ConnectionState.CONNECTED:
@@ -473,14 +543,27 @@ class MT5Connector:
     # ACCOUNT STATUS
     # --------------------------------------------------------
 
-    def get_connection_status(self, account_id: str) -> dict:
-        return self._get_record(account_id).public_status()
+    async def get_connection_status(
+        self,
+        account_id: str,
+    ) -> dict:
 
-    def get_all_connection_statuses(self) -> list[dict]:
-        return [
-            record.public_status()
-            for record in list(self._accounts.values())
-        ]
+        record = await self._get_record(account_id)
+
+        async with record._lock:
+            return record.public_status()
+
+    async def get_all_connection_statuses(self) -> list[dict]:
+        async with self._registry_lock:
+            records = list(self._accounts.values())
+
+        statuses = []
+
+        for record in records:
+            async with record._lock:
+                statuses.append(record.public_status())
+
+        return statuses
 
     # --------------------------------------------------------
     # REMOVE ACCOUNT
@@ -519,35 +602,17 @@ class MT5Connector:
         }
 
     # --------------------------------------------------------
-    # INTERNAL
-    # --------------------------------------------------------
-
-    def _get_record(self, account_id: str) -> MT5AccountConnection:
-        account_id = self._validate_text(
-            account_id,
-            "account_id",
-        )
-
-        record = self._accounts.get(account_id)
-
-        if record is None:
-            raise KeyError(
-                f"Account {account_id} is not registered"
-            )
-
-        return record
-
-    # --------------------------------------------------------
     # SHUTDOWN
     # --------------------------------------------------------
 
-    async def shutdown(self):
-        if self._shutdown:
-            return
+    async def shutdown(self) -> None:
+        async with self._registry_lock:
+            if self._shutdown:
+                return
 
-        self._shutdown = True
+            self._shutdown = True
+            account_ids = list(self._accounts.keys())
 
-        account_ids = list(self._accounts.keys())
         errors = []
 
         for account_id in account_ids:
