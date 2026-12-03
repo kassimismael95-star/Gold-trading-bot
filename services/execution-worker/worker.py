@@ -1,37 +1,62 @@
 
 """
 GOLD SCALPER AI
-File: services/cloud-execution/worker.py
+File: services/cloud_execution/worker.py
 
-Google Cloud execution infrastructure manager.
+GOOGLE CLOUD EXECUTION INFRASTRUCTURE MANAGER
 
-One dedicated Windows VM per customer trading account.
+Architecture:
+    Render API
+        |
+        v
+    Google Cloud Execution Manager
+        |
+        +---- Exness MT4 account -> Dedicated Windows VM
+        |
+        +---- Exness MT5 account -> Dedicated Windows VM
 
 Responsibilities:
-    - Provision Windows Server machines on Google Cloud.
-    - Isolate machines using account-specific names and labels.
-    - Support MT4 and MT5 account environments.
-    - Check VM status.
-    - List managed execution machines.
+    - Create one dedicated Windows VM per trading account.
+    - Support separate MT4 and MT5 environments.
+    - Apply account-specific machine names and labels.
+    - Use Google Cloud Application Default Credentials.
+    - Keep broker passwords out of VM metadata.
+    - Disable public IP addresses by default.
+    - Check machine status.
+    - List managed machines.
     - Safely delete managed machines.
 
-Security:
-    - Never puts broker passwords in VM metadata.
-    - Never logs API secrets or broker credentials.
-    - Uses Google Application Default Credentials.
-    - Does not expose RDP to the public internet.
-
 IMPORTANT:
-    This is the cloud infrastructure provisioner.
-    It does not yet install or operate MT4/MT5.
-    A separate Windows guest agent will do that.
+    This file creates infrastructure only.
 
-Required packages:
-    pip install google-cloud-compute
+    It does NOT yet:
+    - Install MT4 or MT5.
+    - Log in to Exness.
+    - Install or attach the Gold Scalper EA.
+    - Receive broker passwords.
+    - Start live trading.
 
-Authentication:
-    Configure Google Cloud Application Default Credentials,
-    or attach a service account to the machine running this service.
+Those responsibilities belong to the Windows guest agent
+and secure account-provisioning system.
+
+Dependencies:
+    pip install google-cloud-compute google-auth
+
+Required environment:
+    GOOGLE_CLOUD_PROJECT
+    GOOGLE_CLOUD_ZONE
+
+Optional environment:
+    GCP_WINDOWS_MACHINE_TYPE
+    GCP_WINDOWS_BOOT_DISK_GB
+    GCP_WINDOWS_IMAGE_PROJECT
+    GCP_WINDOWS_IMAGE_FAMILY
+    GCP_NETWORK
+    GCP_SUBNETWORK
+    GCP_ALLOW_EXTERNAL_IP
+    GCP_OPERATION_TIMEOUT
+    GOLD_SCALPER_GUEST_AGENT_URL
+    GOLD_SCALPER_GUEST_AGENT_VERSION
 """
 
 from __future__ import annotations
@@ -59,7 +84,10 @@ from google.cloud import compute_v1
 # CONFIGURATION
 # ============================================================
 
-PROJECT_ID = os.getenv("GOOGLE_CLOUD_PROJECT", "").strip()
+PROJECT_ID = os.getenv(
+    "GOOGLE_CLOUD_PROJECT",
+    "",
+).strip()
 
 ZONE = os.getenv(
     "GOOGLE_CLOUD_ZONE",
@@ -74,18 +102,21 @@ MACHINE_TYPE = os.getenv(
 ).strip()
 
 BOOT_DISK_GB = int(
-    os.getenv("GCP_WINDOWS_BOOT_DISK_GB", "80")
+    os.getenv(
+        "GCP_WINDOWS_BOOT_DISK_GB",
+        "100",
+    )
 )
 
 WINDOWS_IMAGE_PROJECT = os.getenv(
     "GCP_WINDOWS_IMAGE_PROJECT",
     "windows-cloud",
-)
+).strip()
 
 WINDOWS_IMAGE_FAMILY = os.getenv(
     "GCP_WINDOWS_IMAGE_FAMILY",
     "windows-2022",
-)
+).strip()
 
 NETWORK_NAME = os.getenv(
     "GCP_NETWORK",
@@ -97,15 +128,13 @@ SUBNETWORK = os.getenv(
     "",
 ).strip()
 
-# External IPs are disabled by default.
-# Configure Cloud NAT for outbound internet access.
 ALLOW_EXTERNAL_IP = (
-    os.getenv("GCP_ALLOW_EXTERNAL_IP", "false").lower()
-    == "true"
+    os.getenv(
+        "GCP_ALLOW_EXTERNAL_IP",
+        "false",
+    ).lower() == "true"
 )
 
-# Optional URL for the Windows guest agent installer.
-# The installer must be hosted on HTTPS and independently verified.
 GUEST_AGENT_URL = os.getenv(
     "GOLD_SCALPER_GUEST_AGENT_URL",
     "",
@@ -118,11 +147,18 @@ GUEST_AGENT_VERSION = os.getenv(
 
 INSTANCE_PREFIX = "gold-scalper"
 
-MANAGED_LABEL = "gold-scalper-managed"
+MANAGED_LABEL_VALUE = "gold-scalper-ai"
 
 OPERATION_TIMEOUT_SECONDS = int(
-    os.getenv("GCP_OPERATION_TIMEOUT", "600")
+    os.getenv(
+        "GCP_OPERATION_TIMEOUT",
+        "600",
+    )
 )
+
+POLL_INTERVAL_SECONDS = 3
+
+MAX_ACCOUNT_ID_LENGTH = 50
 
 
 # ============================================================
@@ -130,35 +166,54 @@ OPERATION_TIMEOUT_SECONDS = int(
 # ============================================================
 
 logging.basicConfig(
-    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    level=os.getenv(
+        "LOG_LEVEL",
+        "INFO",
+    ).upper(),
     format=(
         "%(asctime)s %(levelname)s "
         "[GoldScalperCloud] %(message)s"
     ),
-    handlers=[logging.StreamHandler(sys.stdout)],
+    handlers=[
+        logging.StreamHandler(sys.stdout)
+    ],
 )
 
-logger = logging.getLogger("gold_scalper.cloud")
+logger = logging.getLogger(
+    "gold_scalper.cloud"
+)
 
 
 # ============================================================
-# ERRORS
+# EXCEPTIONS
 # ============================================================
 
 class CloudExecutionError(Exception):
-    pass
+    """Base cloud execution exception."""
 
 
-class CloudConfigurationError(CloudExecutionError):
-    pass
+class CloudConfigurationError(
+    CloudExecutionError
+):
+    """Invalid cloud configuration."""
 
 
-class CloudInstanceNotFound(CloudExecutionError):
-    pass
+class CloudInstanceNotFound(
+    CloudExecutionError
+):
+    """Requested VM does not exist."""
 
 
-class CloudInstanceConflict(CloudExecutionError):
-    pass
+class CloudInstanceConflict(
+    CloudExecutionError
+):
+    """A VM already exists for the account."""
+
+
+class CloudOperationTimeout(
+    CloudExecutionError
+):
+    """Google Cloud operation timed out."""
 
 
 # ============================================================
@@ -167,35 +222,57 @@ class CloudInstanceConflict(CloudExecutionError):
 
 @dataclass(frozen=True)
 class ExecutionMachineConfig:
+
     account_id: str
+
     platform: str
+
     zone: str = ZONE
+
     machine_type: str = MACHINE_TYPE
+
     boot_disk_gb: int = BOOT_DISK_GB
 
     def __post_init__(self):
-        account_id = str(self.account_id).strip()
+
+        account_id = str(
+            self.account_id
+        ).strip()
 
         if not re.fullmatch(
-            r"[A-Za-z0-9_-]{1,80}",
+            r"[A-Za-z0-9_-]{1,50}",
             account_id,
         ):
-            raise ValueError("Invalid account ID")
+            raise ValueError(
+                "Invalid account ID"
+            )
 
-        platform = str(self.platform).upper().strip()
+        platform = str(
+            self.platform
+        ).strip().upper()
 
-        if platform not in ("MT4", "MT5"):
+        if platform not in {
+            "MT4",
+            "MT5",
+        }:
             raise ValueError(
                 "Platform must be MT4 or MT5"
             )
 
-        if self.boot_disk_gb < 50:
+        if not self.zone:
             raise ValueError(
-                "Windows boot disk must be at least 50 GB"
+                "Google Cloud zone is required"
             )
 
-        if not self.zone:
-            raise ValueError("Google Cloud zone is required")
+        if not self.machine_type:
+            raise ValueError(
+                "Machine type is required"
+            )
+
+        if self.boot_disk_gb < 50:
+            raise ValueError(
+                "Windows disk must be at least 50 GB"
+            )
 
         object.__setattr__(
             self,
@@ -211,32 +288,96 @@ class ExecutionMachineConfig:
 
 
 # ============================================================
-# GOOGLE CLOUD MANAGER
+# GOOGLE CLOUD EXECUTION MANAGER
 # ============================================================
 
 class GoogleCloudExecutionManager:
 
     def __init__(self):
+
         if not PROJECT_ID:
             raise CloudConfigurationError(
                 "GOOGLE_CLOUD_PROJECT is required"
             )
 
-        self.instances = compute_v1.InstancesClient()
-        self.zones = compute_v1.ZonesClient()
+        if not ZONE:
+            raise CloudConfigurationError(
+                "GOOGLE_CLOUD_ZONE is required"
+            )
+
+        if not NETWORK_NAME:
+            raise CloudConfigurationError(
+                "GCP_NETWORK is required"
+            )
+
+        if BOOT_DISK_GB < 50:
+            raise CloudConfigurationError(
+                "Windows boot disk must be at least 50 GB"
+            )
 
         self.project = PROJECT_ID
 
-        logger.info(
-            "Google Cloud execution manager initialized"
+        self.instances = (
+            compute_v1.InstancesClient()
         )
 
-    # --------------------------------------------------------
-    # INSTANCE NAMING
-    # --------------------------------------------------------
+        self.operation_client = (
+            compute_v1.ZoneOperationsClient()
+        )
+
+        logger.info(
+            "Google Cloud manager initialized"
+        )
+
+        logger.info(
+            "Project: %s",
+            self.project,
+        )
+
+        logger.info(
+            "Default zone: %s",
+            ZONE,
+        )
+
+    # ========================================================
+    # ACCOUNT ID NORMALIZATION
+    # ========================================================
 
     @staticmethod
-    def instance_name(account_id: str) -> str:
+    def normalize_account_id(
+        account_id: str,
+    ) -> str:
+
+        value = str(
+            account_id
+        ).strip()
+
+        if not re.fullmatch(
+            r"[A-Za-z0-9_-]{1,50}",
+            value,
+        ):
+            raise ValueError(
+                "Invalid account ID"
+            )
+
+        return value
+
+    # ========================================================
+    # INSTANCE NAME
+    # ========================================================
+
+    @classmethod
+    def instance_name(
+        cls,
+        account_id: str,
+    ) -> str:
+
+        account_id = (
+            cls.normalize_account_id(
+                account_id
+            )
+        )
+
         safe_id = re.sub(
             r"[^a-z0-9-]",
             "-",
@@ -245,44 +386,53 @@ class GoogleCloudExecutionManager:
 
         safe_id = safe_id.strip("-")
 
-        name = f"{INSTANCE_PREFIX}-{safe_id}"
+        name = (
+            f"{INSTANCE_PREFIX}-{safe_id}"
+        )
 
         return name[:63].rstrip("-")
 
-    # --------------------------------------------------------
+    # ========================================================
     # LABELS
-    # --------------------------------------------------------
+    # ========================================================
 
-    @staticmethod
+    @classmethod
     def instance_labels(
+        cls,
         config: ExecutionMachineConfig,
     ) -> dict:
+
+        account_id = (
+            cls.normalize_account_id(
+                config.account_id
+            )
+        )
 
         safe_account = re.sub(
             r"[^a-z0-9_-]",
             "-",
-            config.account_id.lower(),
+            account_id.lower(),
         )
 
         return {
-            "managed-by": "gold-scalper-ai",
+            "managed-by": MANAGED_LABEL_VALUE,
             "account-id": safe_account[:63],
             "platform": config.platform.lower(),
             "application": "gold-scalper",
         }
 
-    # --------------------------------------------------------
+    # ========================================================
     # WINDOWS STARTUP SCRIPT
-    # --------------------------------------------------------
+    # ========================================================
 
     def startup_script(
         self,
         config: ExecutionMachineConfig,
     ) -> str:
 
-        guest_agent_url = GUEST_AGENT_URL
+        # Broker credentials are deliberately excluded.
+        # This script only prepares the Windows machine.
 
-        # No credentials are passed to this script.
         script = r'''
 $ErrorActionPreference = "Stop"
 
@@ -296,19 +446,28 @@ $LogFile = Join-Path $Logs "bootstrap.log"
 
 function Write-Log {
     param([string]$Message)
+
     Add-Content -Path $LogFile -Value (
         "$(Get-Date -Format o) $Message"
     )
 }
 
-Write-Log "Gold Scalper machine bootstrap started."
+Write-Log "Gold Scalper bootstrap started."
 
-Write-Log "Waiting for Windows networking."
+$Platform = "__PLATFORM__"
+$AccountId = "__ACCOUNT_ID__"
+$AgentUrl = "__AGENT_URL__"
 
+Write-Log "Platform selected: $Platform"
+Write-Log "Account environment prepared."
+
+# Wait for outbound networking.
 $NetworkReady = $false
 
 for ($i = 0; $i -lt 60; $i++) {
+
     try {
+
         $Response = Invoke-WebRequest `
             -Uri "https://www.google.com" `
             -UseBasicParsing `
@@ -318,33 +477,43 @@ for ($i = 0; $i -lt 60; $i++) {
             $NetworkReady = $true
             break
         }
+
     }
     catch {
+
         Start-Sleep -Seconds 5
+
     }
 }
 
 if (-not $NetworkReady) {
-    Write-Log "Internet connectivity was not established."
+
+    Write-Log "Network connection unavailable."
     exit 1
+
 }
 
-Write-Log "Internet connectivity established."
-
-$AgentUrl = "__GUEST_AGENT_URL__"
+Write-Log "Outbound networking available."
 
 if ([string]::IsNullOrWhiteSpace($AgentUrl)) {
-    Write-Log "Guest agent installer URL is not configured."
-    Write-Log "Machine provisioned; awaiting guest agent deployment."
+
+    Write-Log "Guest agent installer URL not configured."
+    Write-Log "Awaiting secure guest agent deployment."
+
     exit 0
+
 }
 
 if (-not $AgentUrl.StartsWith("https://")) {
+
     Write-Log "Guest agent URL must use HTTPS."
     exit 1
+
 }
 
-$Installer = Join-Path $Root "guest-agent-installer.exe"
+$Installer = Join-Path `
+    $Root `
+    "guest-agent-installer.exe"
 
 Write-Log "Downloading guest agent installer."
 
@@ -353,36 +522,49 @@ Invoke-WebRequest `
     -OutFile $Installer `
     -UseBasicParsing
 
-# The installer must be signed and verified.
-# Do not run an unsigned installer downloaded from an
-# untrusted or user-controlled location.
-
 $Signature = Get-AuthenticodeSignature $Installer
 
 if ($Signature.Status -ne "Valid") {
-    Write-Log "Guest agent signature verification failed."
-    Remove-Item $Installer -Force
+
+    Write-Log "Installer signature validation failed."
+
+    Remove-Item `
+        $Installer `
+        -Force `
+        -ErrorAction SilentlyContinue
+
     exit 1
+
 }
 
-Write-Log "Guest agent installer signature verified."
+Write-Log "Installer signature verified."
 
-# Installation arguments will be defined when the
-# Windows guest agent is implemented and signed.
+# Installation is intentionally not executed here.
+# The signed installer must have a defined installation
+# contract and secure enrollment mechanism before execution.
+
 Write-Log "Installer downloaded and verified."
-Write-Log "Waiting for guest agent installation integration."
+Write-Log "Guest agent installation integration pending."
 '''
 
-        script = script.replace(
-            "__GUEST_AGENT_URL__",
-            guest_agent_url,
-        )
+        replacements = {
+            "__PLATFORM__": config.platform,
+            "__ACCOUNT_ID__": config.account_id,
+            "__AGENT_URL__": GUEST_AGENT_URL,
+        }
+
+        for placeholder, value in replacements.items():
+
+            script = script.replace(
+                placeholder,
+                value,
+            )
 
         return script
 
-    # --------------------------------------------------------
-    # DISK CONFIGURATION
-    # --------------------------------------------------------
+    # ========================================================
+    # BOOT DISK
+    # ========================================================
 
     def create_boot_disk(
         self,
@@ -392,7 +574,9 @@ Write-Log "Waiting for guest agent installation integration."
         disk = compute_v1.AttachedDisk()
 
         disk.boot = True
+
         disk.auto_delete = True
+
         disk.type_ = "PERSISTENT"
 
         initialize = (
@@ -408,8 +592,8 @@ Write-Log "Waiting for guest agent installation integration."
         )
 
         initialize.source_image = (
-            "projects/"
-            f"{WINDOWS_IMAGE_PROJECT}/global/images/family/"
+            f"projects/{WINDOWS_IMAGE_PROJECT}"
+            f"/global/images/family/"
             f"{WINDOWS_IMAGE_FAMILY}"
         )
 
@@ -417,35 +601,199 @@ Write-Log "Waiting for guest agent installation integration."
 
         return disk
 
-    # --------------------------------------------------------
-    # NETWORK CONFIGURATION
-    # --------------------------------------------------------
+    # ========================================================
+    # NETWORK INTERFACE
+    # ========================================================
 
-    def create_network_interface(self) -> (
-        compute_v1.NetworkInterface
-    ):
+    def create_network_interface(
+        self,
+    ) -> compute_v1.NetworkInterface:
 
-        interface = compute_v1.NetworkInterface()
+        interface = (
+            compute_v1.NetworkInterface()
+        )
 
-        interface.name = NETWORK_NAME
+        # Interface name is nic0.
+        # The network is specified separately.
+
+        interface.name = "nic0"
+
+        interface.network = (
+            f"global/networks/{NETWORK_NAME}"
+        )
 
         if SUBNETWORK:
+
             interface.subnetwork = (
-                f"regions/{REGION}/subnetworks/{SUBNETWORK}"
+                f"regions/{REGION}"
+                f"/subnetworks/{SUBNETWORK}"
             )
 
+        # No external IP by default.
+        # Configure Cloud NAT for outbound internet.
+
         if ALLOW_EXTERNAL_IP:
-            access = compute_v1.AccessConfig()
+
+            access = (
+                compute_v1.AccessConfig()
+            )
+
             access.name = "external-nat"
+
             access.type_ = "ONE_TO_ONE_NAT"
 
-            interface.access_configs = [access]
+            interface.access_configs = [
+                access
+            ]
 
         return interface
 
-    # --------------------------------------------------------
-    # CREATE INSTANCE
-    # --------------------------------------------------------
+    # ========================================================
+    # INSTANCE RESOURCE
+    # ========================================================
+
+    def build_instance(
+        self,
+        config: ExecutionMachineConfig,
+    ) -> compute_v1.Instance:
+
+        instance = compute_v1.Instance()
+
+        instance.name = (
+            self.instance_name(
+                config.account_id
+            )
+        )
+
+        instance.machine_type = (
+            f"zones/{config.zone}"
+            f"/machineTypes/{config.machine_type}"
+        )
+
+        instance.labels = (
+            self.instance_labels(config)
+        )
+
+        instance.disks = [
+            self.create_boot_disk(config)
+        ]
+
+        instance.network_interfaces = [
+            self.create_network_interface()
+        ]
+
+        metadata = compute_v1.Metadata()
+
+        metadata.items = [
+
+            compute_v1.Items(
+                key="windows-startup-script-ps1",
+                value=self.startup_script(config),
+            ),
+
+            compute_v1.Items(
+                key="gold-scalper-platform",
+                value=config.platform,
+            ),
+
+            compute_v1.Items(
+                key="gold-scalper-account-id",
+                value=config.account_id,
+            ),
+
+            compute_v1.Items(
+                key="gold-scalper-guest-agent-version",
+                value=GUEST_AGENT_VERSION,
+            ),
+
+        ]
+
+        instance.metadata = metadata
+
+        instance.tags = compute_v1.Tags(
+            items=[
+                "gold-scalper-execution"
+            ]
+        )
+
+        return instance
+
+    # ========================================================
+    # WAIT FOR GOOGLE CLOUD OPERATION
+    # ========================================================
+
+    def wait_for_operation(
+        self,
+        operation_name: str,
+        zone: str,
+    ) -> None:
+
+        deadline = (
+            time.monotonic()
+            + OPERATION_TIMEOUT_SECONDS
+        )
+
+        while time.monotonic() < deadline:
+
+            operation = (
+                self.operation_client.get(
+                    project=self.project,
+                    zone=zone,
+                    operation=operation_name,
+                )
+            )
+
+            if operation.status == (
+                compute_v1.Operation.Status.DONE
+            ):
+
+                if operation.error:
+
+                    raise CloudExecutionError(
+                        "Google Cloud operation failed"
+                    )
+
+                return
+
+            time.sleep(
+                POLL_INTERVAL_SECONDS
+            )
+
+        raise CloudOperationTimeout(
+            "Google Cloud operation timed out"
+        )
+
+    # ========================================================
+    # GET INSTANCE
+    # ========================================================
+
+    def get_instance(
+        self,
+        name: str,
+        zone: str,
+        allow_missing: bool = False,
+    ):
+
+        try:
+
+            return self.instances.get(
+                project=self.project,
+                zone=zone,
+                instance=name,
+            )
+
+        except NotFound:
+
+            if allow_missing:
+                return None
+
+            raise CloudInstanceNotFound(
+                f"Machine not found: {name}"
+            )
+
+    # ========================================================
+    # CREATE ACCOUNT MACHINE
+    # ========================================================
 
     def provision_account(
         self,
@@ -463,69 +811,23 @@ Write-Log "Waiting for guest agent installation integration."
         )
 
         if existing is not None:
+
             raise CloudInstanceConflict(
-                f"Machine already exists: {name}"
+                "A machine already exists for this account"
             )
 
-        instance = compute_v1.Instance()
-
-        instance.name = name
-
-        instance.machine_type = (
-            f"zones/{config.zone}/machineTypes/"
-            f"{config.machine_type}"
-        )
-
-        instance.labels = self.instance_labels(
+        instance = self.build_instance(
             config
         )
 
-        instance.disks = [
-            self.create_boot_disk(config)
-        ]
-
-        instance.network_interfaces = [
-            self.create_network_interface()
-        ]
-
-        metadata = compute_v1.Metadata()
-
-        metadata.items = [
-            compute_v1.Items(
-                key="windows-startup-script-ps1",
-                value=self.startup_script(config),
-            ),
-            compute_v1.Items(
-                key="gold-scalper-platform",
-                value=config.platform,
-            ),
-            compute_v1.Items(
-                key="gold-scalper-account-id",
-                value=config.account_id,
-            ),
-            compute_v1.Items(
-                key="gold-scalper-guest-agent-version",
-                value=GUEST_AGENT_VERSION,
-            ),
-        ]
-
-        instance.metadata = metadata
-
-        instance.tags = compute_v1.Tags(
-            items=["gold-scalper-execution"]
-        )
-
-        # Do not assign an unrestricted service account.
-        # A dedicated least-privilege VM service account
-        # must be configured when the guest agent is added.
-
         logger.info(
-            "Creating machine for account %s (%s)",
-            config.account_id,
+            "Provisioning account machine: %s (%s)",
+            name,
             config.platform,
         )
 
         try:
+
             operation = self.instances.insert(
                 project=self.project,
                 zone=config.zone,
@@ -538,13 +840,19 @@ Write-Log "Waiting for guest agent installation integration."
             )
 
         except Conflict as exc:
+
             raise CloudInstanceConflict(
                 "Google Cloud reports an instance conflict"
             ) from exc
 
         except GoogleAPICallError as exc:
+
+            logger.exception(
+                "Google Cloud API error during provisioning"
+            )
+
             raise CloudExecutionError(
-                "Google Cloud instance creation failed"
+                "Google Cloud provisioning failed"
             ) from exc
 
         created = self.get_instance(
@@ -557,78 +865,13 @@ Write-Log "Waiting for guest agent installation integration."
             name,
         )
 
-        return self.serialize_instance(created)
-
-    # --------------------------------------------------------
-    # WAIT FOR ZONE OPERATION
-    # --------------------------------------------------------
-
-    def wait_for_operation(
-        self,
-        operation_name: str,
-        zone: str,
-    ) -> None:
-
-        operation_client = (
-            compute_v1.ZoneOperationsClient()
+        return self.serialize_instance(
+            created
         )
 
-        deadline = (
-            time.time() + OPERATION_TIMEOUT_SECONDS
-        )
-
-        while time.time() < deadline:
-            operation = operation_client.get(
-                project=self.project,
-                zone=zone,
-                operation=operation_name,
-            )
-
-            if operation.status == (
-                compute_v1.Operation.Status.DONE
-            ):
-                if operation.error:
-                    raise CloudExecutionError(
-                        "Google Cloud operation failed"
-                    )
-
-                return
-
-            time.sleep(3)
-
-        raise TimeoutError(
-            "Google Cloud operation timed out"
-        )
-
-    # --------------------------------------------------------
-    # GET INSTANCE
-    # --------------------------------------------------------
-
-    def get_instance(
-        self,
-        name: str,
-        zone: str,
-        allow_missing: bool = False,
-    ):
-
-        try:
-            return self.instances.get(
-                project=self.project,
-                zone=zone,
-                instance=name,
-            )
-
-        except NotFound:
-            if allow_missing:
-                return None
-
-            raise CloudInstanceNotFound(
-                f"Machine not found: {name}"
-            )
-
-    # --------------------------------------------------------
-    # STATUS
-    # --------------------------------------------------------
+    # ========================================================
+    # MACHINE STATUS
+    # ========================================================
 
     def get_status(
         self,
@@ -649,33 +892,38 @@ Write-Log "Waiting for guest agent installation integration."
             instance
         )
 
-    # --------------------------------------------------------
-    # LIST MANAGED INSTANCES
-    # --------------------------------------------------------
+    # ========================================================
+    # LIST MANAGED MACHINES
+    # ========================================================
 
     def list_instances(
         self,
         zone: str = ZONE,
     ) -> list[dict]:
 
-        request = compute_v1.ListInstancesRequest(
-            project=self.project,
-            zone=zone,
-            filter=(
-                'labels.managed-by="gold-scalper-ai"'
-            ),
+        request = (
+            compute_v1.ListInstancesRequest(
+                project=self.project,
+                zone=zone,
+                filter=(
+                    'labels.managed-by="'
+                    f'{MANAGED_LABEL_VALUE}"'
+                ),
+            )
         )
 
-        results = self.instances.list(request=request)
+        results = self.instances.list(
+            request=request
+        )
 
         return [
             self.serialize_instance(item)
             for item in results
         ]
 
-    # --------------------------------------------------------
-    # DELETE INSTANCE
-    # --------------------------------------------------------
+    # ========================================================
+    # DELETE ACCOUNT MACHINE
+    # ========================================================
 
     def delete_account_machine(
         self,
@@ -684,9 +932,10 @@ Write-Log "Waiting for guest agent installation integration."
         confirm: bool = False,
     ) -> dict:
 
-        if not confirm:
+        if confirm is not True:
+
             raise CloudExecutionError(
-                "Deletion requires explicit confirmation"
+                "Explicit deletion confirmation required"
             )
 
         name = self.instance_name(
@@ -700,6 +949,7 @@ Write-Log "Waiting for guest agent installation integration."
         )
 
         if instance is None:
+
             return {
                 "success": True,
                 "removed": False,
@@ -709,10 +959,11 @@ Write-Log "Waiting for guest agent installation integration."
         labels = instance.labels or {}
 
         if labels.get("managed-by") != (
-            "gold-scalper-ai"
+            MANAGED_LABEL_VALUE
         ):
+
             raise CloudExecutionError(
-                "Refusing to delete an unmanaged instance"
+                "Refusing to delete an unmanaged machine"
             )
 
         operation = self.instances.delete(
@@ -727,7 +978,7 @@ Write-Log "Waiting for guest agent installation integration."
         )
 
         logger.info(
-            "Deleted execution machine %s",
+            "Deleted managed machine: %s",
             name,
         )
 
@@ -737,12 +988,14 @@ Write-Log "Waiting for guest agent installation integration."
             "instance": name,
         }
 
-    # --------------------------------------------------------
-    # SERIALIZATION
-    # --------------------------------------------------------
+    # ========================================================
+    # SERIALIZE INSTANCE
+    # ========================================================
 
     @staticmethod
-    def serialize_instance(instance) -> dict:
+    def serialize_instance(
+        instance,
+    ) -> dict:
 
         external_ip = None
         internal_ip = None
@@ -750,43 +1003,71 @@ Write-Log "Waiting for guest agent installation integration."
         for interface in (
             instance.network_interfaces or []
         ):
-            internal_ip = interface.network_i_p
+
+            internal_ip = (
+                interface.network_i_p
+            )
 
             for access in (
                 interface.access_configs or []
             ):
+
                 if access.nat_i_p:
                     external_ip = access.nat_i_p
 
-        labels = instance.labels or {}
+        labels = (
+            instance.labels or {}
+        )
+
+        zone = (
+            instance.zone.split("/")[-1]
+            if instance.zone else None
+        )
+
+        machine_type = (
+            instance.machine_type.split("/")[-1]
+            if instance.machine_type else None
+        )
 
         return {
+
             "name": instance.name,
+
             "status": instance.status,
-            "zone": instance.zone.split("/")[-1],
-            "machine_type": (
-                instance.machine_type.split("/")[-1]
+
+            "zone": zone,
+
+            "machine_type": machine_type,
+
+            "account_id": labels.get(
+                "account-id"
             ),
-            "account_id": labels.get("account-id"),
-            "platform": labels.get("platform"),
+
+            "platform": labels.get(
+                "platform"
+            ),
+
             "internal_ip": internal_ip,
+
             "external_ip": external_ip,
+
             "managed": (
                 labels.get("managed-by")
-                == "gold-scalper-ai"
+                == MANAGED_LABEL_VALUE
             ),
+
         }
 
 
 # ============================================================
-# COMMAND LINE INTERFACE
+# COMMAND LINE
 # ============================================================
 
 def main() -> int:
 
     parser = argparse.ArgumentParser(
         description=(
-            "Gold Scalper AI Google Cloud execution manager"
+            "Gold Scalper AI Google Cloud manager"
         )
     )
 
@@ -795,8 +1076,8 @@ def main() -> int:
         required=True,
     )
 
-    create_parser = subparsers.add_parser(
-        "create"
+    create_parser = (
+        subparsers.add_parser("create")
     )
 
     create_parser.add_argument(
@@ -810,8 +1091,8 @@ def main() -> int:
         required=True,
     )
 
-    status_parser = subparsers.add_parser(
-        "status"
+    status_parser = (
+        subparsers.add_parser("status")
     )
 
     status_parser.add_argument(
@@ -819,8 +1100,8 @@ def main() -> int:
         required=True,
     )
 
-    delete_parser = subparsers.add_parser(
-        "delete"
+    delete_parser = (
+        subparsers.add_parser("delete")
     )
 
     delete_parser.add_argument(
@@ -838,34 +1119,49 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
-        manager = GoogleCloudExecutionManager()
+
+        manager = (
+            GoogleCloudExecutionManager()
+        )
 
         if args.action == "create":
+
             config = ExecutionMachineConfig(
                 account_id=args.account_id,
                 platform=args.platform,
             )
 
-            result = manager.provision_account(
-                config
+            result = (
+                manager.provision_account(
+                    config
+                )
             )
 
         elif args.action == "status":
+
             result = manager.get_status(
                 args.account_id
             )
 
         elif args.action == "delete":
-            result = manager.delete_account_machine(
-                args.account_id,
-                confirm=args.confirm,
+
+            result = (
+                manager.delete_account_machine(
+                    args.account_id,
+                    confirm=args.confirm,
+                )
             )
 
         elif args.action == "list":
+
             result = manager.list_instances()
 
         else:
-            parser.error("Unknown action")
+
+            parser.error(
+                "Unknown action"
+            )
+
             return 2
 
         import json
@@ -881,14 +1177,13 @@ def main() -> int:
 
     except (
         CloudExecutionError,
-        CloudConfigurationError,
         GoogleAPICallError,
         ValueError,
         TimeoutError,
     ) as exc:
 
         logger.error(
-            "Operation failed: %s",
+            "Cloud operation failed: %s",
             str(exc),
         )
 
@@ -896,4 +1191,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+
+    raise SystemExit(
+        main()
+    )
