@@ -1,12 +1,29 @@
 
-"""EA authentication, commands, telemetry and entry permission routes."""
+"""Gold Scalper AI - Exness MT5 EA API.
+
+Render backend communicates directly with the Gold Scalper EA
+running inside the customer's Exness MT5 VPS.
+
+Supports:
+- Account-specific EA authentication
+- START, STOP, CLOSE_ALL and SETTINGS commands
+- EA heartbeat and account telemetry
+- Trade deal reporting
+- New-entry permission checks
+- Existing-position management
+
+The original EA trading strategy is not implemented or modified here.
+"""
 
 import hashlib
 import hmac
+import logging
+
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
 from flask import Blueprint, current_app, jsonify, request
+
 from sqlalchemy.exc import IntegrityError
 
 from ..extensions import db
@@ -17,15 +34,38 @@ from ..models import (
     AccountTelemetry,
 )
 
-bp = Blueprint("ea", __name__, url_prefix="/api/ea")
 
+logger = logging.getLogger(__name__)
+
+bp = Blueprint(
+    "ea",
+    __name__,
+    url_prefix="/api/ea",
+)
+
+SUPPORTED_BROKERS = {
+    "EXNESS",
+    "EXNESS.COM",
+}
+
+ALLOWED_COMMANDS = {
+    "START",
+    "STOP",
+    "CLOSE_ALL",
+    "SETTINGS",
+}
+
+
+# ============================================================
+# GENERAL HELPERS
+# ============================================================
 
 def utcnow():
     return datetime.now(timezone.utc)
 
 
 def _safe_int(value):
-    """Convert an integer value without accepting booleans or floats."""
+    """Convert an integer without accepting booleans or floats."""
 
     if isinstance(value, bool):
         raise ValueError("invalid_integer")
@@ -44,6 +84,42 @@ def _safe_int(value):
     raise ValueError("invalid_integer")
 
 
+def _decimal_value(value, field):
+    try:
+        result = Decimal(
+            str(value if value is not None else 0)
+        )
+    except (
+        InvalidOperation,
+        TypeError,
+        ValueError,
+        OverflowError,
+    ):
+        raise ValueError(field)
+
+    if not result.is_finite():
+        raise ValueError(field)
+
+    return result
+
+
+def json_body():
+    data = request.get_json(silent=True)
+
+    return data if isinstance(data, dict) else {}
+
+
+def error_response(message, status_code):
+    return jsonify({
+        "ok": False,
+        "error": message,
+    }), status_code
+
+
+# ============================================================
+# ACCOUNT VALIDATION
+# ============================================================
+
 def get_account(account_id):
     if account_id is None or isinstance(account_id, bool):
         return None
@@ -56,16 +132,45 @@ def get_account(account_id):
     if account_id <= 0:
         return None
 
-    return db.session.get(TradingAccount, account_id)
+    return db.session.get(
+        TradingAccount,
+        account_id,
+    )
 
 
-def authorized(account):
-    """Authenticate an EA using its account-specific token hash."""
+def is_supported_account(account):
+    """Only registered Exness MT5 accounts are accepted."""
 
     if account is None:
         return False
 
-    supplied = request.headers.get("X-EA-Token", "")
+    if account.is_deleted:
+        return False
+
+    platform = str(
+        account.platform or ""
+    ).strip().upper()
+
+    broker = str(
+        account.broker or ""
+    ).strip().upper()
+
+    return (
+        platform == "MT5"
+        and broker in SUPPORTED_BROKERS
+    )
+
+
+def authorized(account):
+    """Authenticate the EA using its account-specific token hash."""
+
+    if not is_supported_account(account):
+        return False
+
+    supplied = request.headers.get(
+        "X-EA-Token",
+        "",
+    )
 
     if not isinstance(supplied, str):
         return False
@@ -86,34 +191,39 @@ def authorized(account):
 
     return hmac.compare_digest(
         candidate,
-        str(stored_hash)
+        str(stored_hash),
     )
 
 
-def json_body():
-    data = request.get_json(silent=True)
-    return data if isinstance(data, dict) else {}
+def authenticate_request(account_id):
+    account = get_account(account_id)
 
+    if not account or not authorized(account):
+        return None
+
+    return account
+
+
+# ============================================================
+# ENTRY PERMISSION
+# ============================================================
 
 def permission_result(account):
     """
     Determine whether this account may open NEW positions.
 
-    This check does not stop the EA from:
-    - Managing existing positions.
-    - Updating stop-loss or take-profit.
-    - Reporting telemetry.
-    - Receiving close or emergency commands.
-
-    Live accounts additionally require the server live-trading switch.
+    This permission does not prevent the EA from managing
+    positions that are already open.
     """
 
-    mode = str(account.mode or "").strip().lower()
+    mode = str(
+        account.mode or ""
+    ).strip().lower()
 
     live_enabled = bool(
         current_app.config.get(
             "ALLOW_LIVE_TRADING",
-            False
+            False,
         )
     )
 
@@ -132,10 +242,12 @@ def permission_result(account):
     try:
         from ..licences.service import can_start_new_entries
 
-        entitled = can_start_new_entries(account.owner_id)
+        entitled = can_start_new_entries(
+            account.owner_id
+        )
 
     except Exception:
-        current_app.logger.exception(
+        logger.exception(
             "EA licence permission check failed"
         )
 
@@ -149,40 +261,31 @@ def permission_result(account):
     return True, "authorized"
 
 
-def _decimal_value(value, field):
-    try:
-        result = Decimal(str(value if value is not None else 0))
-    except (
-        InvalidOperation,
-        TypeError,
-        ValueError,
-        OverflowError,
-    ):
-        raise ValueError(field)
-
-    if not result.is_finite():
-        raise ValueError(field)
-
-    return result
-
-
 # ============================================================
 # COMMAND QUEUE
 # ============================================================
 
 @bp.get("/next")
 def next_command():
-    account_id = request.args.get("account_id", type=int)
-    account = get_account(account_id)
+    account_id = request.args.get(
+        "account_id",
+        type=int,
+    )
 
-    if not account or not authorized(account):
-        return jsonify(error="unauthorized"), 401
+    account = authenticate_request(account_id)
+
+    if account is None:
+        return error_response(
+            "unauthorized",
+            401,
+        )
 
     try:
         now = utcnow()
+
         stale_before = now - timedelta(minutes=2)
 
-        # Lock stale claims before returning them to the queue.
+        # Return abandoned command claims to the queue.
         stale_commands = (
             Command.query
             .filter_by(
@@ -200,20 +303,33 @@ def next_command():
             item.status = "PENDING"
             item.claimed_at = None
 
+        # Only supported ordinary commands can be delivered.
         row = (
             Command.query
             .filter_by(
                 account_id=account.id,
                 status="PENDING",
             )
-            .order_by(Command.id.asc())
-            .with_for_update(skip_locked=True)
+            .filter(
+                Command.command.in_(
+                    sorted(ALLOWED_COMMANDS)
+                )
+            )
+            .order_by(
+                Command.id.asc()
+            )
+            .with_for_update(
+                skip_locked=True
+            )
             .first()
         )
 
         if row is None:
             db.session.commit()
-            return jsonify(command=None), 200
+
+            return jsonify(
+                command=None
+            ), 200
 
         row.status = "CLAIMED"
         row.claimed_at = now
@@ -226,39 +342,50 @@ def next_command():
 
         db.session.commit()
 
-        return jsonify(command=response), 200
+        return jsonify(
+            command=response
+        ), 200
 
     except Exception:
         db.session.rollback()
 
-        current_app.logger.exception(
+        logger.exception(
             "EA command retrieval failed"
         )
 
-        return jsonify(
-            error="command_retrieval_failed"
-        ), 500
+        return error_response(
+            "command_retrieval_failed",
+            500,
+        )
 
 
 # ============================================================
-# EA EVENTS AND HEARTBEATS
+# EA HEARTBEAT AND EVENTS
 # ============================================================
 
 @bp.post("/events")
 def event():
     data = json_body()
 
-    account = get_account(data.get("account_id"))
+    account = authenticate_request(
+        data.get("account_id")
+    )
 
-    if not account or not authorized(account):
-        return jsonify(error="unauthorized"), 401
+    if account is None:
+        return error_response(
+            "unauthorized",
+            401,
+        )
 
     kind = str(
         data.get("event_type", "telemetry")
     ).strip()[:40]
 
     if not kind:
-        return jsonify(error="invalid_event_type"), 400
+        return error_response(
+            "invalid_event_type",
+            400,
+        )
 
     payload = data.get("payload")
 
@@ -266,9 +393,10 @@ def event():
         payload = {}
 
     if not isinstance(payload, dict):
-        return jsonify(
-            error="event_payload_must_be_object"
-        ), 400
+        return error_response(
+            "event_payload_must_be_object",
+            400,
+        )
 
     try:
         # ----------------------------------------------------
@@ -276,6 +404,7 @@ def event():
         # ----------------------------------------------------
 
         if kind == "heartbeat":
+
             amounts = {}
 
             for field in (
@@ -297,9 +426,16 @@ def event():
 
             try:
                 positions = _safe_int(
-                    payload.get("open_positions_count", 0)
+                    payload.get(
+                        "open_positions_count",
+                        0,
+                    )
                 )
-            except (TypeError, ValueError, OverflowError):
+            except (
+                TypeError,
+                ValueError,
+                OverflowError,
+            ):
                 return jsonify(
                     error="invalid_heartbeat_telemetry",
                     field="open_positions_count",
@@ -321,14 +457,16 @@ def event():
                 or positions < 0
                 or positions > 1000
             ):
-                return jsonify(
-                    error="invalid_heartbeat_telemetry"
-                ), 400
+                return error_response(
+                    "invalid_heartbeat_telemetry",
+                    400,
+                )
 
-            # Lock the existing telemetry row when available.
             row = (
                 AccountTelemetry.query
-                .filter_by(account_id=account.id)
+                .filter_by(
+                    account_id=account.id
+                )
                 .with_for_update()
                 .first()
             )
@@ -356,7 +494,9 @@ def event():
             account.last_seen = utcnow()
 
             account.actual_state = (
-                "CONNECTED" if connected else "DISCONNECTED"
+                "CONNECTED"
+                if connected
+                else "DISCONNECTED"
             )
 
             db.session.add(row)
@@ -366,17 +506,23 @@ def event():
         # ----------------------------------------------------
 
         else:
+
             event_key = None
 
             if kind == "trade_deal":
+
                 deal_id = str(
                     payload.get("deal_id", "")
                 )
 
-                if not deal_id.isdigit() or len(deal_id) > 32:
-                    return jsonify(
-                        error="invalid_deal_id"
-                    ), 400
+                if (
+                    not deal_id.isdigit()
+                    or len(deal_id) > 32
+                ):
+                    return error_response(
+                        "invalid_deal_id",
+                        400,
+                    )
 
                 event_key = (
                     f"{account.id}:deal:{deal_id}"
@@ -402,27 +548,36 @@ def event():
             db.session.add(row)
 
             if kind == "status":
+
                 state = str(
-                    payload.get("state", "UNKNOWN")
+                    payload.get(
+                        "state",
+                        "UNKNOWN",
+                    )
                 ).strip().upper()
 
                 if not state or len(state) > 20:
-                    return jsonify(
-                        error="invalid_account_status"
-                    ), 400
+                    return error_response(
+                        "invalid_account_status",
+                        400,
+                    )
 
                 account.actual_state = state
 
         db.session.commit()
 
-        return jsonify(ok=True), 200
+        return jsonify(
+            ok=True
+        ), 200
 
     except IntegrityError:
         db.session.rollback()
 
-        # A concurrent duplicate deal event is harmless.
         if kind == "trade_deal":
-            deal_id = str(payload.get("deal_id", ""))
+
+            deal_id = str(
+                payload.get("deal_id", "")
+            )
 
             event_key = (
                 f"{account.id}:deal:{deal_id}"
@@ -438,24 +593,26 @@ def event():
                     duplicate=True,
                 ), 200
 
-        current_app.logger.exception(
+        logger.exception(
             "EA event database conflict"
         )
 
-        return jsonify(
-            error="event_conflict_retry"
-        ), 409
+        return error_response(
+            "event_conflict_retry",
+            409,
+        )
 
     except Exception:
         db.session.rollback()
 
-        current_app.logger.exception(
+        logger.exception(
             "EA event processing failed"
         )
 
-        return jsonify(
-            error="event_processing_failed"
-        ), 500
+        return error_response(
+            "event_processing_failed",
+            500,
+        )
 
 
 # ============================================================
@@ -466,24 +623,35 @@ def event():
 def acknowledge_command():
     data = json_body()
 
-    account = get_account(data.get("account_id"))
+    account = authenticate_request(
+        data.get("account_id")
+    )
 
-    if not account or not authorized(account):
-        return jsonify(error="unauthorized"), 401
+    if account is None:
+        return error_response(
+            "unauthorized",
+            401,
+        )
 
     try:
         command_id = _safe_int(
             data.get("command_id")
         )
-    except (TypeError, ValueError, OverflowError):
-        return jsonify(
-            error="invalid_command_id"
-        ), 400
+    except (
+        TypeError,
+        ValueError,
+        OverflowError,
+    ):
+        return error_response(
+            "invalid_command_id",
+            400,
+        )
 
     if command_id <= 0:
-        return jsonify(
-            error="invalid_command_id"
-        ), 400
+        return error_response(
+            "invalid_command_id",
+            400,
+        )
 
     try:
         row = (
@@ -497,9 +665,10 @@ def acknowledge_command():
         )
 
         if row is None:
-            return jsonify(
-                error="command_not_found"
-            ), 404
+            return error_response(
+                "command_not_found",
+                404,
+            )
 
         if row.status == "DONE":
             return jsonify(
@@ -508,9 +677,16 @@ def acknowledge_command():
             ), 200
 
         if row.status != "CLAIMED":
-            return jsonify(
-                error="command_not_claimed"
-            ), 409
+            return error_response(
+                "command_not_claimed",
+                409,
+            )
+
+        if row.command not in ALLOWED_COMMANDS:
+            return error_response(
+                "unsupported_command",
+                400,
+            )
 
         result = data.get("result")
 
@@ -518,9 +694,10 @@ def acknowledge_command():
             result = {}
 
         if not isinstance(result, dict):
-            return jsonify(
-                error="result_must_be_object"
-            ), 400
+            return error_response(
+                "result_must_be_object",
+                400,
+            )
 
         row.status = "DONE"
         row.completed_at = utcnow()
@@ -536,13 +713,14 @@ def acknowledge_command():
     except Exception:
         db.session.rollback()
 
-        current_app.logger.exception(
+        logger.exception(
             "EA command acknowledgement failed"
         )
 
-        return jsonify(
-            error="acknowledgement_failed"
-        ), 500
+        return error_response(
+            "acknowledgement_failed",
+            500,
+        )
 
 
 # ============================================================
@@ -551,11 +729,18 @@ def acknowledge_command():
 
 @bp.get("/permission")
 def permission():
-    account_id = request.args.get("account_id", type=int)
-    account = get_account(account_id)
+    account_id = request.args.get(
+        "account_id",
+        type=int,
+    )
 
-    if not account or not authorized(account):
-        return jsonify(error="unauthorized"), 401
+    account = authenticate_request(account_id)
+
+    if account is None:
+        return error_response(
+            "unauthorized",
+            401,
+        )
 
     allowed, reason = permission_result(account)
 
@@ -564,6 +749,8 @@ def permission():
         reason=reason,
         desired_state=account.desired_state,
         mode=account.mode,
+        platform="MT5",
+        broker="EXNESS",
         is_deleted=bool(account.is_deleted),
         server_live_trading_enabled=bool(
             current_app.config.get(
@@ -582,17 +769,26 @@ def permission():
 def deals_batch():
     data = json_body()
 
-    account = get_account(data.get("account_id"))
+    account = authenticate_request(
+        data.get("account_id")
+    )
 
-    if not account or not authorized(account):
-        return jsonify(error="unauthorized"), 401
+    if account is None:
+        return error_response(
+            "unauthorized",
+            401,
+        )
 
     deals = data.get("deals")
 
-    if not isinstance(deals, list) or len(deals) > 1000:
-        return jsonify(
-            error="deals_must_be_array_max_1000"
-        ), 400
+    if (
+        not isinstance(deals, list)
+        or len(deals) > 1000
+    ):
+        return error_response(
+            "deals_must_be_array_max_1000",
+            400,
+        )
 
     normalized = []
     keys = []
@@ -600,21 +796,29 @@ def deals_batch():
     duplicates = 0
 
     for item in deals:
+
         if not isinstance(item, dict):
-            return jsonify(
-                error="invalid_deal_record"
-            ), 400
+            return error_response(
+                "invalid_deal_record",
+                400,
+            )
 
         deal_id = str(
             item.get("deal_id", "")
         )
 
-        if not deal_id.isdigit() or len(deal_id) > 32:
-            return jsonify(
-                error="invalid_deal_id"
-            ), 400
+        if (
+            not deal_id.isdigit()
+            or len(deal_id) > 32
+        ):
+            return error_response(
+                "invalid_deal_id",
+                400,
+            )
 
-        key = f"{account.id}:deal:{deal_id}"
+        key = (
+            f"{account.id}:deal:{deal_id}"
+        )
 
         if key in seen:
             duplicates += 1
@@ -646,10 +850,15 @@ def deals_batch():
                 item.get("time", 0)
             )
 
-        except (ValueError, TypeError, OverflowError):
-            return jsonify(
-                error="invalid_deal_values"
-            ), 400
+        except (
+            ValueError,
+            TypeError,
+            OverflowError,
+        ):
+            return error_response(
+                "invalid_deal_values",
+                400,
+            )
 
         if (
             volume < 0
@@ -660,18 +869,24 @@ def deals_batch():
             or entry > 3
             or deal_time < 0
         ):
-            return jsonify(
-                error="invalid_deal_values"
-            ), 400
+            return error_response(
+                "invalid_deal_values",
+                400,
+            )
 
         side = str(
             item.get("side", "OTHER")
         ).strip().upper()
 
-        if side not in {"BUY", "SELL", "OTHER"}:
-            return jsonify(
-                error="invalid_deal_side"
-            ), 400
+        if side not in {
+            "BUY",
+            "SELL",
+            "OTHER",
+        }:
+            return error_response(
+                "invalid_deal_side",
+                400,
+            )
 
         symbol = str(
             item.get("symbol", "")
@@ -698,8 +913,12 @@ def deals_batch():
             row[0]
             for row in (
                 AccountEvent.query
-                .filter(AccountEvent.event_key.in_(keys))
-                .with_entities(AccountEvent.event_key)
+                .filter(
+                    AccountEvent.event_key.in_(keys)
+                )
+                .with_entities(
+                    AccountEvent.event_key
+                )
                 .all()
             )
         }
@@ -707,6 +926,7 @@ def deals_batch():
     rows = []
 
     for key, payload in normalized:
+
         if key in existing:
             duplicates += 1
             continue
@@ -734,9 +954,6 @@ def deals_batch():
     except IntegrityError:
         db.session.rollback()
 
-        # Another request may have inserted the same deal IDs.
-        # Only treat this as success if every submitted deal now
-        # exists in the database.
         submitted_keys = [
             key for key, _ in normalized
         ]
@@ -749,9 +966,13 @@ def deals_batch():
                 for row in (
                     AccountEvent.query
                     .filter(
-                        AccountEvent.event_key.in_(submitted_keys)
+                        AccountEvent.event_key.in_(
+                            submitted_keys
+                        )
                     )
-                    .with_entities(AccountEvent.event_key)
+                    .with_entities(
+                        AccountEvent.event_key
+                    )
                     .all()
                 )
             }
@@ -764,17 +985,19 @@ def deals_batch():
                 duplicate=True,
             ), 200
 
-        return jsonify(
-            error="batch_conflict_retry"
-        ), 409
+        return error_response(
+            "batch_conflict_retry",
+            409,
+        )
 
     except Exception:
         db.session.rollback()
 
-        current_app.logger.exception(
+        logger.exception(
             "EA batch deal processing failed"
         )
 
-        return jsonify(
-            error="batch_processing_failed"
-        ), 500
+        return error_response(
+            "batch_processing_failed",
+            500,
+        )
