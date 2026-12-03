@@ -1,15 +1,15 @@
 
 """Authenticated execution-worker registration and account coordination.
 
-This module provides the central control-plane endpoints used by
-persistent MT4 and MT5 execution workers.
+The API coordinates persistent MT4, MT5 and eligible Exness API
+execution workers.
 
-The API coordinates accounts, credentials and worker health.
-It must not process every market tick or make trading-entry decisions.
+It does not process every market tick or make trading-entry decisions.
 """
 
 import hashlib
 import hmac
+import json
 import math
 import re
 import secrets
@@ -37,15 +37,18 @@ MAX_WORKER_ID_LENGTH = 80
 MAX_WORKER_CAPACITY = 1000
 TELEMETRY_MAX_AGE_SECONDS = 90
 
+SUPPORTED_PLATFORMS = {
+    "MT4",
+    "MT5",
+    "EXNESS_API",
+}
+
 
 def utcnow():
-    """Return the current timezone-aware UTC time."""
     return datetime.now(timezone.utc)
 
 
 def _normalize_worker_id(value):
-    """Validate an execution-worker identifier."""
-
     if not isinstance(value, str):
         return ""
 
@@ -60,9 +63,25 @@ def _normalize_worker_id(value):
     return value
 
 
-def _safe_text(value, max_length):
-    """Return bounded text suitable for storing as metadata."""
+def _normalize_platform(value):
+    if not isinstance(value, str):
+        return ""
 
+    value = value.strip().upper().replace("-", "_")
+
+    aliases = {
+        "EXNESS": "EXNESS_API",
+        "EXNESSAPI": "EXNESS_API",
+        "MT_4": "MT4",
+        "MT_5": "MT5",
+    }
+
+    value = aliases.get(value, value)
+
+    return value if value in SUPPORTED_PLATFORMS else ""
+
+
+def _safe_text(value, max_length):
     if not isinstance(value, str):
         return ""
 
@@ -70,20 +89,25 @@ def _safe_text(value, max_length):
 
 
 def _json_object():
-    """Read a JSON object from the request."""
-
     data = request.get_json(silent=True)
 
-    if not isinstance(data, dict):
-        return None
+    return data if isinstance(data, dict) else None
 
-    return data
+
+def _request_worker_id():
+    return _normalize_worker_id(
+        request.headers.get(
+            "X-Worker-ID",
+            request.headers.get("X-Agent-ID", ""),
+        )
+    )
 
 
 def _bootstrap_authorized():
-    """Validate the initial worker-enrollment secret."""
-
-    supplied = request.headers.get("X-Agent-Secret", "")
+    supplied = request.headers.get(
+        "X-Worker-Enrollment-Secret",
+        request.headers.get("X-Agent-Secret", ""),
+    )
 
     expected = str(
         current_app.config.get("AGENT_SHARED_SECRET", "")
@@ -97,15 +121,11 @@ def _bootstrap_authorized():
 
 
 def _get_authenticated_worker():
-    """Authenticate a registered execution worker."""
-
-    worker_id = _normalize_worker_id(
-        request.headers.get("X-Agent-ID", "")
-    )
+    worker_id = _request_worker_id()
 
     supplied_secret = request.headers.get(
-        "X-Agent-Secret",
-        "",
+        "X-Worker-Secret",
+        request.headers.get("X-Agent-Secret", ""),
     )
 
     if not worker_id or not supplied_secret:
@@ -133,8 +153,6 @@ def _get_authenticated_worker():
 
 @bp.before_request
 def require_worker_authentication():
-    """Protect all worker endpoints."""
-
     if request.endpoint == "agent_control.register_agent":
         if not _bootstrap_authorized():
             return jsonify(
@@ -150,15 +168,10 @@ def require_worker_authentication():
             error="worker_unauthorized"
         ), 401
 
-    # Reuse the authenticated object within this request.
     request.execution_worker = worker
-
-    return None
 
 
 def _metric_number(value, integer=False):
-    """Validate a non-negative finite worker metric."""
-
     if isinstance(value, bool):
         raise ValueError("invalid_worker_metric")
 
@@ -177,8 +190,6 @@ def _metric_number(value, integer=False):
 
 
 def _telemetry_is_recent(telemetry, now=None):
-    """Check whether account telemetry is recent enough to trust."""
-
     if telemetry is None or telemetry.updated_at is None:
         return False
 
@@ -195,11 +206,9 @@ def _telemetry_is_recent(telemetry, now=None):
     return 0 <= age <= TELEMETRY_MAX_AGE_SECONDS
 
 
-def _credential_status(account_id):
-    """Return credential metadata without exposing the password."""
-
+def _credential_status(account):
     credential = AccountCredential.query.filter_by(
-        account_id=account_id
+        account_id=account.id
     ).first()
 
     if credential is None:
@@ -208,15 +217,33 @@ def _credential_status(account_id):
             "credential_version": 0,
         }
 
+    platform = _normalize_platform(
+        getattr(account, "platform", "MT5")
+    )
+
+    credential_type = str(
+        getattr(credential, "credential_type", "PASSWORD")
+        or "PASSWORD"
+    ).upper()
+
+    if platform == "EXNESS_API":
+        correct_type = credential_type == "API_BUNDLE"
+    else:
+        correct_type = credential_type == "PASSWORD"
+
     return {
-        "credential_ready": not bool(credential.revoked),
-        "credential_version": int(credential.version or 0),
+        "credential_ready": (
+            not bool(credential.revoked)
+            and correct_type
+            and bool(credential.password_ciphertext)
+        ),
+        "credential_version": int(
+            credential.version or 0
+        ),
     }
 
 
 def _release_removed_account(account, worker_id, now):
-    """Release a deleted account only after fresh flat-account telemetry."""
-
     telemetry = AccountTelemetry.query.filter_by(
         account_id=account.id
     ).first()
@@ -241,8 +268,6 @@ def _release_removed_account(account, worker_id, now):
         credential.revoked = True
         credential.version += 1
 
-    # Rotate the account's EA token hash and discard its encrypted
-    # token so that a previously issued token cannot be reused.
     account.ea_token_hash = hashlib.sha256(
         secrets.token_urlsafe(32).encode("utf-8")
     ).hexdigest()
@@ -257,9 +282,7 @@ def _release_removed_account(account, worker_id, now):
         None,
         "account",
         account.id,
-        {
-            "worker_id": worker_id,
-        },
+        {"worker_id": worker_id},
         None,
     )
 
@@ -267,8 +290,6 @@ def _release_removed_account(account, worker_id, now):
 
 
 def _get_worker_capacity(worker):
-    """Calculate the effective account capacity for a worker."""
-
     configured_capacity = max(
         1,
         min(
@@ -304,8 +325,6 @@ def _get_worker_capacity(worker):
 
 @bp.post("/register")
 def register_agent():
-    """Enroll a new persistent execution worker."""
-
     data = _json_object()
 
     if data is None:
@@ -314,7 +333,7 @@ def register_agent():
         ), 400
 
     worker_id = _normalize_worker_id(
-        data.get("agent_id", data.get("worker_id", ""))
+        data.get("worker_id", data.get("agent_id", ""))
     )
 
     if not worker_id:
@@ -364,8 +383,6 @@ def register_agent():
             error="worker_registration_failed"
         ), 500
 
-    # This is the only response containing the generated worker secret.
-    # The worker must store it securely and never log it.
     return jsonify(
         worker_id=worker_id,
         agent_id=worker_id,
@@ -376,8 +393,6 @@ def register_agent():
 
 @bp.post("/heartbeat")
 def heartbeat():
-    """Receive health and resource metrics from a worker."""
-
     data = _json_object()
 
     if data is None:
@@ -391,16 +406,12 @@ def heartbeat():
         data.get("worker_id", data.get("agent_id", ""))
     )
 
-    authenticated_worker_id = _normalize_worker_id(
-        request.headers.get("X-Agent-ID", "")
-    )
-
     if not supplied_worker_id:
         return jsonify(
             error="worker_id_required"
         ), 400
 
-    if supplied_worker_id != authenticated_worker_id:
+    if supplied_worker_id != worker.agent_id:
         return jsonify(
             error="worker_identity_mismatch"
         ), 403
@@ -506,8 +517,6 @@ def heartbeat():
 
 @bp.get("/accounts")
 def assigned_accounts():
-    """Return accounts assigned to the authenticated worker."""
-
     worker = request.execution_worker
     worker_id = worker.agent_id
 
@@ -605,7 +614,7 @@ def assigned_accounts():
     response_accounts = []
 
     for account in active_rows:
-        credential_info = _credential_status(account.id)
+        credential_info = _credential_status(account)
 
         telemetry = AccountTelemetry.query.filter_by(
             account_id=account.id
@@ -622,15 +631,19 @@ def assigned_accounts():
             and telemetry.connected_to_broker
         )
 
+        platform = _normalize_platform(
+            getattr(account, "platform", "MT5")
+        )
+
         response_accounts.append({
             "id": account.id,
+            "platform": platform,
             "login": account.login,
             "server": account.server,
             "broker": account.broker,
             "mode": account.mode,
             "symbol": account.symbol,
             "desired_state": account.desired_state,
-            "ea_token_hash": account.ea_token_hash,
             "ea_token_version": account.ea_token_version,
             "credential_version": credential_info[
                 "credential_version"
@@ -671,8 +684,6 @@ def assigned_accounts():
 
 @bp.get("/accounts/<int:account_id>/credentials")
 def account_credentials(account_id):
-    """Deliver credentials only to the worker assigned to the account."""
-
     worker = request.execution_worker
     worker_id = worker.agent_id
 
@@ -708,9 +719,33 @@ def account_credentials(account_id):
             error="credential_missing_or_revoked"
         ), 404
 
+    platform = _normalize_platform(
+        getattr(account, "platform", "MT5")
+    )
+
+    if not platform:
+        return jsonify(
+            error="unsupported_account_platform"
+        ), 400
+
+    credential_type = str(
+        getattr(credential, "credential_type", "PASSWORD")
+        or "PASSWORD"
+    ).upper()
+
+    if platform == "EXNESS_API":
+        if credential_type != "API_BUNDLE":
+            return jsonify(
+                error="invalid_api_credential_type"
+            ), 409
+    elif credential_type != "PASSWORD":
+        return jsonify(
+            error="invalid_password_credential_type"
+        ), 409
+
     from ..security.credential_vault import (
-        open_mt5_password,
-        seal_mt5_password,
+        open_credential,
+        seal_credential,
     )
 
     from ..security.encryption import (
@@ -719,51 +754,101 @@ def account_credentials(account_id):
     )
 
     try:
-        from cryptography.exceptions import InvalidTag
-
         try:
-            password = open_mt5_password(
+            serialized_credentials = open_credential(
                 credential.password_ciphertext,
+                platform,
                 account.id,
             )
 
-        except InvalidTag:
-            # Upgrade legacy ciphertext after authenticated access.
-            password = open_mt5_password(
-                credential.password_ciphertext
+        except Exception as primary_error:
+            # Older encrypted records may have been stored without
+            # account-specific additional authenticated data.
+            from cryptography.exceptions import InvalidTag
+
+            if not isinstance(primary_error, InvalidTag):
+                raise
+
+            serialized_credentials = open_credential(
+                credential.password_ciphertext,
+                platform,
+                None,
             )
 
-            credential.password_ciphertext = seal_mt5_password(
-                password,
+            credential.password_ciphertext = seal_credential(
+                serialized_credentials,
+                platform,
                 account.id,
             )
 
-        try:
-            ea_token = (
-                decrypt_secret(
-                    account.ea_token_ciphertext,
-                    f"ea-token:{account.id}",
+        response_data = {
+            "account_id": account.id,
+            "platform": platform,
+            "broker": account.broker,
+            "mode": account.mode,
+            "symbol": account.symbol,
+            "credential_version": credential.version,
+        }
+
+        if platform in {"MT4", "MT5"}:
+            ea_token = None
+
+            if account.ea_token_ciphertext:
+                try:
+                    ea_token = decrypt_secret(
+                        account.ea_token_ciphertext,
+                        f"ea-token:{account.id}",
+                    )
+
+                except Exception as token_error:
+                    from cryptography.exceptions import InvalidTag
+
+                    if not isinstance(token_error, InvalidTag):
+                        raise
+
+                    ea_token = decrypt_secret(
+                        account.ea_token_ciphertext
+                    )
+
+                    account.ea_token_ciphertext = encrypt_secret(
+                        ea_token,
+                        f"ea-token:{account.id}",
+                    )
+
+            if not ea_token:
+                db.session.rollback()
+
+                return jsonify(
+                    error="ea_token_unavailable"
+                ), 503
+
+            response_data.update({
+                "login": account.login,
+                "server": account.server,
+                "password": serialized_credentials,
+                "ea_token": ea_token,
+            })
+
+        elif platform == "EXNESS_API":
+            try:
+                api_credentials = json.loads(
+                    serialized_credentials
                 )
-                if account.ea_token_ciphertext
-                else None
-            )
+            except (TypeError, ValueError):
+                db.session.rollback()
 
-        except InvalidTag:
-            ea_token = decrypt_secret(
-                account.ea_token_ciphertext
-            )
+                return jsonify(
+                    error="invalid_api_credential_bundle"
+                ), 503
 
-            account.ea_token_ciphertext = encrypt_secret(
-                ea_token,
-                f"ea-token:{account.id}",
-            )
+            if not isinstance(api_credentials, dict):
+                db.session.rollback()
 
-        if not ea_token:
-            db.session.rollback()
+                return jsonify(
+                    error="invalid_api_credential_bundle"
+                ), 503
 
-            return jsonify(
-                error="ea_token_unavailable"
-            ), 503
+            response_data["api_credentials"] = api_credentials
 
         db.session.commit()
 
@@ -779,21 +864,10 @@ def account_credentials(account_id):
             error="credential_unavailable"
         ), 503
 
-    # Credential responses contain secrets.
-    # Never log, cache or expose these responses to browser clients.
-    response = jsonify(
-        account_id=account.id,
-        login=account.login,
-        server=account.server,
-        broker=account.broker,
-        mode=account.mode,
-        symbol=account.symbol,
-        password=password,
-        ea_token=ea_token,
-        credential_version=credential.version,
-    )
+    response = jsonify(response_data)
 
-    response.headers["Cache-Control"] = "no-store"
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
     response.headers["Pragma"] = "no-cache"
+    response.headers["Expires"] = "0"
 
     return response, 200
