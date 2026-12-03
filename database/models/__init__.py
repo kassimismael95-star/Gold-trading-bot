@@ -1,8 +1,70 @@
-"""Database model package; all canonical mapped classes live in apps.api.models."""
+
+"""
+Central database model exports.
+
+All ORM models are defined in apps.api.models.
+This module re-exports them for legacy imports such as:
+
+    from database.models import User, TradingAccount, Payment
+"""
+
 from apps.api.models import (
- User,TradingAccount,AccountTelemetry,Agent,Command,AccountEvent,Payment,
- PaymentWebhookEvent,PaymentRefund,PaymentDispute,Wallet,WalletTransaction,
- WalletBalanceSnapshot,WalletReconciliation,Subscription,Entitlement,
- AccountCredential,EmailChallenge,AuditLog,TokenBlocklist,RateLimitRecord,
+    # Users and accounts
+    User,
+    TradingAccount,
+    AccountCredential,
+    AccountTelemetry,
+
+    # Execution workers and commands
+    Agent,
+    ExecutionWorker,
+    Command,
+    AccountEvent,
+
+    # Licensing and subscriptions
+    Entitlement,
+    Subscription,
+
+    # Authentication and security
+    EmailChallenge,
+    AuditLog,
+    RateLimitRecord,
+    TokenBlocklist,
+
+    # Payments
+    Payment,
+    PaymentWebhookEvent,
+    PaymentRefund,
+    PaymentDispute,
+
+    # Wallet accounting
+    Wallet,
+    WalletTransaction,
+    WalletBalanceSnapshot,
+    WalletReconciliation,
 )
-__all__=[name for name in globals() if not name.startswith("_")]
+
+__all__ = [
+    "User",
+    "TradingAccount",
+    "AccountCredential",
+    "AccountTelemetry",
+    "Agent",
+    "ExecutionWorker",
+    "Command",
+    "AccountEvent",
+    "Entitlement",
+    "Subscription",
+    "EmailChallenge",
+    "AuditLog",
+    "RateLimitRecord",
+    "TokenBlocklist",
+    "Payment",
+    "PaymentWebhookEvent",
+    "PaymentRefund",
+    "PaymentDispute",
+    "Wallet",
+    "WalletTransaction",
+    "WalletBalanceSnapshot",
+    "WalletReconciliation",
+]
