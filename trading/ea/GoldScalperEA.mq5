@@ -64,7 +64,6 @@ CExitManager exitManager;
 bool g_enabled=false;
 bool g_startRequested=false;
 
-bool g_emergency=false;
 bool g_closeAllRequested=false;
 bool g_riskLocked=false;
 
@@ -141,7 +140,6 @@ void RefreshEntryPermission(bool backendAllowed)
       backendAllowed &&
       LocalEntryAuthorization() &&
       !g_riskLocked &&
-      !g_emergency &&
       !g_closeAllRequested;
 }
 
@@ -247,7 +245,6 @@ int OnInit()
    }
 
    string riskLockKey="GoldRiskLock_"+(string)InpAccountId;
-   string emergencyKey="GoldEmergency_"+(string)InpAccountId;
    string closeKey="GoldCloseAll_"+(string)InpAccountId;
 
    if(
@@ -257,18 +254,11 @@ int OnInit()
       g_riskLocked=true;
 
    if(
-      GlobalVariableCheck(emergencyKey) &&
-      GlobalVariableGet(emergencyKey)>0.5
-   )
-      g_emergency=true;
-
-   if(
       GlobalVariableCheck(closeKey) &&
       GlobalVariableGet(closeKey)>0.5
    )
    {
       g_closeAllRequested=true;
-      g_emergency=true;
    }
 
    // Never assume a previous START request survived a restart.
@@ -392,7 +382,7 @@ void OnTick()
    if(!g_enabled)
       return;
 
-   if(g_closeAllRequested || g_emergency || g_riskLocked)
+   if(g_closeAllRequested || g_riskLocked)
       return;
 
    if(!LocalEntryAuthorization())
@@ -429,7 +419,7 @@ void OnTick()
          positions,
          allowedPositions,
          g_enabled,
-         g_emergency,
+         false,
          g_riskLocked
       )
    )
@@ -1064,6 +1054,69 @@ string ResolveGoldSymbol(string requested)
 // JSON HELPERS
 //+------------------------------------------------------------------+
 
+string JsonObjectValue(string json,string key)
+{
+   string needle="\""+key+"\":";
+   int p=StringFind(json,needle);
+
+   if(p<0)
+      return "";
+
+   p+=StringLen(needle);
+
+   while(
+      p<StringLen(json) &&
+      (StringGetCharacter(json,p)==' ' ||
+       StringGetCharacter(json,p)=='\t' ||
+       StringGetCharacter(json,p)=='\r' ||
+       StringGetCharacter(json,p)=='\n')
+   )
+      p++;
+
+   if(p>=StringLen(json) || StringGetCharacter(json,p)!='{')
+      return "";
+
+   int start=p;
+   int depth=0;
+   bool inString=false;
+   bool escaped=false;
+
+   for(int i=p;i<StringLen(json);i++)
+   {
+      ushort c=StringGetCharacter(json,i);
+
+      if(inString)
+      {
+         if(escaped)
+            escaped=false;
+         else if(c=='\\')
+            escaped=true;
+         else if(c=='"')
+            inString=false;
+
+         continue;
+      }
+
+      if(c=='"')
+      {
+         inString=true;
+         continue;
+      }
+
+      if(c=='{')
+         depth++;
+      else if(c=='}')
+      {
+         depth--;
+
+         if(depth==0)
+            return StringSubstr(json,start,i-start+1);
+      }
+   }
+
+   return "";
+}
+
 string JsonStringValue(string json,string key)
 {
    string needle="\""+key+"\":";
@@ -1237,26 +1290,21 @@ void PollCommands()
       )
    )
    {
-      long commandId=JsonLongValue(response,"id");
+      // The API returns {"command":{"id":...,"command":"...","payload":{...}}}.
+      // Parse the nested command object before reading its fields.
+      string commandObject=JsonObjectValue(response,"command");
+      long commandId=JsonLongValue(commandObject,"id");
+      string commandName=JsonStringValue(commandObject,"command");
+      string payload=JsonObjectValue(commandObject,"payload");
 
-      string commandName=
-         JsonStringValue(response,"command");
-
-      bool applied=false;
-
-      string result="{\"applied\":true}";
+      string result="{\"accepted\":false,\"reason\":\"unsupported_command\"}";
 
       if(commandName=="CLOSE_ALL")
       {
+         // CLOSE_ALL is a normal close request, not an emergency state.
          g_startRequested=false;
          g_enabled=false;
-         g_emergency=true;
          g_closeAllRequested=true;
-
-         GlobalVariableSet(
-            "GoldEmergency_"+(string)InpAccountId,
-            1.0
-         );
 
          GlobalVariableSet(
             "GoldCloseAll_"+(string)InpAccountId,
@@ -1264,17 +1312,14 @@ void PollCommands()
          );
 
          result=
-            "{\"requested\":true,\"new_entries_disabled\":true}";
-
-         applied=true;
+            "{\"requested\":true,\"new_entries_disabled\":true,\"existing_positions_will_be_closed\":true}";
       }
       else if(commandName=="START")
       {
          if(
             LocalEntryAuthorization() &&
             !g_riskLocked &&
-            !g_closeAllRequested &&
-            !g_emergency
+            !g_closeAllRequested
          )
          {
             g_startRequested=true;
@@ -1290,8 +1335,6 @@ void PollCommands()
             result=
                "{\"accepted\":false,\"reason\":\"local_authorization_or_safety_lock\"}";
          }
-
-         applied=true;
       }
       else if(commandName=="STOP")
       {
@@ -1300,75 +1343,11 @@ void PollCommands()
 
          result=
             "{\"stopped\":true,\"new_entries_disabled\":true,\"existing_positions_still_managed\":true}";
-
-         applied=true;
-      }
-      else if(commandName=="EMERGENCY_STOP")
-      {
-         g_startRequested=false;
-         g_emergency=true;
-         g_enabled=false;
-
-         GlobalVariableSet(
-            "GoldEmergency_"+(string)InpAccountId,
-            1.0
-         );
-
-         result=
-            "{\"emergency_stop\":true,\"new_entries_disabled\":true,\"existing_positions_still_managed\":true}";
-
-         applied=true;
-      }
-      else if(commandName=="EMERGENCY_RESET")
-      {
-         // Reset never starts trading.
-         // It only clears the emergency latch when no CLOSE_ALL
-         // operation remains pending.
-         string closeKey="GoldCloseAll_"+(string)InpAccountId;
-         bool closeAllLatched=g_closeAllRequested;
-
-         if(
-            GlobalVariableCheck(closeKey) &&
-            GlobalVariableGet(closeKey)>0.5
-         )
-            closeAllLatched=true;
-
-         if(closeAllLatched)
-         {
-            g_startRequested=false;
-            g_enabled=false;
-
-            result=
-               "{\"accepted\":false,\"reason\":\"close_all_still_pending\"}";
-         }
-         else
-         {
-            g_startRequested=false;
-            g_emergency=false;
-            g_enabled=false;
-
-            GlobalVariableSet(
-               "GoldEmergency_"+(string)InpAccountId,
-               0.0
-            );
-
-            result=
-               "{\"emergency_lock_cleared\":true,\"start_required\":true,\"entries_enabled\":false}";
-
-            Print(
-               "EMERGENCY_RESET received. Emergency lock cleared. ",
-               "Trading remains stopped until a separate START command."
-            );
-         }
-
-         applied=true;
       }
       else if(commandName=="RISK_RESET")
       {
-         // Clear the previous START request as well as the risk lock.
-         // A separate START command is required after this reset.
+         // Clearing a risk lock never starts trading automatically.
          g_startRequested=false;
-
          g_riskLocked=false;
 
          GlobalVariableSet(
@@ -1381,21 +1360,18 @@ void PollCommands()
          result=
             "{\"risk_lock_cleared\":true,\"start_required\":true,\"entries_enabled\":false}";
 
-         applied=true;
-
          Print(
             "RISK_RESET received. Risk lock cleared. ",
-            "Previous START request cleared. ",
             "A separate START command is required."
          );
       }
       else if(commandName=="SETTINGS")
       {
          g_maxPositions=
-            (int)JsonLongValue(response,"max_positions");
+            (int)JsonLongValue(payload,"max_positions");
 
          g_oneEntryPerBar=JsonBoolValue(
-            response,
+            payload,
             "one_entry_per_m1_bar",
             g_oneEntryPerBar
          );
@@ -1406,11 +1382,11 @@ void PollCommands()
             ",\"one_entry_per_m1_bar\":"+
             (g_oneEntryPerBar ? "true" : "false")+
             "}";
-
-         applied=true;
       }
 
-      if(commandId>0 && applied)
+      // Acknowledge every claimed command, including obsolete/unknown
+      // commands, so an unsupported command cannot remain stuck in queue.
+      if(commandId>0)
       {
          telemetry.Ack(
             InpApiBaseUrl,
