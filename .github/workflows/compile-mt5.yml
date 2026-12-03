@@ -1,0 +1,68 @@
+
+name: Gold Scalper MT5 Compiler
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "trading/ea/GoldScalperClient.mq5"
+      - ".github/workflows/compile-mt5.yml"
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compile-mt5:
+    name: Compile Gold Scalper Client
+    runs-on: windows-latest
+
+    steps:
+      - name: Download repository source
+        uses: actions/checkout@v4
+
+      - name: Compile GoldScalperClient.mq5
+        uses: fx31337/mql-compile-action@v2.0.0
+        with:
+          path: trading/ea/GoldScalperClient.mq5
+          include: .
+          init-platform: true
+          ignore-warnings: false
+          syntax-only: false
+          verbose: true
+          log-file: GoldScalperClient-compile.log
+
+      - name: Find compiled EX5 file
+        shell: pwsh
+        run: |
+          $file = Get-ChildItem `
+            -Path . `
+            -Filter "GoldScalperClient.ex5" `
+            -Recurse |
+            Select-Object -First 1
+
+          if ($null -eq $file) {
+            Write-Error "Compilation output GoldScalperClient.ex5 was not found."
+            exit 1
+          }
+
+          New-Item -ItemType Directory -Force -Path "build" | Out-Null
+
+          Copy-Item `
+            -Path $file.FullName `
+            -Destination "build/GoldScalperClient.ex5" `
+            -Force
+
+          Write-Host "Compiled file found and copied successfully."
+
+      - name: Upload compiled EA
+        uses: actions/upload-artifact@v4
+        with:
+          name: GoldScalperClient-MT5
+          path: |
+            build/GoldScalperClient.ex5
+            GoldScalperClient-compile.log
+          if-no-files-found: error
+          retention-days: 14
