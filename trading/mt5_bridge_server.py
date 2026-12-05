@@ -3,43 +3,68 @@
 GOLD SCALPER AI
 File: trading/mt5_bridge_server.py
 
-Oracle-side HTTP bridge between:
-    1. Python trading controller
-    2. MT5 GoldMasterEA.mq5
+Secure MT5 HTTP bridge.
 
 Responsibilities:
-    - Authenticated command submission
-    - Account-isolated command queue
-    - MT5 command polling and acknowledgement
-    - Command-result storage
-    - Broker account / position / price snapshots
-    - Persistent SQLite storage
-    - Safe command claiming and lease recovery
+- Authenticated command submission.
+- Account-isolated command polling.
+- Atomic command claiming.
+- Lease-token command acknowledgement.
+- Expired lease recovery.
+- SQLite persistence.
+- Broker account, position and price snapshots.
+- Snapshot freshness validation.
 
-IMPORTANT:
-    The MT5 EA must publish broker snapshots through POST /state.
-    Until it does, /positions, /account and /price return 503.
+This bridge does not generate trading signals, approve entries,
+change the original MQL5 entry strategy, or independently trade.
+
+Environment variables:
+    MT5_BRIDGE_HOST
+    MT5_BRIDGE_PORT
+    MT5_BRIDGE_API_KEY
+    MT5_BRIDGE_DB
+    MT5_COMMAND_LEASE_SECONDS
+    MT5_BRIDGE_MAX_REQUEST_BYTES
+    MT5_BRIDGE_SNAPSHOT_MAX_AGE
+    MT5_BRIDGE_ACCOUNT_KEYS
+
+Example account keys:
+    MT5_BRIDGE_ACCOUNT_KEYS={"account-001":"a-long-secret-value"}
+
+Account-specific endpoints use:
+    X-Account-ID
+    X-Account-Key
+
+Controller endpoints use:
+    Authorization: Bearer <MT5_BRIDGE_API_KEY>
 """
 
-import os
+from __future__ import annotations
+
+import hashlib
+import hmac
 import json
+import logging
+import os
+import re
+import secrets
+import sqlite3
 import time
 import uuid
-import hmac
-import sqlite3
-import logging
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from pathlib import Path
-from urllib.parse import urlparse, parse_qs, unquote
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Iterator, Optional
+from urllib.parse import parse_qs, unquote, urlparse
 
 
 # ============================================================
 # CONFIGURATION
 # ============================================================
 
-HOST = os.getenv("MT5_BRIDGE_HOST", "127.0.0.1")
+HOST = os.getenv("MT5_BRIDGE_HOST", "127.0.0.1").strip()
 PORT = int(os.getenv("MT5_BRIDGE_PORT", "8080"))
 
 API_KEY = os.getenv("MT5_BRIDGE_API_KEY", "").strip()
@@ -48,22 +73,50 @@ DATABASE_PATH = Path(
     os.getenv("MT5_BRIDGE_DB", "data/mt5_bridge.db")
 )
 
-# Technical command-delivery lease.
-# This is not a trading cooldown or trading restriction.
 COMMAND_LEASE_SECONDS = int(
     os.getenv("MT5_COMMAND_LEASE_SECONDS", "60")
 )
 
 MAX_REQUEST_BYTES = int(
-    os.getenv("MT5_BRIDGE_MAX_REQUEST_BYTES", str(2 * 1024 * 1024))
+    os.getenv(
+        "MT5_BRIDGE_MAX_REQUEST_BYTES",
+        str(2 * 1024 * 1024),
+    )
 )
 
-LOG_LEVEL = os.getenv("MT5_BRIDGE_LOG_LEVEL", "INFO").upper()
+SNAPSHOT_MAX_AGE_SECONDS = int(
+    os.getenv("MT5_BRIDGE_SNAPSHOT_MAX_AGE", "30")
+)
 
+LOG_LEVEL = os.getenv(
+    "MT5_BRIDGE_LOG_LEVEL",
+    "INFO",
+).upper()
+
+ACCOUNT_KEYS_RAW = os.getenv(
+    "MT5_BRIDGE_ACCOUNT_KEYS",
+    "",
+).strip()
+
+ACCOUNT_ID_PATTERN = re.compile(
+    r"^[A-Za-z0-9_.:@-]{1,256}$"
+)
+
+COMMAND_TERMINAL_STATUSES = {
+    "complete",
+    "failed",
+    "rejected",
+    "cancelled",
+}
+
+
+# ============================================================
+# LOGGING
+# ============================================================
 
 logging.basicConfig(
     level=getattr(logging, LOG_LEVEL, logging.INFO),
-    format="%(asctime)s %(levelname)s %(message)s"
+    format="%(asctime)s %(levelname)s %(message)s",
 )
 
 logger = logging.getLogger("gold_mt5_bridge")
@@ -75,8 +128,7 @@ logger = logging.getLogger("gold_mt5_bridge")
 
 if not API_KEY:
     raise RuntimeError(
-        "MT5_BRIDGE_API_KEY is required. "
-        "Set a strong private key before starting the bridge."
+        "MT5_BRIDGE_API_KEY is required."
     )
 
 if len(API_KEY) < 24:
@@ -84,31 +136,118 @@ if len(API_KEY) < 24:
         "MT5_BRIDGE_API_KEY must contain at least 24 characters."
     )
 
-DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
+if not 1 <= PORT <= 65535:
+    raise RuntimeError("MT5_BRIDGE_PORT is invalid.")
+
+if COMMAND_LEASE_SECONDS < 10:
+    raise RuntimeError(
+        "MT5_COMMAND_LEASE_SECONDS must be at least 10."
+    )
+
+if MAX_REQUEST_BYTES < 1024:
+    raise RuntimeError(
+        "MT5_BRIDGE_MAX_REQUEST_BYTES must be at least 1024."
+    )
+
+if SNAPSHOT_MAX_AGE_SECONDS < 1:
+    raise RuntimeError(
+        "MT5_BRIDGE_SNAPSHOT_MAX_AGE must be positive."
+    )
+
+try:
+    ACCOUNT_KEYS = (
+        json.loads(ACCOUNT_KEYS_RAW)
+        if ACCOUNT_KEYS_RAW
+        else {}
+    )
+except json.JSONDecodeError as exc:
+    raise RuntimeError(
+        "MT5_BRIDGE_ACCOUNT_KEYS must be valid JSON."
+    ) from exc
+
+if not isinstance(ACCOUNT_KEYS, dict):
+    raise RuntimeError(
+        "MT5_BRIDGE_ACCOUNT_KEYS must be a JSON object."
+    )
+
+for account_id, account_key in ACCOUNT_KEYS.items():
+    if (
+        not isinstance(account_id, str)
+        or not ACCOUNT_ID_PATTERN.fullmatch(account_id)
+        or not isinstance(account_key, str)
+        or len(account_key) < 24
+    ):
+        raise RuntimeError(
+            "Every account key must have a valid account ID "
+            "and a secret of at least 24 characters."
+        )
+
+DATABASE_PATH.parent.mkdir(
+    parents=True,
+    exist_ok=True,
+)
+
+if not ACCOUNT_KEYS:
+    logger.warning(
+        "No account-specific keys configured. "
+        "Account endpoints will use the global API key. "
+        "Configure MT5_BRIDGE_ACCOUNT_KEYS for stronger isolation."
+    )
 
 
 # ============================================================
-# DATABASE
+# SQLITE CONNECTION MANAGER
 # ============================================================
 
-def get_connection():
+@contextmanager
+def get_connection() -> Iterator[sqlite3.Connection]:
+    """
+    Opens and reliably closes a SQLite connection.
+
+    Every database operation uses this context manager so
+    connections are not left open after successful operations
+    or exceptions.
+    """
+
     connection = sqlite3.connect(
         str(DATABASE_PATH),
         timeout=30,
-        isolation_level=None
+        isolation_level=None,
     )
 
     connection.row_factory = sqlite3.Row
 
-    connection.execute("PRAGMA journal_mode=WAL")
-    connection.execute("PRAGMA foreign_keys=ON")
-    connection.execute("PRAGMA busy_timeout=30000")
+    try:
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("PRAGMA busy_timeout=30000")
 
-    return connection
+        yield connection
+
+    finally:
+        connection.close()
 
 
-def initialize_database():
+# ============================================================
+# DATABASE INITIALIZATION
+# ============================================================
+
+def table_columns(
+    db: sqlite3.Connection,
+    table: str,
+) -> set[str]:
+    rows = db.execute(
+        f"PRAGMA table_info({table})"
+    ).fetchall()
+
+    return {
+        row["name"]
+        for row in rows
+    }
+
+
+def initialize_database() -> None:
     with get_connection() as db:
+        db.execute("PRAGMA journal_mode=WAL")
 
         db.executescript(
             """
@@ -148,45 +287,125 @@ def initialize_database():
             """
         )
 
-    logger.info("Bridge database initialized: %s", DATABASE_PATH)
+        # Additive migration for databases created by the
+        # previous bridge implementation.
+        columns = table_columns(
+            db,
+            "bridge_commands",
+        )
+
+        migrations = {
+            "lease_token": "TEXT",
+            "attempts": "INTEGER NOT NULL DEFAULT 0",
+        }
+
+        for column, definition in migrations.items():
+            if column not in columns:
+                db.execute(
+                    f"ALTER TABLE bridge_commands "
+                    f"ADD COLUMN {column} {definition}"
+                )
+
+    logger.info(
+        "Bridge database initialized: %s",
+        DATABASE_PATH,
+    )
 
 
 # ============================================================
 # COMMON HELPERS
 # ============================================================
 
-def utc_timestamp():
+def utc_timestamp() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def json_response(handler, status_code, payload):
-    body = json.dumps(
-        payload,
+def json_safe(value: Any) -> str:
+    return json.dumps(
+        value,
         separators=(",", ":"),
-        ensure_ascii=False
-    ).encode("utf-8")
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+
+
+def json_response(
+    handler: BaseHTTPRequestHandler,
+    status_code: int,
+    payload: dict[str, Any],
+) -> None:
+    body = json_safe(payload).encode("utf-8")
 
     handler.send_response(status_code)
-    handler.send_header("Content-Type", "application/json; charset=utf-8")
-    handler.send_header("Content-Length", str(len(body)))
+
+    handler.send_header(
+        "Content-Type",
+        "application/json; charset=utf-8",
+    )
+
+    handler.send_header(
+        "Content-Length",
+        str(len(body)),
+    )
+
     handler.send_header("Cache-Control", "no-store")
+    handler.send_header("X-Content-Type-Options", "nosniff")
     handler.end_headers()
 
-    handler.wfile.write(body)
+    try:
+        handler.wfile.write(body)
+    except (BrokenPipeError, ConnectionResetError):
+        logger.warning(
+            "Client disconnected before response completed."
+        )
 
 
-def read_json_body(handler):
-    raw_length = handler.headers.get("Content-Length", "0")
+def read_json_body(
+    handler: BaseHTTPRequestHandler,
+) -> dict[str, Any]:
+
+    transfer_encoding = handler.headers.get(
+        "Transfer-Encoding",
+        "",
+    ).lower()
+
+    if transfer_encoding:
+        raise ValueError(
+            "Transfer-Encoding is not supported."
+        )
+
+    raw_length = handler.headers.get(
+        "Content-Length",
+        "",
+    )
+
+    if not raw_length:
+        return {}
 
     try:
         length = int(raw_length)
     except (TypeError, ValueError):
-        raise ValueError("Invalid Content-Length")
+        raise ValueError("Invalid Content-Length.")
 
     if length < 0 or length > MAX_REQUEST_BYTES:
-        raise ValueError("Request body is too large or invalid")
+        raise ValueError(
+            "Request body is too large or invalid."
+        )
+
+    content_type = handler.headers.get(
+        "Content-Type",
+        "",
+    ).lower()
+
+    if "application/json" not in content_type:
+        raise ValueError(
+            "Content-Type must be application/json."
+        )
 
     raw = handler.rfile.read(length)
+
+    if len(raw) != length:
+        raise ValueError("Incomplete request body.")
 
     if not raw:
         return {}
@@ -194,23 +413,39 @@ def read_json_body(handler):
     try:
         payload = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
-        raise ValueError("Request body must contain valid JSON")
+        raise ValueError(
+            "Request body must contain valid JSON."
+        )
 
     if not isinstance(payload, dict):
-        raise ValueError("JSON request body must be an object")
+        raise ValueError(
+            "JSON request body must be an object."
+        )
 
     return payload
 
 
-def valid_identifier(value):
+def valid_identifier(value: Any) -> bool:
     return (
         isinstance(value, str)
-        and bool(value.strip())
-        and len(value.strip()) <= 256
+        and bool(ACCOUNT_ID_PATTERN.fullmatch(value.strip()))
     )
 
 
-def get_query_value(query, name):
+def normalize_account_id(value: Any) -> str:
+    if not valid_identifier(value):
+        raise ValueError(
+            "A valid account_id is required."
+        )
+
+    return value.strip()
+
+
+def get_query_value(
+    query: dict[str, list[str]],
+    name: str,
+) -> Optional[str]:
+
     values = query.get(name, [])
 
     if not values:
@@ -224,7 +459,11 @@ def get_query_value(query, name):
     return value.strip()
 
 
-def parse_json_or_default(value, default):
+def parse_json_or_default(
+    value: Optional[str],
+    default: Any,
+) -> Any:
+
     if value is None:
         return default
 
@@ -234,23 +473,116 @@ def parse_json_or_default(value, default):
         return default
 
 
+def validate_json_size(value: Any) -> None:
+    try:
+        encoded = json_safe(value).encode("utf-8")
+    except (TypeError, ValueError):
+        raise ValueError(
+            "Payload contains unsupported or non-finite JSON values."
+        )
+
+    if len(encoded) > MAX_REQUEST_BYTES:
+        raise ValueError("Payload is too large.")
+
+
+# ============================================================
+# AUTHENTICATION
+# ============================================================
+
+def constant_time_match(
+    supplied: str,
+    expected: str,
+) -> bool:
+
+    return hmac.compare_digest(
+        supplied.encode("utf-8"),
+        expected.encode("utf-8"),
+    )
+
+
+def authenticate_global(
+    handler: BaseHTTPRequestHandler,
+) -> bool:
+
+    authorization = handler.headers.get(
+        "Authorization",
+        "",
+    )
+
+    prefix = "Bearer "
+
+    if not authorization.startswith(prefix):
+        return False
+
+    supplied = authorization[len(prefix):].strip()
+
+    if not supplied:
+        return False
+
+    return constant_time_match(
+        supplied,
+        API_KEY,
+    )
+
+
+def authenticate_account(
+    handler: BaseHTTPRequestHandler,
+    account_id: str,
+) -> bool:
+
+    header_account = handler.headers.get(
+        "X-Account-ID",
+        "",
+    ).strip()
+
+    if header_account != account_id:
+        return False
+
+    if ACCOUNT_KEYS:
+        expected = ACCOUNT_KEYS.get(account_id)
+
+        if not expected:
+            return False
+
+        supplied = handler.headers.get(
+            "X-Account-Key",
+            "",
+        ).strip()
+
+        if not supplied:
+            return False
+
+        return constant_time_match(
+            supplied,
+            expected,
+        )
+
+    # Backward-compatible mode.
+    return authenticate_global(handler)
+
+
 # ============================================================
 # COMMAND QUEUE
 # ============================================================
 
-def submit_command(account_id, command):
-    if not valid_identifier(account_id):
-        raise ValueError("A valid account_id is required")
+def submit_command(
+    account_id: str,
+    command: dict[str, Any],
+) -> str:
+
+    account_id = normalize_account_id(account_id)
 
     if not isinstance(command, dict):
-        raise ValueError("command must be a JSON object")
+        raise ValueError(
+            "command must be a JSON object."
+        )
+
+    validate_json_size(command)
 
     command_id = str(uuid.uuid4())
     now = time.time()
 
     command_record = dict(command)
-
-    # Ensure the account identifier is carried with the command.
     command_record["account_id"] = account_id
 
     with get_connection() as db:
@@ -261,60 +593,57 @@ def submit_command(account_id, command):
                 account_id,
                 command_json,
                 status,
-                created_at
+                created_at,
+                attempts
             )
-            VALUES (?, ?, ?, 'queued', ?)
+            VALUES (?, ?, ?, 'queued', ?, 0)
             """,
             (
                 command_id,
                 account_id,
-                json.dumps(
-                    command_record,
-                    separators=(",", ":"),
-                    ensure_ascii=False
-                ),
-                now
-            )
+                json_safe(command_record),
+                now,
+            ),
         )
 
     logger.info(
-        "Command queued: id=%s account=%s type=%s",
+        "Command queued: id=%s account=%s",
         command_id,
         account_id,
-        command_record.get("action", command_record.get("type", "unknown"))
     )
 
     return command_id
 
 
-def claim_next_command(account_id):
-    """
-    Atomically claim one queued command for this account.
+def claim_next_command(
+    account_id: str,
+) -> Optional[dict[str, Any]]:
 
-    Expired processing leases are returned to the queue. A command
-    whose result is already recorded is never queued again.
-    """
+    account_id = normalize_account_id(account_id)
 
     now = time.time()
     expired_before = now - COMMAND_LEASE_SECONDS
 
     with get_connection() as db:
-
         db.execute("BEGIN IMMEDIATE")
 
         try:
-            # Recover commands whose EA claim lease expired.
+            # Recover expired claims for this account only.
             db.execute(
                 """
                 UPDATE bridge_commands
                 SET status = 'queued',
-                    claimed_at = NULL
+                    claimed_at = NULL,
+                    lease_token = NULL
                 WHERE account_id = ?
                   AND status = 'processing'
                   AND claimed_at IS NOT NULL
                   AND claimed_at < ?
                 """,
-                (account_id, expired_before)
+                (
+                    account_id,
+                    expired_before,
+                ),
             )
 
             row = db.execute(
@@ -326,7 +655,7 @@ def claim_next_command(account_id):
                 ORDER BY created_at ASC
                 LIMIT 1
                 """,
-                (account_id,)
+                (account_id,),
             ).fetchone()
 
             if row is None:
@@ -334,17 +663,25 @@ def claim_next_command(account_id):
                 return None
 
             command_id = row["command_id"]
+            lease_token = secrets.token_urlsafe(32)
 
             updated = db.execute(
                 """
                 UPDATE bridge_commands
                 SET status = 'processing',
-                    claimed_at = ?
+                    claimed_at = ?,
+                    lease_token = ?,
+                    attempts = attempts + 1
                 WHERE command_id = ?
                   AND account_id = ?
                   AND status = 'queued'
                 """,
-                (now, command_id, account_id)
+                (
+                    now,
+                    lease_token,
+                    command_id,
+                    account_id,
+                ),
             )
 
             if updated.rowcount != 1:
@@ -355,12 +692,17 @@ def claim_next_command(account_id):
 
             command = parse_json_or_default(
                 row["command_json"],
-                {}
+                {},
             )
 
             return {
                 "command_id": command_id,
-                "command": command
+                "account_id": account_id,
+                "lease_token": lease_token,
+                "lease_expires_at": (
+                    now + COMMAND_LEASE_SECONDS
+                ),
+                "command": command,
             }
 
         except Exception:
@@ -368,66 +710,111 @@ def claim_next_command(account_id):
             raise
 
 
-def record_command_result(command_id, payload):
-    if not valid_identifier(command_id):
-        raise ValueError("Invalid command_id")
+def record_command_result(
+    command_id: str,
+    account_id: str,
+    lease_token: str,
+    payload: dict[str, Any],
+) -> bool:
+
+    if not isinstance(command_id, str) or not command_id:
+        raise ValueError("Invalid command_id.")
+
+    account_id = normalize_account_id(account_id)
+
+    if (
+        not isinstance(lease_token, str)
+        or len(lease_token) < 20
+    ):
+        raise ValueError(
+            "A valid lease_token is required."
+        )
 
     if not isinstance(payload, dict):
-        raise ValueError("Result must be a JSON object")
+        raise ValueError(
+            "Result must be a JSON object."
+        )
 
     success = payload.get("success")
 
     if not isinstance(success, bool):
         raise ValueError(
-            "Command result must include boolean success"
+            "Command result must include boolean success."
         )
 
-    result_json = json.dumps(
-        payload,
-        separators=(",", ":"),
-        ensure_ascii=False
-    )
+    validate_json_size(payload)
 
+    result_json = json_safe(payload)
     now = time.time()
 
-    if success:
-        status = "complete"
-        error = None
-    else:
-        status = "failed"
+    status = "complete" if success else "failed"
+
+    error = None
+
+    if not success:
         error = str(
             payload.get("error")
             or payload.get("message")
             or "MT5 command failed"
-        )
+        )[:2000]
 
     with get_connection() as db:
-
         db.execute("BEGIN IMMEDIATE")
 
         try:
             row = db.execute(
                 """
-                SELECT status
+                SELECT
+                    account_id,
+                    status,
+                    lease_token,
+                    claimed_at,
+                    result_json
                 FROM bridge_commands
                 WHERE command_id = ?
                 """,
-                (command_id,)
+                (command_id,),
             ).fetchone()
 
             if row is None:
                 db.execute("ROLLBACK")
                 return False
 
-            # Never overwrite an already completed result.
-            if row["status"] in (
-                "complete",
-                "failed",
-                "rejected",
-                "cancelled"
-            ):
+            if row["account_id"] != account_id:
+                db.execute("ROLLBACK")
+                return False
+
+            if row["status"] in COMMAND_TERMINAL_STATUSES:
+                same_result = (
+                    row["result_json"] == result_json
+                )
+
                 db.execute("COMMIT")
-                return True
+                return same_result
+
+            if row["status"] != "processing":
+                db.execute("ROLLBACK")
+                return False
+
+            if not row["lease_token"]:
+                db.execute("ROLLBACK")
+                return False
+
+            if not constant_time_match(
+                lease_token,
+                row["lease_token"],
+            ):
+                db.execute("ROLLBACK")
+                return False
+
+            if (
+                row["claimed_at"] is None
+                or row["claimed_at"] < (
+                    now - COMMAND_LEASE_SECONDS
+                )
+            ):
+                db.execute("ROLLBACK")
+                return False
 
             db.execute(
                 """
@@ -435,7 +822,8 @@ def record_command_result(command_id, payload):
                 SET status = ?,
                     result_json = ?,
                     error = ?,
-                    completed_at = ?
+                    completed_at = ?,
+                    lease_token = NULL
                 WHERE command_id = ?
                 """,
                 (
@@ -443,8 +831,8 @@ def record_command_result(command_id, payload):
                     result_json,
                     error,
                     now,
-                    command_id
-                )
+                    command_id,
+                ),
             )
 
             db.execute("COMMIT")
@@ -456,36 +844,65 @@ def record_command_result(command_id, payload):
     logger.info(
         "Command result recorded: id=%s status=%s",
         command_id,
-        status
+        status,
     )
 
     return True
 
 
-def get_command(command_id):
+def get_command(
+    command_id: str,
+    account_id: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+
     with get_connection() as db:
-        row = db.execute(
-            """
-            SELECT
-                command_id,
-                account_id,
-                status,
-                result_json,
-                error,
-                created_at,
-                completed_at
-            FROM bridge_commands
-            WHERE command_id = ?
-            """,
-            (command_id,)
-        ).fetchone()
+        if account_id:
+            row = db.execute(
+                """
+                SELECT
+                    command_id,
+                    account_id,
+                    status,
+                    result_json,
+                    error,
+                    created_at,
+                    claimed_at,
+                    completed_at,
+                    attempts
+                FROM bridge_commands
+                WHERE command_id = ?
+                  AND account_id = ?
+                """,
+                (
+                    command_id,
+                    account_id,
+                ),
+            ).fetchone()
+        else:
+            row = db.execute(
+                """
+                SELECT
+                    command_id,
+                    account_id,
+                    status,
+                    result_json,
+                    error,
+                    created_at,
+                    claimed_at,
+                    completed_at,
+                    attempts
+                FROM bridge_commands
+                WHERE command_id = ?
+                """,
+                (command_id,),
+            ).fetchone()
 
     if row is None:
         return None
 
     result = parse_json_or_default(
         row["result_json"],
-        None
+        None,
     )
 
     return {
@@ -500,50 +917,49 @@ def get_command(command_id):
         "result": result,
         "error": row["error"],
         "created_at": row["created_at"],
-        "completed_at": row["completed_at"]
+        "claimed_at": row["claimed_at"],
+        "completed_at": row["completed_at"],
+        "attempts": row["attempts"],
     }
 
 
 # ============================================================
-# BROKER STATE STORAGE
+# BROKER SNAPSHOT STORAGE
 # ============================================================
 
-def save_account_state(account_id, payload):
-    if not valid_identifier(account_id):
-        raise ValueError("A valid account_id is required")
+def save_account_state(
+    account_id: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+
+    account_id = normalize_account_id(account_id)
 
     account = payload.get("account", {})
     positions = payload.get("positions", [])
     prices = payload.get("prices", {})
 
     if not isinstance(account, dict):
-        raise ValueError("account must be an object")
+        raise ValueError(
+            "account must be an object."
+        )
 
     if not isinstance(positions, list):
-        raise ValueError("positions must be an array")
+        raise ValueError(
+            "positions must be an array."
+        )
 
     if not isinstance(prices, dict):
-        raise ValueError("prices must be an object")
+        raise ValueError(
+            "prices must be an object."
+        )
+
+    validate_json_size({
+        "account": account,
+        "positions": positions,
+        "prices": prices,
+    })
 
     now = time.time()
-
-    account_json = json.dumps(
-        account,
-        separators=(",", ":"),
-        ensure_ascii=False
-    )
-
-    positions_json = json.dumps(
-        positions,
-        separators=(",", ":"),
-        ensure_ascii=False
-    )
-
-    prices_json = json.dumps(
-        prices,
-        separators=(",", ":"),
-        ensure_ascii=False
-    )
 
     with get_connection() as db:
         db.execute(
@@ -565,20 +981,43 @@ def save_account_state(account_id, payload):
             """,
             (
                 account_id,
-                account_json,
-                positions_json,
-                prices_json,
-                now
+                json_safe(account),
+                json_safe(positions),
+                json_safe(prices),
+                now,
+            ),
+        )
+
+        db.execute(
+            """
+            INSERT INTO bridge_events (
+                account_id,
+                event_type,
+                event_json,
+                created_at
             )
+            VALUES (?, 'snapshot_updated', ?, ?)
+            """,
+            (
+                account_id,
+                json_safe({
+                    "position_count": len(positions),
+                    "price_count": len(prices),
+                }),
+                now,
+            ),
         )
 
     return {
         "account_id": account_id,
-        "updated_at": now
+        "updated_at": now,
     }
 
 
-def get_account_state(account_id):
+def get_account_state(
+    account_id: str,
+) -> Optional[dict[str, Any]]:
+
     if not valid_identifier(account_id):
         return None
 
@@ -593,27 +1032,54 @@ def get_account_state(account_id):
             FROM bridge_account_state
             WHERE account_id = ?
             """,
-            (account_id,)
+            (account_id,),
         ).fetchone()
 
     if row is None:
         return None
 
+    age = max(
+        0.0,
+        time.time() - row["updated_at"],
+    )
+
     return {
         "account": parse_json_or_default(
             row["account_json"],
-            {}
+            {},
         ),
         "positions": parse_json_or_default(
             row["positions_json"],
-            []
+            [],
         ),
         "prices": parse_json_or_default(
             row["prices_json"],
-            {}
+            {},
         ),
-        "updated_at": row["updated_at"]
+        "updated_at": row["updated_at"],
+        "age_seconds": age,
+        "stale": (
+            age > SNAPSHOT_MAX_AGE_SECONDS
+        ),
     }
+
+
+def require_fresh_state(
+    account_id: str,
+) -> tuple[
+    Optional[dict[str, Any]],
+    Optional[str],
+]:
+
+    state = get_account_state(account_id)
+
+    if state is None:
+        return None, "No broker snapshot received yet."
+
+    if state["stale"]:
+        return None, "Broker snapshot is stale."
+
+    return state, None
 
 
 # ============================================================
@@ -622,30 +1088,23 @@ def get_account_state(account_id):
 
 class MT5BridgeHandler(BaseHTTPRequestHandler):
 
-    server_version = "GoldScalperBridge/1.0"
+    server_version = "GoldScalperBridge/2.1"
 
-    def log_message(self, format_string, *args):
+    def log_message(
+        self,
+        format_string: str,
+        *args: Any,
+    ) -> None:
+
         logger.info(
             "%s - %s",
             self.address_string(),
-            format_string % args
+            format_string % args,
         )
 
-    def authenticate(self):
-        authorization = self.headers.get(
-            "Authorization",
-            ""
-        )
+    def require_global_auth(self) -> bool:
 
-        expected = "Bearer " + API_KEY
-
-        return hmac.compare_digest(
-            authorization.strip(),
-            expected
-        )
-
-    def require_authentication(self):
-        if self.authenticate():
+        if authenticate_global(self):
             return True
 
         json_response(
@@ -653,28 +1112,65 @@ class MT5BridgeHandler(BaseHTTPRequestHandler):
             401,
             {
                 "success": False,
-                "error": "Unauthorized"
-            }
+                "error": "Unauthorized",
+            },
         )
 
         return False
 
-    def do_GET(self):
+    def require_account_auth(
+        self,
+        account_id: str,
+    ) -> bool:
 
-        if not self.require_authentication():
-            return
+        if authenticate_account(
+            self,
+            account_id,
+        ):
+            return True
+
+        json_response(
+            self,
+            401,
+            {
+                "success": False,
+                "error": "Account authentication failed",
+            },
+        )
+
+        return False
+
+    def send_not_found(self) -> None:
+
+        json_response(
+            self,
+            404,
+            {
+                "success": False,
+                "error": "Endpoint not found",
+            },
+        )
+
+    # ========================================================
+    # GET
+    # ========================================================
+
+    def do_GET(self) -> None:
 
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
         query = parse_qs(parsed.query)
 
         try:
-
             # ------------------------------------------------
             # HEALTH
             # ------------------------------------------------
 
             if path == "/health":
+
+                if not self.require_global_auth():
+                    return
+
                 json_response(
                     self,
                     200,
@@ -682,20 +1178,21 @@ class MT5BridgeHandler(BaseHTTPRequestHandler):
                         "success": True,
                         "status": "ok",
                         "service": "gold-mt5-bridge",
-                        "time": utc_timestamp()
-                    }
+                        "time": utc_timestamp(),
+                    },
                 )
+
                 return
 
             # ------------------------------------------------
-            # MT5 COMMAND POLLING
+            # COMMAND POLLING
             # ------------------------------------------------
 
             if path == "/commands/next":
 
                 account_id = get_query_value(
                     query,
-                    "account_id"
+                    "account_id",
                 )
 
                 if not valid_identifier(account_id):
@@ -704,9 +1201,14 @@ class MT5BridgeHandler(BaseHTTPRequestHandler):
                         400,
                         {
                             "success": False,
-                            "error": "account_id is required"
-                        }
+                            "error": "account_id is required",
+                        },
                     )
+                    return
+
+                account_id = account_id.strip()
+
+                if not self.require_account_auth(account_id):
                     return
 
                 command = claim_next_command(account_id)
@@ -717,37 +1219,45 @@ class MT5BridgeHandler(BaseHTTPRequestHandler):
                         200,
                         {
                             "command_id": None,
-                            "command": None
-                        }
+                            "command": None,
+                        },
                     )
                     return
 
                 json_response(
                     self,
                     200,
-                    command
+                    command,
                 )
+
                 return
 
             # ------------------------------------------------
-            # COMMAND RESULT POLLING
+            # COMMAND STATUS
             # ------------------------------------------------
 
             if path.startswith("/commands/"):
 
-                command_id = unquote(
-                    path.split("/", 2)[2]
-                )
+                parts = path.strip("/").split("/")
 
-                if command_id.endswith("/result"):
+                if len(parts) != 2:
+                    self.send_not_found()
+                    return
+
+                command_id = unquote(parts[1])
+
+                if not command_id or len(command_id) > 128:
                     json_response(
                         self,
-                        404,
+                        400,
                         {
                             "success": False,
-                            "error": "Use POST to submit command results"
-                        }
+                            "error": "Invalid command ID",
+                        },
                     )
+                    return
+
+                if not self.require_global_auth():
                     return
 
                 result = get_command(command_id)
@@ -758,30 +1268,51 @@ class MT5BridgeHandler(BaseHTTPRequestHandler):
                         404,
                         {
                             "success": False,
-                            "error": "Command not found"
-                        }
+                            "error": "Command not found",
+                        },
                     )
                     return
 
                 json_response(
                     self,
                     200,
-                    result
+                    result,
                 )
+
                 return
 
             # ------------------------------------------------
-            # BROKER POSITIONS
+            # BROKER SNAPSHOTS
             # ------------------------------------------------
 
-            if path == "/positions":
+            if path in {
+                "/positions",
+                "/account",
+                "/price",
+            }:
 
                 account_id = get_query_value(
                     query,
-                    "account_id"
+                    "account_id",
                 )
 
-                state = get_account_state(account_id)
+                if not valid_identifier(account_id):
+                    json_response(
+                        self,
+                        400,
+                        {
+                            "success": False,
+                            "error": "account_id is required",
+                        },
+                    )
+                    return
+
+                account_id = account_id.strip()
+
+                if not self.require_account_auth(account_id):
+                    return
+
+                state, error = require_fresh_state(account_id)
 
                 if state is None:
                     json_response(
@@ -789,73 +1320,46 @@ class MT5BridgeHandler(BaseHTTPRequestHandler):
                         503,
                         {
                             "success": False,
-                            "error": "No MT5 position snapshot received yet"
-                        }
+                            "error": error,
+                        },
                     )
                     return
 
-                json_response(
-                    self,
-                    200,
-                    {
-                        "success": True,
-                        "account_id": account_id,
-                        "positions": state["positions"],
-                        "updated_at": state["updated_at"]
-                    }
-                )
-                return
+                if path == "/positions":
 
-            # ------------------------------------------------
-            # ACCOUNT INFORMATION
-            # ------------------------------------------------
-
-            if path == "/account":
-
-                account_id = get_query_value(
-                    query,
-                    "account_id"
-                )
-
-                state = get_account_state(account_id)
-
-                if state is None:
                     json_response(
                         self,
-                        503,
+                        200,
                         {
-                            "success": False,
-                            "error": "No MT5 account snapshot received yet"
-                        }
+                            "success": True,
+                            "account_id": account_id,
+                            "positions": state["positions"],
+                            "updated_at": state["updated_at"],
+                            "age_seconds": state["age_seconds"],
+                        },
                     )
+
                     return
 
-                json_response(
-                    self,
-                    200,
-                    {
-                        "success": True,
-                        "account_id": account_id,
-                        "account": state["account"],
-                        "updated_at": state["updated_at"]
-                    }
-                )
-                return
+                if path == "/account":
 
-            # ------------------------------------------------
-            # SYMBOL PRICE
-            # ------------------------------------------------
+                    json_response(
+                        self,
+                        200,
+                        {
+                            "success": True,
+                            "account_id": account_id,
+                            "account": state["account"],
+                            "updated_at": state["updated_at"],
+                            "age_seconds": state["age_seconds"],
+                        },
+                    )
 
-            if path == "/price":
-
-                account_id = get_query_value(
-                    query,
-                    "account_id"
-                )
+                    return
 
                 symbol = get_query_value(
                     query,
-                    "symbol"
+                    "symbol",
                 )
 
                 if not symbol:
@@ -864,21 +1368,8 @@ class MT5BridgeHandler(BaseHTTPRequestHandler):
                         400,
                         {
                             "success": False,
-                            "error": "symbol is required"
-                        }
-                    )
-                    return
-
-                state = get_account_state(account_id)
-
-                if state is None:
-                    json_response(
-                        self,
-                        503,
-                        {
-                            "success": False,
-                            "error": "No MT5 price snapshot received yet"
-                        }
+                            "error": "symbol is required",
+                        },
                     )
                     return
 
@@ -891,8 +1382,8 @@ class MT5BridgeHandler(BaseHTTPRequestHandler):
                         {
                             "success": False,
                             "error": "Symbol price not available",
-                            "symbol": symbol
-                        }
+                            "symbol": symbol,
+                        },
                     )
                     return
 
@@ -904,21 +1395,28 @@ class MT5BridgeHandler(BaseHTTPRequestHandler):
                         "account_id": account_id,
                         "symbol": symbol,
                         "price": price,
-                        "updated_at": state["updated_at"]
-                    }
+                        "updated_at": state["updated_at"],
+                        "age_seconds": state["age_seconds"],
+                    },
                 )
+
                 return
+
+            self.send_not_found()
+
+        except ValueError as exc:
 
             json_response(
                 self,
-                404,
+                400,
                 {
                     "success": False,
-                    "error": "Endpoint not found"
-                }
+                    "error": str(exc),
+                },
             )
 
-        except Exception as exc:
+        except Exception:
+
             logger.exception("GET request failed")
 
             json_response(
@@ -926,14 +1424,15 @@ class MT5BridgeHandler(BaseHTTPRequestHandler):
                 500,
                 {
                     "success": False,
-                    "error": str(exc)
-                }
+                    "error": "Internal bridge error",
+                },
             )
 
-    def do_POST(self):
+    # ========================================================
+    # POST
+    # ========================================================
 
-        if not self.require_authentication():
-            return
+    def do_POST(self) -> None:
 
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
@@ -942,17 +1441,20 @@ class MT5BridgeHandler(BaseHTTPRequestHandler):
             payload = read_json_body(self)
 
             # ------------------------------------------------
-            # SUBMIT COMMAND FROM PYTHON CONTROLLER
+            # CONTROLLER SUBMITS COMMAND
             # ------------------------------------------------
 
             if path == "/commands":
+
+                if not self.require_global_auth():
+                    return
 
                 account_id = payload.get("account_id")
                 command = payload.get("command")
 
                 command_id = submit_command(
                     account_id,
-                    command
+                    command,
                 )
 
                 json_response(
@@ -961,16 +1463,20 @@ class MT5BridgeHandler(BaseHTTPRequestHandler):
                     {
                         "success": True,
                         "command_id": command_id,
-                        "status": "queued"
-                    }
+                        "status": "queued",
+                    },
                 )
+
                 return
 
             # ------------------------------------------------
-            # MT5 EA REPORTS COMMAND RESULT
+            # EA SUBMITS COMMAND RESULT
             # ------------------------------------------------
 
-            if path.startswith("/commands/") and path.endswith("/result"):
+            if (
+                path.startswith("/commands/")
+                and path.endswith("/result")
+            ):
 
                 parts = path.strip("/").split("/")
 
@@ -980,26 +1486,52 @@ class MT5BridgeHandler(BaseHTTPRequestHandler):
                         400,
                         {
                             "success": False,
-                            "error": "Invalid command result route"
-                        }
+                            "error": "Invalid command result route",
+                        },
                     )
                     return
 
                 command_id = unquote(parts[1])
 
+                account_id = payload.get("account_id")
+                lease_token = payload.get("lease_token")
+
+                if not valid_identifier(account_id):
+                    json_response(
+                        self,
+                        400,
+                        {
+                            "success": False,
+                            "error": "account_id is required",
+                        },
+                    )
+                    return
+
+                account_id = account_id.strip()
+
+                if not self.require_account_auth(account_id):
+                    return
+
                 recorded = record_command_result(
-                    command_id,
-                    payload
+                    command_id=command_id,
+                    account_id=account_id,
+                    lease_token=lease_token,
+                    payload=payload,
                 )
 
                 if not recorded:
                     json_response(
                         self,
-                        404,
+                        409,
                         {
                             "success": False,
-                            "error": "Command not found"
-                        }
+                            "error": (
+                                "Command result rejected. "
+                                "The command may have expired, "
+                                "been reclaimed, or belong "
+                                "to another account."
+                            ),
+                        },
                     )
                     return
 
@@ -1009,22 +1541,39 @@ class MT5BridgeHandler(BaseHTTPRequestHandler):
                     {
                         "success": True,
                         "command_id": command_id,
-                        "status": "recorded"
-                    }
+                        "status": "recorded",
+                    },
                 )
+
                 return
 
             # ------------------------------------------------
-            # MT5 EA PUBLISHES BROKER STATE
+            # EA PUBLISHES BROKER STATE
             # ------------------------------------------------
 
             if path == "/state":
 
                 account_id = payload.get("account_id")
 
+                if not valid_identifier(account_id):
+                    json_response(
+                        self,
+                        400,
+                        {
+                            "success": False,
+                            "error": "account_id is required",
+                        },
+                    )
+                    return
+
+                account_id = account_id.strip()
+
+                if not self.require_account_auth(account_id):
+                    return
+
                 result = save_account_state(
                     account_id,
-                    payload
+                    payload,
                 )
 
                 json_response(
@@ -1032,31 +1581,27 @@ class MT5BridgeHandler(BaseHTTPRequestHandler):
                     200,
                     {
                         "success": True,
-                        **result
-                    }
+                        **result,
+                    },
                 )
+
                 return
 
-            json_response(
-                self,
-                404,
-                {
-                    "success": False,
-                    "error": "Endpoint not found"
-                }
-            )
+            self.send_not_found()
 
         except ValueError as exc:
+
             json_response(
                 self,
                 400,
                 {
                     "success": False,
-                    "error": str(exc)
-                }
+                    "error": str(exc),
+                },
             )
 
-        except Exception as exc:
+        except Exception:
+
             logger.exception("POST request failed")
 
             json_response(
@@ -1064,8 +1609,8 @@ class MT5BridgeHandler(BaseHTTPRequestHandler):
                 500,
                 {
                     "success": False,
-                    "error": str(exc)
-                }
+                    "error": "Internal bridge error",
+                },
             )
 
 
@@ -1077,41 +1622,47 @@ class MT5BridgeServer(ThreadingHTTPServer):
 
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 64
 
 
-def main():
+# ============================================================
+# ENTRY POINT
+# ============================================================
+
+def main() -> int:
 
     initialize_database()
 
     server = MT5BridgeServer(
         (HOST, PORT),
-        MT5BridgeHandler
+        MT5BridgeHandler,
     )
 
     logger.info(
         "Gold Scalper MT5 bridge listening on %s:%s",
         HOST,
-        PORT
+        PORT,
     )
 
     logger.info(
         "SQLite database: %s",
-        DATABASE_PATH.resolve()
+        DATABASE_PATH.resolve(),
     )
 
     try:
         server.serve_forever(
-            poll_interval=0.25
+            poll_interval=0.25,
         )
 
     except KeyboardInterrupt:
         logger.info("Bridge shutdown requested")
 
     finally:
-        server.shutdown()
         server.server_close()
         logger.info("Bridge stopped")
 
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
