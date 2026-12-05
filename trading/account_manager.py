@@ -1,11 +1,11 @@
 
 """
-Gold Scalper AI
+GOLD SCALPER AI
 File: trading/account_manager.py
 
 Multi-account orchestration layer.
 
-Coordinates MT5 account connections and injected trading engines.
+Coordinates isolated MT5 account connections and injected trading engines.
 
 Does not implement:
 - Entry strategy.
@@ -14,7 +14,7 @@ Does not implement:
 - Trading rules.
 - Independent risk or spread filters.
 
-Existing positions must be reconciled before the trading engine starts.
+Existing broker positions must be reconciled before engine startup.
 Ordinary Stop must not close existing broker positions.
 """
 
@@ -41,8 +41,6 @@ Callback = Callable[..., Any]
 class AccountRuntime:
     account_id: str
     symbol: str
-    bridge_url: str
-    api_key: str = field(repr=False)
     timeout: float = 10.0
 
     registered: bool = False
@@ -78,6 +76,9 @@ class AccountManager:
 
     Callbacks may be synchronous or asynchronous.
 
+    Broker credentials are passed only to MT5Connector.
+    They are not stored in AccountRuntime or exposed in status.
+
     Reconciliation is mandatory before engine startup.
     """
 
@@ -102,23 +103,74 @@ class AccountManager:
         self._shutdown = False
 
     # ========================================================
-    # RESULT VALIDATION
+    # VALIDATION
     # ========================================================
 
     @staticmethod
-    def _check_result(result: Any, operation: str) -> None:
-        """
-        Raise when a connector or engine explicitly rejects
-        an operation.
-        """
+    def _validate_text(value: Any, name: str) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{name} is required")
 
+        return value.strip()
+
+    @staticmethod
+    def _validate_timeout(value: Any) -> float:
+        if isinstance(value, bool):
+            raise ValueError(
+                "timeout must be a positive finite number"
+            )
+
+        try:
+            timeout = float(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(
+                "timeout must be a positive finite number"
+            ) from exc
+
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError(
+                "timeout must be a positive finite number"
+            )
+
+        return timeout
+
+    @staticmethod
+    def _validate_credentials(
+        credentials: Any,
+    ) -> dict[str, Any]:
+
+        if not isinstance(credentials, dict) or not credentials:
+            raise ValueError(
+                "MT5 credentials must be a non-empty dictionary"
+            )
+
+        if not all(isinstance(key, str) for key in credentials):
+            raise ValueError(
+                "Credential field names must be strings"
+            )
+
+        return dict(credentials)
+
+    @staticmethod
+    def _validate_settings(settings: Any) -> dict[str, Any]:
+        if settings is None:
+            return {}
+
+        if not isinstance(settings, dict):
+            raise ValueError(
+                "settings must be a dictionary"
+            )
+
+        return dict(settings)
+
+    @staticmethod
+    def _check_result(result: Any, operation: str) -> None:
         if result is False:
             raise RuntimeError(
                 f"{operation} was rejected"
             )
 
         if isinstance(result, dict):
-
             if result.get("success") is False:
                 raise RuntimeError(
                     result.get("error")
@@ -189,7 +241,13 @@ class AccountManager:
         if callback is None:
             return None
 
-        result = callback(*args)
+        if inspect.iscoroutinefunction(callback):
+            return await callback(*args)
+
+        result = await asyncio.to_thread(
+            callback,
+            *args,
+        )
 
         if inspect.isawaitable(result):
             return await result
@@ -205,7 +263,10 @@ class AccountManager:
         account_id: str,
     ) -> AccountRuntime:
 
-        account_id = str(account_id).strip()
+        account_id = self._validate_text(
+            account_id,
+            "account_id",
+        )
 
         runtime = self._accounts.get(account_id)
 
@@ -224,40 +285,55 @@ class AccountManager:
         self,
         *,
         account_id: str,
-        bridge_url: str,
-        api_key: str,
+        credentials: Optional[dict[str, Any]] = None,
         symbol: str = "XAUUSD",
         timeout: float = 10.0,
+        settings: Optional[dict[str, Any]] = None,
+        bridge_url: Optional[str] = None,
+        api_key: Optional[str] = None,
     ) -> dict[str, Any]:
 
-        account_id = str(account_id).strip()
-        bridge_url = str(bridge_url).strip()
-        api_key = str(api_key).strip()
-        symbol = str(symbol).strip()
+        """
+        Register an isolated MT5 account.
 
-        if not account_id:
-            raise ValueError("account_id is required")
+        Required:
+            account_id
+            credentials
 
-        if not bridge_url:
-            raise ValueError("bridge_url is required")
+        Optional:
+            symbol
+            timeout
+            settings
 
-        if not api_key:
-            raise ValueError("api_key is required")
+        bridge_url and api_key are accepted only to produce
+        a clear error for callers still using the retired bridge.
+        They are never used as MT5 broker credentials.
+        """
 
-        if not symbol:
-            raise ValueError("symbol is required")
+        account_id = self._validate_text(
+            account_id,
+            "account_id",
+        )
 
-        try:
-            timeout = float(timeout)
-        except (TypeError, ValueError, OverflowError):
+        symbol = self._validate_text(
+            symbol,
+            "symbol",
+        )
+
+        timeout = self._validate_timeout(timeout)
+
+        if bridge_url is not None or api_key is not None:
             raise ValueError(
-                "timeout must be a positive finite number"
+                "Legacy bridge registration is retired. "
+                "Provide MT5 credentials instead."
             )
 
-        if not math.isfinite(timeout) or timeout <= 0:
-            raise ValueError(
-                "timeout must be a positive finite number"
-            )
+        private_credentials = self._validate_credentials(
+            credentials
+        )
+
+        private_settings = self._validate_settings(settings)
+        private_settings["timeout"] = timeout
 
         if self._shutdown:
             raise RuntimeError(
@@ -266,10 +342,14 @@ class AccountManager:
 
         async with self._registry_lock:
 
+            if self._shutdown:
+                raise RuntimeError(
+                    "AccountManager is shutting down"
+                )
+
             existing = self._accounts.get(account_id)
 
             if existing is not None:
-
                 async with existing.lock:
 
                     if existing.trading_enabled:
@@ -291,23 +371,17 @@ class AccountManager:
                     existing.connected = False
                     existing.readiness_verified = False
 
-            # Register the new connector configuration.
-            registration_result = self.connector.register_account(
+            # MT5Connector.register_account is asynchronous.
+            # It accepts credentials, symbol and settings.
+            await self.connector.register_account(
                 account_id=account_id,
-                bridge_url=bridge_url,
-                api_key=api_key,
-                timeout=timeout,
-            )
-
-            self._check_result(
-                registration_result,
-                "Connector account registration",
+                credentials=private_credentials,
+                symbol=symbol,
+                settings=private_settings,
             )
 
             runtime = AccountRuntime(
                 account_id=account_id,
-                bridge_url=bridge_url,
-                api_key=api_key,
                 symbol=symbol,
                 timeout=timeout,
                 registered=True,
@@ -346,16 +420,11 @@ class AccountManager:
         runtime: AccountRuntime,
         verify_price: bool,
     ) -> dict[str, Any]:
-        """
-        Internal connection method.
-        Caller must already hold runtime.lock.
-        """
 
         runtime.last_error = None
         runtime.readiness_verified = False
 
         try:
-
             connection_result = (
                 await self.connector.connect_account(
                     runtime.account_id
@@ -367,7 +436,8 @@ class AccountManager:
                 "Broker connection",
             )
 
-            client = self.connector.get_client(
+            # get_client is asynchronous in MT5Connector.
+            client = await self.connector.get_client(
                 runtime.account_id
             )
 
@@ -376,9 +446,9 @@ class AccountManager:
                     "Account client is unavailable"
                 )
 
+            # get_broker_snapshot accepts symbol only.
             snapshot = await client.get_broker_snapshot(
-                account_id=runtime.account_id,
-                symbol=runtime.symbol,
+                symbol=runtime.symbol if verify_price else None
             )
 
             (
@@ -419,7 +489,7 @@ class AccountManager:
             logger.warning(
                 "Account readiness failed for %s: %s",
                 runtime.account_id,
-                exc,
+                type(exc).__name__,
             )
 
             return {
@@ -443,21 +513,13 @@ class AccountManager:
         runtime = self._get_runtime(account_id)
 
         async with runtime.lock:
-
             try:
-
-                client = self.connector.get_client(
+                client = await self.connector.get_client(
                     runtime.account_id
                 )
 
-                if client is None:
-                    raise RuntimeError(
-                        "Account client is not connected"
-                    )
-
                 snapshot = await client.get_broker_snapshot(
-                    account_id=runtime.account_id,
-                    symbol=runtime.symbol,
+                    symbol=runtime.symbol
                 )
 
                 (
@@ -487,9 +549,6 @@ class AccountManager:
                 }
 
             except Exception as exc:
-
-                # Do not claim that the latest broker state
-                # has been verified when refresh failed.
                 runtime.readiness_verified = False
                 runtime.last_error = str(exc)
 
@@ -512,7 +571,6 @@ class AccountManager:
 
         runtime = self._get_runtime(account_id)
 
-        # Connect and verify before acquiring the lifecycle lock.
         readiness = await self.connect_account(
             runtime.account_id
         )
@@ -569,17 +627,20 @@ class AccountManager:
                 }
 
             snapshot = {
-                "account": runtime.account_snapshot,
+                "account": dict(runtime.account_snapshot or {}),
                 "positions": [
                     dict(position)
                     for position in runtime.positions_snapshot
                 ],
-                "price": runtime.price_snapshot,
+                "price": (
+                    dict(runtime.price_snapshot)
+                    if runtime.price_snapshot is not None
+                    else None
+                ),
                 "symbol": runtime.symbol,
             }
 
             try:
-
                 # Existing broker positions must be reconciled
                 # before the entry engine starts.
                 reconcile_result = await self._invoke(
@@ -616,15 +677,10 @@ class AccountManager:
                 }
 
             except Exception as exc:
-
-                # A failed start must not leave the runtime
-                # reporting that trading is active.
                 runtime.trading_enabled = False
                 runtime.runtime_started_at = None
                 runtime.last_error = str(exc)
 
-                # Best-effort rollback in case the engine
-                # partially started before returning an error.
                 if self.stop_callback is not None:
                     try:
                         await self._invoke(
@@ -684,7 +740,6 @@ class AccountManager:
                 }
 
             try:
-
                 result = await self._invoke(
                     self.stop_callback,
                     runtime.account_id,
@@ -707,9 +762,6 @@ class AccountManager:
                 }
 
             except Exception as exc:
-
-                # Keep the state running when stopping was not
-                # confirmed. Do not falsely report success.
                 runtime.last_error = str(exc)
 
                 return {
@@ -733,7 +785,6 @@ class AccountManager:
         runtime = self._get_runtime(account_id)
 
         if stop_trading and runtime.trading_enabled:
-
             stop_result = await self.stop_account(
                 runtime.account_id
             )
@@ -754,7 +805,6 @@ class AccountManager:
                 }
 
             try:
-
                 result = await self.connector.disconnect_account(
                     runtime.account_id
                 )
@@ -776,7 +826,6 @@ class AccountManager:
                 }
 
             except Exception as exc:
-
                 runtime.last_error = str(exc)
 
                 return {
@@ -795,10 +844,10 @@ class AccountManager:
         account_id: str,
     ) -> dict[str, Any]:
 
-        account_id = str(account_id).strip()
-
-        if not account_id:
-            raise ValueError("account_id is required")
+        account_id = self._validate_text(
+            account_id,
+            "account_id",
+        )
 
         async with self._registry_lock:
 
@@ -813,11 +862,8 @@ class AccountManager:
                 }
 
             async with runtime.lock:
-
                 try:
-
                     if runtime.trading_enabled:
-
                         if self.stop_callback is None:
                             raise RuntimeError(
                                 "Cannot remove an account without "
@@ -869,7 +915,6 @@ class AccountManager:
                     }
 
                 except Exception as exc:
-
                     runtime.last_error = str(exc)
 
                     logger.exception(
@@ -928,6 +973,11 @@ class AccountManager:
 
         self._shutdown = True
 
+        # Do not disconnect the broker if an engine could not be
+        # confirmed stopped. Disconnecting it could interrupt
+        # management of existing positions.
+        all_engines_stopped = True
+
         for account_id in list(self._accounts.keys()):
 
             runtime = self._accounts.get(account_id)
@@ -936,26 +986,28 @@ class AccountManager:
                 continue
 
             if runtime.trading_enabled:
-
                 result = await self.stop_account(account_id)
 
                 if not result.get("success"):
+                    all_engines_stopped = False
+
                     logger.error(
                         "Could not confirm engine stop for %s: %s",
                         account_id,
                         result.get("error"),
                     )
 
-            # Attempt disconnection even if engine stop failed.
-            # The connector shutdown below is the final cleanup.
-            try:
+                    continue
 
+            try:
                 result = await self.disconnect_account(
                     account_id,
                     stop_trading=False,
                 )
 
                 if not result.get("success"):
+                    all_engines_stopped = False
+
                     logger.warning(
                         "Account disconnection failed for %s: %s",
                         account_id,
@@ -963,9 +1015,17 @@ class AccountManager:
                     )
 
             except Exception:
+                all_engines_stopped = False
+
                 logger.exception(
                     "Shutdown disconnection failed for %s",
                     account_id,
                 )
 
-        await self.connector.shutdown()
+        if all_engines_stopped:
+            await self.connector.shutdown()
+        else:
+            logger.error(
+                "Connector shutdown skipped because one or more "
+                "account engines could not be safely stopped."
+            )
