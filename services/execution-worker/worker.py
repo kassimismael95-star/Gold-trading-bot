@@ -26,7 +26,10 @@ from google.cloud import compute_v1
 # ============================================================
 
 PROJECT_ID = os.getenv("GOOGLE_CLOUD_PROJECT", "").strip()
-DEFAULT_ZONE = os.getenv("GOOGLE_CLOUD_ZONE", "europe-west1-b").strip()
+DEFAULT_ZONE = os.getenv(
+    "GOOGLE_CLOUD_ZONE",
+    "europe-west1-b",
+).strip()
 
 MACHINE_TYPE = os.getenv(
     "GCP_WINDOWS_MACHINE_TYPE",
@@ -47,12 +50,21 @@ WINDOWS_IMAGE_FAMILY = os.getenv(
     "windows-2022",
 ).strip()
 
-NETWORK_NAME = os.getenv("GCP_NETWORK", "default").strip()
-SUBNETWORK = os.getenv("GCP_SUBNETWORK", "").strip()
+NETWORK_NAME = os.getenv(
+    "GCP_NETWORK",
+    "default",
+).strip()
+
+SUBNETWORK = os.getenv(
+    "GCP_SUBNETWORK",
+    "",
+).strip()
 
 ALLOW_EXTERNAL_IP = (
-    os.getenv("GCP_ALLOW_EXTERNAL_IP", "false").strip().lower()
-    == "true"
+    os.getenv(
+        "GCP_ALLOW_EXTERNAL_IP",
+        "false",
+    ).strip().lower() == "true"
 )
 
 GUEST_AGENT_URL = os.getenv(
@@ -74,7 +86,14 @@ POLL_INTERVAL_SECONDS = 3
 INSTANCE_PREFIX = "gold-scalper"
 MANAGED_LABEL_VALUE = "gold-scalper-ai"
 
-ACCOUNT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,50}$")
+ACCOUNT_ID_PATTERN = re.compile(
+    r"^[A-Za-z0-9_-]{1,50}$"
+)
+
+ZONE_PATTERN = re.compile(
+    r"^[a-z]+-[a-z0-9]+-[a-z0-9]+$"
+)
+
 PLATFORM_VALUES = {"MT4", "MT5"}
 
 
@@ -83,12 +102,20 @@ PLATFORM_VALUES = {"MT4", "MT5"}
 # ============================================================
 
 logging.basicConfig(
-    level=os.getenv("LOG_LEVEL", "INFO").upper(),
-    format="%(asctime)s %(levelname)s [GoldScalperCloud] %(message)s",
+    level=os.getenv(
+        "LOG_LEVEL",
+        "INFO",
+    ).upper(),
+    format=(
+        "%(asctime)s %(levelname)s "
+        "[GoldScalperExecutionWorker] %(message)s"
+    ),
     handlers=[logging.StreamHandler(sys.stdout)],
 )
 
-logger = logging.getLogger("gold_scalper.cloud")
+logger = logging.getLogger(
+    "gold_scalper.execution_worker"
+)
 
 
 # ============================================================
@@ -96,31 +123,31 @@ logger = logging.getLogger("gold_scalper.cloud")
 # ============================================================
 
 class CloudExecutionError(Exception):
-    """Base cloud execution exception."""
+    pass
 
 
 class CloudConfigurationError(CloudExecutionError):
-    """Invalid cloud configuration."""
+    pass
 
 
 class CloudInstanceNotFound(CloudExecutionError):
-    """Requested VM does not exist."""
+    pass
 
 
 class CloudInstanceConflict(CloudExecutionError):
-    """A VM already exists for the account."""
+    pass
 
 
 class CloudOperationTimeout(CloudExecutionError):
-    """Google Cloud operation timed out."""
+    pass
 
 
 class CloudOwnershipError(CloudExecutionError):
-    """The requested VM is not owned by this application."""
+    pass
 
 
 # ============================================================
-# ACCOUNT MACHINE CONFIGURATION
+# MACHINE CONFIGURATION
 # ============================================================
 
 @dataclass(frozen=True)
@@ -138,25 +165,56 @@ class ExecutionMachineConfig:
         machine_type = str(self.machine_type).strip()
 
         if not ACCOUNT_ID_PATTERN.fullmatch(account_id):
-            raise ValueError("Invalid account ID")
+            raise ValueError("Invalid account ID.")
 
         if platform not in PLATFORM_VALUES:
-            raise ValueError("Platform must be MT4 or MT5")
+            raise ValueError("Platform must be MT4 or MT5.")
 
-        if not zone:
-            raise ValueError("Google Cloud zone is required")
+        if not ZONE_PATTERN.fullmatch(zone):
+            raise ValueError("Invalid Google Cloud zone.")
 
         if not machine_type:
-            raise ValueError("Machine type is required")
+            raise ValueError("Machine type is required.")
 
-        if int(self.boot_disk_gb) < 50:
-            raise ValueError("Windows boot disk must be at least 50 GB")
+        try:
+            disk_size = int(self.boot_disk_gb)
+        except (TypeError, ValueError):
+            raise ValueError("Invalid boot disk size.")
 
-        object.__setattr__(self, "account_id", account_id)
-        object.__setattr__(self, "platform", platform)
-        object.__setattr__(self, "zone", zone)
-        object.__setattr__(self, "machine_type", machine_type)
-        object.__setattr__(self, "boot_disk_gb", int(self.boot_disk_gb))
+        if disk_size < 50:
+            raise ValueError(
+                "Windows boot disk must be at least 50 GB."
+            )
+
+        object.__setattr__(
+            self,
+            "account_id",
+            account_id,
+        )
+
+        object.__setattr__(
+            self,
+            "platform",
+            platform,
+        )
+
+        object.__setattr__(
+            self,
+            "zone",
+            zone,
+        )
+
+        object.__setattr__(
+            self,
+            "machine_type",
+            machine_type,
+        )
+
+        object.__setattr__(
+            self,
+            "boot_disk_gb",
+            disk_size,
+        )
 
 
 # ============================================================
@@ -165,87 +223,129 @@ class ExecutionMachineConfig:
 
 class GoogleCloudExecutionManager:
     """
-    Creates and manages dedicated Google Cloud Windows VMs.
+    Manages dedicated Google Cloud Windows VMs.
 
-    This class does not:
-      - Receive broker credentials.
+    This module handles infrastructure only.
+
+    It does not:
+      - Receive broker passwords.
       - Log in to MT4 or MT5.
-      - Install or execute the Gold Scalper EA.
-      - Start or authorize trading.
+      - Install or attach the Gold Scalper EA.
+      - Generate trading signals.
+      - Authorize or execute trades.
+      - Change the original MQL5 entry strategy.
     """
 
     def __init__(self) -> None:
+
         if not PROJECT_ID:
             raise CloudConfigurationError(
-                "GOOGLE_CLOUD_PROJECT is required"
+                "GOOGLE_CLOUD_PROJECT is required."
             )
 
-        if not DEFAULT_ZONE:
+        if not DEFAULT_ZONE or not ZONE_PATTERN.fullmatch(
+            DEFAULT_ZONE
+        ):
             raise CloudConfigurationError(
-                "GOOGLE_CLOUD_ZONE is required"
+                "GOOGLE_CLOUD_ZONE is invalid."
             )
 
         if not NETWORK_NAME:
             raise CloudConfigurationError(
-                "GCP_NETWORK is required"
+                "GCP_NETWORK is required."
             )
 
         if BOOT_DISK_GB < 50:
             raise CloudConfigurationError(
-                "Windows boot disk must be at least 50 GB"
+                "GCP_WINDOWS_BOOT_DISK_GB must be at least 50."
             )
 
         if OPERATION_TIMEOUT_SECONDS <= 0:
             raise CloudConfigurationError(
-                "GCP_OPERATION_TIMEOUT must be greater than zero"
+                "GCP_OPERATION_TIMEOUT must be positive."
             )
 
-        if GUEST_AGENT_URL and not GUEST_AGENT_URL.startswith("https://"):
+        if not MACHINE_TYPE:
             raise CloudConfigurationError(
-                "GOLD_SCALPER_GUEST_AGENT_URL must use HTTPS"
+                "GCP_WINDOWS_MACHINE_TYPE is required."
             )
+
+        if GUEST_AGENT_URL:
+            if not GUEST_AGENT_URL.startswith("https://"):
+                raise CloudConfigurationError(
+                    "Guest agent URL must use HTTPS."
+                )
 
         self.project = PROJECT_ID
-        self.instances = compute_v1.InstancesClient()
-        self.operation_client = compute_v1.ZoneOperationsClient()
 
-        logger.info("Google Cloud manager initialized")
-        logger.info("Project: %s", self.project)
-        logger.info("Default zone: %s", DEFAULT_ZONE)
+        self.instances = compute_v1.InstancesClient()
+
+        self.operation_client = (
+            compute_v1.ZoneOperationsClient()
+        )
+
+        logger.info(
+            "Google Cloud manager initialized."
+        )
+
+        logger.info(
+            "Project: %s",
+            self.project,
+        )
+
+        logger.info(
+            "Default zone: %s",
+            DEFAULT_ZONE,
+        )
 
     # ========================================================
     # VALIDATION
     # ========================================================
 
     @staticmethod
-    def normalize_account_id(account_id: str) -> str:
+    def normalize_account_id(
+        account_id: str,
+    ) -> str:
+
         value = str(account_id).strip()
 
         if not ACCOUNT_ID_PATTERN.fullmatch(value):
-            raise ValueError("Invalid account ID")
+            raise ValueError("Invalid account ID.")
 
         return value
 
     @staticmethod
     def validate_zone(zone: str) -> str:
+
         value = str(zone).strip()
 
-        if not re.fullmatch(r"[a-z]+-[a-z0-9]+-[a-z0-9]+", value):
-            raise ValueError("Invalid Google Cloud zone")
+        if not ZONE_PATTERN.fullmatch(value):
+            raise ValueError("Invalid Google Cloud zone.")
 
         return value
 
     @staticmethod
     def region_from_zone(zone: str) -> str:
+
+        zone = GoogleCloudExecutionManager.validate_zone(
+            zone
+        )
+
         return zone.rsplit("-", 1)[0]
 
     # ========================================================
-    # INSTANCE NAME
+    # INSTANCE NAMING
     # ========================================================
 
     @classmethod
-    def instance_name(cls, account_id: str) -> str:
-        account_id = cls.normalize_account_id(account_id)
+    def instance_name(
+        cls,
+        account_id: str,
+    ) -> str:
+
+        account_id = cls.normalize_account_id(
+            account_id
+        )
 
         safe_id = re.sub(
             r"[^a-z0-9-]",
@@ -253,18 +353,20 @@ class GoogleCloudExecutionManager:
             account_id.lower(),
         ).strip("-")
 
-        # A short hash prevents different account IDs that normalize
-        # to the same string from silently sharing a VM name.
         digest = hashlib.sha256(
             account_id.encode("utf-8")
         ).hexdigest()[:10]
 
-        name = f"{INSTANCE_PREFIX}-{safe_id}-{digest}"
+        name = (
+            f"{INSTANCE_PREFIX}-"
+            f"{safe_id}-"
+            f"{digest}"
+        )
 
         return name[:63].rstrip("-")
 
     # ========================================================
-    # LABELS
+    # INSTANCE LABELS
     # ========================================================
 
     @classmethod
@@ -272,10 +374,9 @@ class GoogleCloudExecutionManager:
         cls,
         config: ExecutionMachineConfig,
     ) -> dict[str, str]:
-        account_id = cls.normalize_account_id(config.account_id)
 
         account_hash = hashlib.sha256(
-            account_id.encode("utf-8")
+            config.account_id.encode("utf-8")
         ).hexdigest()[:16]
 
         return {
@@ -286,16 +387,17 @@ class GoogleCloudExecutionManager:
         }
 
     # ========================================================
-    # POWERSHELL STRING ESCAPING
+    # POWERSHELL ESCAPING
     # ========================================================
 
     @staticmethod
     def powershell_literal(value: str) -> str:
-        """
-        Safely embeds a value inside a PowerShell single-quoted string.
-        PowerShell escapes a single quote by doubling it.
-        """
-        return "'" + str(value).replace("'", "''") + "'"
+
+        return (
+            "'"
+            + str(value).replace("'", "''")
+            + "'"
+        )
 
     # ========================================================
     # WINDOWS STARTUP SCRIPT
@@ -305,10 +407,22 @@ class GoogleCloudExecutionManager:
         self,
         config: ExecutionMachineConfig,
     ) -> str:
-        platform = self.powershell_literal(config.platform)
-        account_id = self.powershell_literal(config.account_id)
-        agent_url = self.powershell_literal(GUEST_AGENT_URL)
-        agent_version = self.powershell_literal(GUEST_AGENT_VERSION)
+
+        platform = self.powershell_literal(
+            config.platform
+        )
+
+        account_id = self.powershell_literal(
+            config.account_id
+        )
+
+        agent_url = self.powershell_literal(
+            GUEST_AGENT_URL
+        )
+
+        agent_version = self.powershell_literal(
+            GUEST_AGENT_VERSION
+        )
 
         return f"""
 $ErrorActionPreference = "Stop"
@@ -323,6 +437,7 @@ $LogFile = Join-Path $Logs "bootstrap.log"
 
 function Write-Log {{
     param([string]$Message)
+
     Add-Content -Path $LogFile -Value (
         "$(Get-Date -Format o) $Message"
     )
@@ -333,9 +448,8 @@ $AccountId = {account_id}
 $AgentUrl = {agent_url}
 $AgentVersion = {agent_version}
 
-Write-Log "Gold Scalper bootstrap started."
+Write-Log "Gold Scalper Windows bootstrap started."
 Write-Log "Platform: $Platform"
-Write-Log "Account environment prepared."
 Write-Log "Guest agent version: $AgentVersion"
 
 $NetworkReady = $false
@@ -365,8 +479,8 @@ if (-not $NetworkReady) {{
 Write-Log "Outbound networking available."
 
 if ([string]::IsNullOrWhiteSpace($AgentUrl)) {{
-    Write-Log "Guest agent installer URL not configured."
-    Write-Log "Waiting for secure guest agent deployment."
+    Write-Log "Guest agent URL is not configured."
+    Write-Log "No guest agent was installed."
     exit 0
 }}
 
@@ -393,7 +507,7 @@ try {{
     }}
 
     Write-Log "Installer signature verified."
-    Write-Log "Installation is not enabled by this bootstrap."
+    Write-Log "Installer execution is not enabled."
 }}
 catch {{
     Write-Log "Guest agent download or verification failed."
@@ -401,7 +515,7 @@ catch {{
     exit 1
 }}
 
-Write-Log "Bootstrap completed."
+Write-Log "Windows bootstrap completed."
 """
 
     # ========================================================
@@ -412,22 +526,32 @@ Write-Log "Bootstrap completed."
         self,
         config: ExecutionMachineConfig,
     ) -> compute_v1.AttachedDisk:
+
         disk = compute_v1.AttachedDisk()
+
         disk.boot = True
         disk.auto_delete = True
         disk.type_ = "PERSISTENT"
 
-        initialize = compute_v1.AttachedDiskInitializeParams()
-        initialize.disk_size_gb = config.boot_disk_gb
+        initialize = (
+            compute_v1.AttachedDiskInitializeParams()
+        )
+
+        initialize.disk_size_gb = (
+            config.boot_disk_gb
+        )
+
         initialize.disk_type = (
             f"zones/{config.zone}/diskTypes/pd-balanced"
         )
+
         initialize.source_image = (
             f"projects/{WINDOWS_IMAGE_PROJECT}"
             f"/global/images/family/{WINDOWS_IMAGE_FAMILY}"
         )
 
         disk.initialize_params = initialize
+
         return disk
 
     # ========================================================
@@ -438,22 +562,36 @@ Write-Log "Bootstrap completed."
         self,
         zone: str,
     ) -> compute_v1.NetworkInterface:
+
+        zone = self.validate_zone(zone)
+
         interface = compute_v1.NetworkInterface()
+
         interface.name = "nic0"
-        interface.network = f"global/networks/{NETWORK_NAME}"
+
+        interface.network = (
+            f"global/networks/{NETWORK_NAME}"
+        )
 
         if SUBNETWORK:
+
             region = self.region_from_zone(zone)
+
             interface.subnetwork = (
                 f"regions/{region}/subnetworks/{SUBNETWORK}"
             )
 
-        # External IPs are disabled by default.
-        # Configure Cloud NAT if the VM needs outbound internet.
+        # External IP is disabled by default.
+        # Use Cloud NAT for outbound internet access
+        # when no public IP is required.
+
         if ALLOW_EXTERNAL_IP:
+
             access = compute_v1.AccessConfig()
+
             access.name = "external-nat"
             access.type_ = "ONE_TO_ONE_NAT"
+
             interface.access_configs = [access]
 
         return interface
@@ -466,20 +604,34 @@ Write-Log "Bootstrap completed."
         self,
         config: ExecutionMachineConfig,
     ) -> compute_v1.Instance:
+
         instance = compute_v1.Instance()
 
-        instance.name = self.instance_name(config.account_id)
-        instance.machine_type = (
-            f"zones/{config.zone}/machineTypes/{config.machine_type}"
+        instance.name = self.instance_name(
+            config.account_id
         )
 
-        instance.labels = self.instance_labels(config)
-        instance.disks = [self.create_boot_disk(config)]
+        instance.machine_type = (
+            f"zones/{config.zone}/machineTypes/"
+            f"{config.machine_type}"
+        )
+
+        instance.labels = self.instance_labels(
+            config
+        )
+
+        instance.disks = [
+            self.create_boot_disk(config)
+        ]
+
         instance.network_interfaces = [
-            self.create_network_interface(config.zone)
+            self.create_network_interface(
+                config.zone
+            )
         ]
 
         metadata = compute_v1.Metadata()
+
         metadata.items = [
             compute_v1.Items(
                 key="windows-startup-script-ps1",
@@ -496,6 +648,7 @@ Write-Log "Bootstrap completed."
         ]
 
         instance.metadata = metadata
+
         instance.tags = compute_v1.Tags(
             items=["gold-scalper-execution"]
         )
@@ -503,7 +656,7 @@ Write-Log "Bootstrap completed."
         return instance
 
     # ========================================================
-    # WAIT FOR OPERATION
+    # WAIT FOR GOOGLE CLOUD OPERATION
     # ========================================================
 
     def wait_for_operation(
@@ -511,21 +664,38 @@ Write-Log "Bootstrap completed."
         operation_name: str,
         zone: str,
     ) -> None:
-        deadline = time.monotonic() + OPERATION_TIMEOUT_SECONDS
+
+        zone = self.validate_zone(zone)
+
+        deadline = (
+            time.monotonic()
+            + OPERATION_TIMEOUT_SECONDS
+        )
 
         while time.monotonic() < deadline:
+
             operation = self.operation_client.get(
                 project=self.project,
                 zone=zone,
                 operation=operation_name,
             )
 
-            if operation.status == compute_v1.Operation.Status.DONE:
+            if (
+                operation.status
+                == compute_v1.Operation.Status.DONE
+            ):
+
                 if operation.error:
+
                     errors = [
-                        getattr(item, "message", "Unknown operation error")
+                        getattr(
+                            item,
+                            "message",
+                            "Unknown operation error",
+                        )
                         for item in operation.error.errors
                     ]
+
                     raise CloudExecutionError(
                         "Google Cloud operation failed: "
                         + "; ".join(errors)
@@ -536,7 +706,7 @@ Write-Log "Bootstrap completed."
             time.sleep(POLL_INTERVAL_SECONDS)
 
         raise CloudOperationTimeout(
-            f"Google Cloud operation timed out: {operation_name}"
+            f"Operation timed out: {operation_name}"
         )
 
     # ========================================================
@@ -549,15 +719,19 @@ Write-Log "Bootstrap completed."
         zone: str,
         allow_missing: bool = False,
     ) -> Optional[compute_v1.Instance]:
+
         zone = self.validate_zone(zone)
 
         try:
+
             return self.instances.get(
                 project=self.project,
                 zone=zone,
                 instance=name,
             )
+
         except NotFound:
+
             if allow_missing:
                 return None
 
@@ -566,29 +740,37 @@ Write-Log "Bootstrap completed."
             )
 
     # ========================================================
-    # OWNERSHIP VALIDATION
+    # OWNERSHIP CHECK
     # ========================================================
 
     @staticmethod
     def verify_managed_instance(
         instance: compute_v1.Instance,
     ) -> None:
+
         labels = instance.labels or {}
 
-        if labels.get("managed-by") != MANAGED_LABEL_VALUE:
+        if (
+            labels.get("managed-by")
+            != MANAGED_LABEL_VALUE
+        ):
+
             raise CloudOwnershipError(
-                "Refusing to operate on an unmanaged machine"
+                "Refusing to operate on an unmanaged VM."
             )
 
     # ========================================================
-    # CREATE ACCOUNT MACHINE
+    # PROVISION ACCOUNT VM
     # ========================================================
 
     def provision_account(
         self,
         config: ExecutionMachineConfig,
     ) -> dict[str, Any]:
-        name = self.instance_name(config.account_id)
+
+        name = self.instance_name(
+            config.account_id
+        )
 
         existing = self.get_instance(
             name,
@@ -597,32 +779,40 @@ Write-Log "Bootstrap completed."
         )
 
         if existing is not None:
-            self.verify_managed_instance(existing)
 
-            expected_labels = self.instance_labels(config)
+            self.verify_managed_instance(
+                existing
+            )
+
+            expected_labels = self.instance_labels(
+                config
+            )
+
             actual_labels = existing.labels or {}
 
             if (
                 actual_labels.get("account-hash")
                 != expected_labels["account-hash"]
             ):
+
                 raise CloudOwnershipError(
-                    "Existing VM account identity does not match"
+                    "Existing VM account identity does not match."
                 )
 
             raise CloudInstanceConflict(
-                "A managed machine already exists for this account"
+                "A managed VM already exists for this account."
             )
 
         instance = self.build_instance(config)
 
         logger.info(
-            "Provisioning VM %s for %s",
+            "Provisioning %s for account hash %s",
             name,
-            config.platform,
+            self.instance_labels(config)["account-hash"],
         )
 
         try:
+
             operation = self.instances.insert(
                 project=self.project,
                 zone=config.zone,
@@ -635,28 +825,43 @@ Write-Log "Bootstrap completed."
             )
 
         except Conflict as exc:
+
             raise CloudInstanceConflict(
-                "Google Cloud reports an instance conflict"
+                "Google Cloud reports an instance conflict."
             ) from exc
 
         except GoogleAPICallError as exc:
-            logger.exception("Google Cloud provisioning failed")
-            raise CloudExecutionError(
-                "Google Cloud provisioning failed"
-            ) from exc
 
-        created = self.get_instance(name, config.zone)
-
-        if created is None:
-            raise CloudExecutionError(
-                "VM creation completed but the VM could not be retrieved"
+            logger.exception(
+                "Google Cloud provisioning failed."
             )
 
-        logger.info("Machine created: %s", name)
+            raise CloudExecutionError(
+                "Google Cloud provisioning failed."
+            ) from exc
+
+        created = self.get_instance(
+            name,
+            config.zone,
+        )
+
+        if created is None:
+
+            raise CloudExecutionError(
+                "VM creation completed but VM could not be retrieved."
+            )
+
+        self.verify_managed_instance(created)
+
+        logger.info(
+            "Managed VM created: %s",
+            name,
+        )
+
         return self.serialize_instance(created)
 
     # ========================================================
-    # MACHINE STATUS
+    # ACCOUNT VM STATUS
     # ========================================================
 
     def get_status(
@@ -664,23 +869,45 @@ Write-Log "Bootstrap completed."
         account_id: str,
         zone: str = DEFAULT_ZONE,
     ) -> dict[str, Any]:
+
         name = self.instance_name(account_id)
-        instance = self.get_instance(name, zone)
+
+        instance = self.get_instance(
+            name,
+            zone,
+        )
 
         if instance is None:
             raise CloudInstanceNotFound(name)
 
         self.verify_managed_instance(instance)
+
+        expected_hash = hashlib.sha256(
+            self.normalize_account_id(
+                account_id
+            ).encode("utf-8")
+        ).hexdigest()[:16]
+
+        if (
+            (instance.labels or {}).get("account-hash")
+            != expected_hash
+        ):
+
+            raise CloudOwnershipError(
+                "VM account identity does not match."
+            )
+
         return self.serialize_instance(instance)
 
     # ========================================================
-    # LIST MANAGED MACHINES
+    # LIST MANAGED VMS
     # ========================================================
 
     def list_instances(
         self,
         zone: str = DEFAULT_ZONE,
     ) -> list[dict[str, Any]]:
+
         zone = self.validate_zone(zone)
 
         request = compute_v1.ListInstancesRequest(
@@ -692,17 +919,21 @@ Write-Log "Bootstrap completed."
             ),
         )
 
-        results = self.instances.list(request=request)
+        results = self.instances.list(
+            request=request
+        )
 
         return [
-            self.serialize_instance(item)
-            for item in results
-            if (item.labels or {}).get("managed-by")
-            == MANAGED_LABEL_VALUE
+            self.serialize_instance(instance)
+            for instance in results
+            if (
+                (instance.labels or {}).get("managed-by")
+                == MANAGED_LABEL_VALUE
+            )
         ]
 
     # ========================================================
-    # DELETE ACCOUNT MACHINE
+    # DELETE ACCOUNT VM
     # ========================================================
 
     def delete_account_machine(
@@ -711,10 +942,18 @@ Write-Log "Bootstrap completed."
         zone: str = DEFAULT_ZONE,
         confirm: bool = False,
     ) -> dict[str, Any]:
+
         if confirm is not True:
+
             raise CloudExecutionError(
-                "Explicit deletion confirmation required"
+                "Explicit deletion confirmation is required."
             )
+
+        account_id = self.normalize_account_id(
+            account_id
+        )
+
+        zone = self.validate_zone(zone)
 
         name = self.instance_name(account_id)
 
@@ -725,6 +964,7 @@ Write-Log "Bootstrap completed."
         )
 
         if instance is None:
+
             return {
                 "success": True,
                 "removed": False,
@@ -734,26 +974,32 @@ Write-Log "Bootstrap completed."
         self.verify_managed_instance(instance)
 
         expected_hash = hashlib.sha256(
-            self.normalize_account_id(account_id).encode("utf-8")
+            account_id.encode("utf-8")
         ).hexdigest()[:16]
 
         labels = instance.labels or {}
 
         if labels.get("account-hash") != expected_hash:
+
             raise CloudOwnershipError(
-                "VM account identity does not match the requested account"
+                "VM account identity does not match."
             )
 
         try:
+
             operation = self.instances.delete(
                 project=self.project,
                 zone=zone,
                 instance=name,
             )
 
-            self.wait_for_operation(operation.name, zone)
+            self.wait_for_operation(
+                operation.name,
+                zone,
+            )
 
         except NotFound:
+
             return {
                 "success": True,
                 "removed": False,
@@ -761,12 +1007,19 @@ Write-Log "Bootstrap completed."
             }
 
         except GoogleAPICallError as exc:
-            logger.exception("VM deletion failed")
+
+            logger.exception(
+                "VM deletion failed."
+            )
+
             raise CloudExecutionError(
-                "Google Cloud VM deletion failed"
+                "Google Cloud VM deletion failed."
             ) from exc
 
-        logger.info("Deleted managed machine: %s", name)
+        logger.info(
+            "Managed VM deleted: %s",
+            name,
+        )
 
         return {
             "success": True,
@@ -782,13 +1035,20 @@ Write-Log "Bootstrap completed."
     def serialize_instance(
         instance: compute_v1.Instance,
     ) -> dict[str, Any]:
+
         external_ip = None
         internal_ip = None
 
-        for interface in instance.network_interfaces or []:
+        for interface in (
+            instance.network_interfaces or []
+        ):
+
             internal_ip = interface.network_i_p
 
-            for access in interface.access_configs or []:
+            for access in (
+                interface.access_configs or []
+            ):
+
                 if access.nat_i_p:
                     external_ip = access.nat_i_p
 
@@ -816,7 +1076,8 @@ Write-Log "Bootstrap completed."
             "internal_ip": internal_ip,
             "external_ip": external_ip,
             "managed": (
-                labels.get("managed-by") == MANAGED_LABEL_VALUE
+                labels.get("managed-by")
+                == MANAGED_LABEL_VALUE
             ),
         }
 
@@ -826,8 +1087,11 @@ Write-Log "Bootstrap completed."
 # ============================================================
 
 def main() -> int:
+
     parser = argparse.ArgumentParser(
-        description="Gold Scalper AI Google Cloud manager"
+        description=(
+            "Gold Scalper AI Google Cloud VM manager"
+        )
     )
 
     subparsers = parser.add_subparsers(
@@ -836,7 +1100,12 @@ def main() -> int:
     )
 
     create_parser = subparsers.add_parser("create")
-    create_parser.add_argument("--account-id", required=True)
+
+    create_parser.add_argument(
+        "--account-id",
+        required=True,
+    )
+
     create_parser.add_argument(
         "--platform",
         choices=["MT4", "MT5"],
@@ -844,52 +1113,101 @@ def main() -> int:
     )
 
     status_parser = subparsers.add_parser("status")
-    status_parser.add_argument("--account-id", required=True)
+
+    status_parser.add_argument(
+        "--account-id",
+        required=True,
+    )
 
     delete_parser = subparsers.add_parser("delete")
-    delete_parser.add_argument("--account-id", required=True)
-    delete_parser.add_argument("--confirm", action="store_true")
 
-    subparsers.add_parser("list")
+    delete_parser.add_argument(
+        "--account-id",
+        required=True,
+    )
+
+    delete_parser.add_argument(
+        "--confirm",
+        action="store_true",
+    )
+
+    list_parser = subparsers.add_parser("list")
+
+    list_parser.add_argument(
+        "--zone",
+        default=DEFAULT_ZONE,
+    )
 
     args = parser.parse_args()
 
     try:
+
         manager = GoogleCloudExecutionManager()
 
         if args.action == "create":
+
             config = ExecutionMachineConfig(
                 account_id=args.account_id,
                 platform=args.platform,
             )
-            result = manager.provision_account(config)
+
+            result = manager.provision_account(
+                config
+            )
 
         elif args.action == "status":
-            result = manager.get_status(args.account_id)
+
+            result = manager.get_status(
+                args.account_id
+            )
 
         elif args.action == "delete":
+
             result = manager.delete_account_machine(
-                args.account_id,
+                account_id=args.account_id,
                 confirm=args.confirm,
             )
 
         elif args.action == "list":
-            result = manager.list_instances()
+
+            result = manager.list_instances(
+                zone=args.zone
+            )
 
         else:
-            parser.error("Unknown action")
+
+            parser.error("Unknown action.")
             return 2
 
-        print(json.dumps(result, indent=2))
+        print(
+            json.dumps(
+                result,
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+
         return 0
 
     except (
         CloudExecutionError,
         GoogleAPICallError,
         ValueError,
-        TimeoutError,
     ) as exc:
-        logger.error("Cloud operation failed: %s", str(exc))
+
+        logger.error(
+            "Cloud operation failed: %s",
+            str(exc),
+        )
+
+        return 1
+
+    except Exception:
+
+        logger.exception(
+            "Unexpected execution worker error."
+        )
+
         return 1
 
 
