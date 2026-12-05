@@ -250,10 +250,15 @@ class BrokerAdapterBase(ABC):
     ) -> dict[str, Any]:
         self._ensure_open()
 
-        account, positions = await asyncio.gather(
-            self.get_account_information(),
-            self.get_positions(),
-        )
+        try:
+            account, positions = await asyncio.gather(
+                self.get_account_information(),
+                self.get_positions(),
+            )
+        except Exception as exc:
+            raise BrokerStateUnavailable(
+                "broker_snapshot_unavailable"
+            ) from exc
 
         snapshot = {
             "account_id": self.account_id,
@@ -263,9 +268,14 @@ class BrokerAdapterBase(ABC):
         }
 
         if symbol:
-            snapshot["price"] = await self.get_symbol_price(
-                required_text(symbol, "symbol")
-            )
+            try:
+                snapshot["price"] = await self.get_symbol_price(
+                    required_text(symbol, "symbol")
+                )
+            except Exception as exc:
+                raise BrokerStateUnavailable(
+                    "broker_price_snapshot_unavailable"
+                ) from exc
 
         return snapshot
 
@@ -284,20 +294,44 @@ class BrokerConnectorRegistry:
     - A normal function returning a connector.
     - An asynchronous function returning a connector.
 
-    No real broker connector is provided by this registry itself.
+    The registry does not itself implement broker connectivity.
     """
 
     def __init__(self):
         self._clients: dict[str, BrokerAdapterBase] = {}
         self._platforms: dict[str, str] = {}
         self._factories: dict[str, Any] = {}
+
         self._lock = asyncio.Lock()
+        self._account_locks: dict[str, asyncio.Lock] = {}
+
+        self._closing = False
+
+    def _get_account_lock(self, account_id: str):
+        """
+        Return the lock dedicated to one account.
+
+        Account operations are serialized so a connector cannot be
+        replaced or removed while a registry operation is using it.
+        """
+        lock = self._account_locks.get(account_id)
+
+        if lock is None:
+            lock = asyncio.Lock()
+            self._account_locks[account_id] = lock
+
+        return lock
 
     def register_factory(self, platform: str, factory):
         platform = normalize_platform(platform)
 
         if not callable(factory):
             raise TypeError("factory_must_be_callable")
+
+        if self._closing:
+            raise BrokerConnectionError(
+                "broker_registry_is_closing"
+            )
 
         self._factories[platform] = factory
 
@@ -329,6 +363,11 @@ class BrokerConnectorRegistry:
             "settings",
         )
 
+        if self._closing:
+            raise BrokerConnectionError(
+                "broker_registry_is_closing"
+            )
+
         factory = self._factories.get(platform)
 
         if factory is None:
@@ -342,56 +381,70 @@ class BrokerConnectorRegistry:
             timeout=settings.get("timeout", 10.0),
         )
 
-        # Create the new connector before replacing an existing one.
-        # A failed factory must not destroy a working connection.
-        client = factory(
-            config=config,
-            credentials=credentials,
-            settings=settings,
-        )
+        account_lock = self._get_account_lock(account_id)
 
-        if inspect.isawaitable(client):
-            client = await client
-
-        if not isinstance(client, BrokerAdapterBase):
-            raise TypeError(
-                "connector_factory_must_return_BrokerAdapterBase"
-            )
-
-        if client.account_id != account_id:
-            try:
-                await client.close()
-            finally:
-                raise BrokerAccountConflict(
-                    "connector_account_identity_mismatch"
+        async with account_lock:
+            if self._closing:
+                raise BrokerConnectionError(
+                    "broker_registry_is_closing"
                 )
 
-        if client.platform != platform:
+            # Build the replacement before changing the active client.
+            # A failed factory must not destroy a working connection.
             try:
-                await client.close()
-            finally:
-                raise BrokerAccountConflict(
-                    "connector_platform_identity_mismatch"
+                client = factory(
+                    config=config,
+                    credentials=dict(credentials),
+                    settings=dict(settings),
                 )
 
-        previous = None
+                if inspect.isawaitable(client):
+                    client = await asyncio.wait_for(
+                        client,
+                        timeout=config.timeout,
+                    )
 
-        async with self._lock:
+            except asyncio.TimeoutError as exc:
+                raise BrokerConnectionError(
+                    "connector_initialization_timeout"
+                ) from exc
+
+            if not isinstance(client, BrokerAdapterBase):
+                raise TypeError(
+                    "connector_factory_must_return_BrokerAdapterBase"
+                )
+
+            if client.account_id != account_id:
+                try:
+                    await client.close()
+                finally:
+                    raise BrokerAccountConflict(
+                        "connector_account_identity_mismatch"
+                    )
+
+            if client.platform != platform:
+                try:
+                    await client.close()
+                finally:
+                    raise BrokerAccountConflict(
+                        "connector_platform_identity_mismatch"
+                    )
+
             previous = self._clients.get(account_id)
 
             self._clients[account_id] = client
             self._platforms[account_id] = platform
 
-        # Close the previous connector after replacing it.
-        # A failure to close the old instance does not remove the
-        # newly registered connector.
-        if previous is not None and previous is not client:
-            try:
-                await previous.close()
-            except Exception:
-                pass
+            # Do not close the old connector until the replacement
+            # has been successfully created and installed.
+            if previous is not None and previous is not client:
+                try:
+                    await previous.close()
+                except Exception:
+                    # The new connector remains registered.
+                    pass
 
-        return client
+            return client
 
     async def get_account_client(
         self,
@@ -425,39 +478,107 @@ class BrokerConnectorRegistry:
 
         return client
 
+    # Compatibility method used by older application code.
+    async def get_client(
+        self,
+        account_id: str,
+        platform: Optional[str] = None,
+    ) -> BrokerAdapterBase:
+        return await self.get_account_client(
+            account_id,
+            platform,
+        )
+
     async def remove_account(self, account_id: str):
         account_id = required_text(
             account_id,
             "account_id",
         )
 
-        async with self._lock:
+        account_lock = self._get_account_lock(account_id)
+
+        async with account_lock:
             client = self._clients.pop(account_id, None)
             self._platforms.pop(account_id, None)
 
-        if client is not None:
-            await client.close()
+            if client is not None:
+                await client.close()
+
+    async def _run_account_operation(
+        self,
+        account_id: str,
+        method_name: str,
+        *args,
+    ):
+        account_id = required_text(
+            account_id,
+            "account_id",
+        )
+
+        account_lock = self._get_account_lock(account_id)
+
+        async with account_lock:
+            client = await self.get_account_client(account_id)
+
+            method = getattr(client, method_name, None)
+
+            if method is None or not callable(method):
+                raise BrokerRequestError(
+                    "broker_operation_not_supported"
+                )
+
+            try:
+                result = await asyncio.wait_for(
+                    method(*args),
+                    timeout=client.config.timeout,
+                )
+
+            except asyncio.TimeoutError as exc:
+                if method_name == "execute_action":
+                    raise BrokerCommandTimeout(
+                        "broker_execution_outcome_unknown",
+                        command_id=(
+                            args[0].get("command_id")
+                            if args and isinstance(args[0], dict)
+                            else None
+                        ),
+                    ) from exc
+
+                raise BrokerConnectionError(
+                    f"{method_name}_timeout"
+                ) from exc
+
+            return result
 
     async def health_check(self, account_id: str):
-        client = await self.get_account_client(account_id)
-        return await client.health_check()
+        return await self._run_account_operation(
+            account_id,
+            "health_check",
+        )
 
     async def get_positions(self, account_id: str):
-        client = await self.get_account_client(account_id)
-        return await client.get_positions()
+        return await self._run_account_operation(
+            account_id,
+            "get_positions",
+        )
 
     async def get_account_information(self, account_id: str):
-        client = await self.get_account_client(account_id)
-        return await client.get_account_information()
+        return await self._run_account_operation(
+            account_id,
+            "get_account_information",
+        )
 
     async def get_symbol_price(
         self,
         account_id: str,
         symbol: str,
     ):
-        client = await self.get_account_client(account_id)
-        return await client.get_symbol_price(
-            required_text(symbol, "symbol")
+        symbol = required_text(symbol, "symbol")
+
+        return await self._run_account_operation(
+            account_id,
+            "get_symbol_price",
+            symbol,
         )
 
     async def get_broker_snapshot(
@@ -465,45 +586,61 @@ class BrokerConnectorRegistry:
         account_id: str,
         symbol: Optional[str] = None,
     ):
-        client = await self.get_account_client(account_id)
-        return await client.get_broker_snapshot(symbol)
+        if symbol is not None:
+            symbol = required_text(symbol, "symbol")
+
+        return await self._run_account_operation(
+            account_id,
+            "get_broker_snapshot",
+            symbol,
+        )
 
     async def execute_action(
         self,
         account_id: str,
         action: dict[str, Any],
     ):
-        client = await self.get_account_client(account_id)
-
         action = validate_dictionary(
             action,
             "action",
         )
 
         try:
-            return await client.execute_action(action)
+            return await self._run_account_operation(
+                account_id,
+                "execute_action",
+                action,
+            )
 
         except BrokerCommandTimeout:
-            # Unknown result: never automatically retry.
+            # Unknown execution result.
+            # Never automatically retry this command.
             raise
 
     async def close(self):
-        async with self._lock:
-            clients = list(self._clients.values())
+        if self._closing:
+            return
 
-            self._clients.clear()
-            self._platforms.clear()
+        self._closing = True
 
-        results = await asyncio.gather(
-            *(client.close() for client in clients),
-            return_exceptions=True,
-        )
+        account_ids = list(self._clients.keys())
 
-        failures = [
-            result
-            for result in results
-            if isinstance(result, Exception)
-        ]
+        failures = []
+
+        for account_id in account_ids:
+            account_lock = self._get_account_lock(account_id)
+
+            async with account_lock:
+                client = self._clients.pop(account_id, None)
+                self._platforms.pop(account_id, None)
+
+                if client is None:
+                    continue
+
+                try:
+                    await client.close()
+                except Exception as exc:
+                    failures.append(exc)
 
         if failures:
             raise BrokerConnectionError(
@@ -535,6 +672,7 @@ class MT5BridgeClient:
         required_text(account_id, "account_id")
         required_text(bridge_url, "bridge_url")
         required_text(api_key, "api_key")
+
         finite_number(
             timeout,
             "timeout",
