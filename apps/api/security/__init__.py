@@ -29,6 +29,9 @@ def current_user():
     except (TypeError, ValueError):
         return None
 
+    if user_id <= 0:
+        return None
+
     return db.session.get(User, user_id)
 
 
@@ -48,57 +51,36 @@ def owner_account(view_function):
         account_id = kwargs.pop("account_id", None)
 
         if account_id is None:
-            account_id = (request.view_args or {}).get(
-                "account_id"
-            )
+            account_id = (request.view_args or {}).get("account_id")
 
         if account_id is None and args:
             account_id, *args = args
 
         if account_id is None:
-            return jsonify(
-                error="account_id_required"
-            ), 400
+            return jsonify(error="account_id_required"), 400
 
         try:
             account_id = int(account_id)
         except (TypeError, ValueError):
-            return jsonify(
-                error="invalid_account_id"
-            ), 400
+            return jsonify(error="invalid_account_id"), 400
 
         if account_id <= 0:
-            return jsonify(
-                error="invalid_account_id"
-            ), 400
+            return jsonify(error="invalid_account_id"), 400
 
-        account = db.session.get(
-            TradingAccount,
-            account_id,
-        )
+        account = db.session.get(TradingAccount, account_id)
 
         if account is None:
-            return jsonify(
-                error="account_not_found"
-            ), 404
+            return jsonify(error="account_not_found"), 404
 
         user = current_user()
 
         if user is None:
-            return jsonify(
-                error="authentication_required"
-            ), 401
+            return jsonify(error="authentication_required"), 401
 
         if not require_owner_or_admin(user, account):
-            return jsonify(
-                error="account_access_denied"
-            ), 403
+            return jsonify(error="account_access_denied"), 403
 
-        return view_function(
-            account,
-            *args,
-            **kwargs,
-        )
+        return view_function(account, *args, **kwargs)
 
     return decorated_function
 
@@ -108,7 +90,7 @@ def owner_account(view_function):
 # =========================================================
 
 def _get_worker_credentials():
-    """Read current worker headers with legacy header support."""
+    """Read worker credentials, including legacy header names."""
 
     worker_id = (
         request.headers.get("X-Worker-ID")
@@ -134,13 +116,13 @@ def _get_worker_credentials():
 
 
 def _authenticate_worker():
-    """Authenticate a registered persistent execution worker."""
+    """Authenticate a registered execution worker."""
 
     from ..models import Agent
 
     worker_id, supplied_secret = _get_worker_credentials()
 
-    if worker_id is None:
+    if not worker_id or not supplied_secret:
         return None, (
             jsonify(error="worker_unauthorized"),
             401,
@@ -160,10 +142,9 @@ def _authenticate_worker():
         supplied_secret.encode("utf-8")
     ).hexdigest()
 
-    if not hmac.compare_digest(
-        candidate_hash,
-        str(worker.secret_hash),
-    ):
+    stored_hash = str(worker.secret_hash)
+
+    if not hmac.compare_digest(candidate_hash, stored_hash):
         return None, (
             jsonify(error="worker_unauthorized"),
             401,
@@ -173,7 +154,7 @@ def _authenticate_worker():
 
 
 def worker_required(view_function):
-    """Require an authenticated registered execution worker."""
+    """Require an authenticated, registered execution worker."""
 
     @wraps(view_function)
     def decorated_function(*args, **kwargs):
@@ -182,12 +163,11 @@ def worker_required(view_function):
         if error_response is not None:
             return error_response
 
+        # Both attributes are maintained for route compatibility.
         g.execution_worker = worker
+        request.execution_worker = worker
 
-        return view_function(
-            *args,
-            **kwargs,
-        )
+        return view_function(*args, **kwargs)
 
     return decorated_function
 
@@ -197,10 +177,6 @@ def worker_required(view_function):
 # =========================================================
 
 def agent_required(view_function):
-    """
-    Preserve existing imports while using worker authentication.
-
-    New routes should use worker_required.
-    """
+    """Legacy alias for worker authentication."""
 
     return worker_required(view_function)
