@@ -1,20 +1,30 @@
 
-"""Gold Scalper AI Flask application factory.
+"""
+Gold Scalper AI Flask application factory.
 
 Central API control plane for:
 - User authentication and licences
 - Trading-account management
-- Exness MT5 account coordination
-- Exness VPS / EA connection status
-- Dashboard, administration and EA configuration
+- Windows MT5 worker coordination
+- Trading commands and account state
+- Dashboard and administration
 
 Architecture:
 - Render hosts this Flask API.
-- Exness VPS runs the desktop MT5 terminal.
-- Gold Scalper EA communicates directly with Render.
-- Trading decisions remain inside the original EA.
+- Customer MT5 accounts are intended to run through isolated
+  Windows MT5 terminal sessions managed by enrolled workers.
+- Workers communicate with the backend.
+- Trading execution belongs to the worker-side execution system.
+- The original entry strategy and its calculations must be preserved.
 
-The API does not create or provision VPS machines.
+Important:
+- This Flask application does not run MT5 terminals.
+- This application does not execute trades.
+- A functioning worker, MT5 adapter and trading engine
+  must be implemented and connected separately.
+- No Oracle bridge.
+- No MetaApi.
+- No Exness VPS dependency.
 """
 
 import os
@@ -27,6 +37,10 @@ from sqlalchemy import text
 from .config import Settings
 from .extensions import db, migrate, jwt
 
+
+# ============================================================
+# DATABASE CONFIGURATION
+# ============================================================
 
 def _normalize_database_url(database_url):
     """Normalize PostgreSQL URLs for the psycopg SQLAlchemy driver."""
@@ -45,6 +59,10 @@ def _normalize_database_url(database_url):
     return database_url
 
 
+# ============================================================
+# ENVIRONMENT HELPERS
+# ============================================================
+
 def _is_enabled(value):
     """Parse environment boolean values safely."""
 
@@ -56,36 +74,47 @@ def _is_enabled(value):
     }
 
 
+# ============================================================
+# BLUEPRINT REGISTRATION
+# ============================================================
+
 def _register_blueprints(app):
-    """Register the API's application blueprints."""
+    """
+    Register supported API blueprints.
+
+    The old Exness VPS cloud-execution and EA-direct execution
+    blueprints are intentionally not registered here.
+
+    The agent blueprint remains the worker API integration point.
+    Its endpoints must be updated to the Windows worker protocol
+    before the new execution architecture is operational.
+    """
 
     from .auth.routes import bp as auth_bp
     from .accounts.routes import bp as accounts_bp
     from .trading.commands.routes import bp as command_bp
-    from .agent.routes import bp as execution_worker_bp
+    from .agent.routes import bp as worker_bp
     from .licences.routes import bp as licences_bp
     from .dashboard.routes import bp as dashboard_bp
     from .admin.routes import bp as admin_bp
-    from .ea.routes import bp as ea_bp
-
-    # Exness MT5 / Exness VPS integration.
-    from .cloud_execution.routes import bp as cloud_execution_bp
 
     blueprints = (
         auth_bp,
         accounts_bp,
         command_bp,
-        execution_worker_bp,
+        worker_bp,
         licences_bp,
         dashboard_bp,
         admin_bp,
-        ea_bp,
-        cloud_execution_bp,
     )
 
     for blueprint in blueprints:
         app.register_blueprint(blueprint)
 
+
+# ============================================================
+# JWT VALIDATION
+# ============================================================
 
 def _register_jwt_callbacks(app):
     """Register JWT revocation and session-version validation."""
@@ -151,6 +180,34 @@ def _register_jwt_callbacks(app):
             return True
 
 
+# ============================================================
+# HEALTH AND READINESS ENDPOINTS
+# ============================================================
+
+def _execution_architecture():
+    """
+    Return descriptive architecture metadata.
+
+    This does not claim that a Windows worker is connected
+    or that MT5 execution is currently operational.
+    """
+
+    return {
+        "backend": "RENDER",
+        "execution_model": "WINDOWS_MT5_WORKER",
+        "terminal": "METATRADER_5",
+        "account_isolation": "PER_ACCOUNT",
+        "strategy_location": "WORKER_EXECUTION_ENGINE",
+        "oracle_bridge": False,
+        "metaapi": False,
+        "execution_ready": False,
+        "note": (
+            "Worker, MT5 adapter and trading engine integration "
+            "must be completed and verified."
+        ),
+    }
+
+
 def _register_health_endpoints(app):
     """Register liveness and readiness endpoints."""
 
@@ -160,7 +217,7 @@ def _register_health_endpoints(app):
             status="alive",
             service="gold-scalper-api",
             backend="RENDER",
-            execution_provider="EXNESS_VPS",
+            execution_provider="WINDOWS_MT5_WORKER",
             platform="MT5",
         ), 200
 
@@ -173,37 +230,32 @@ def _register_health_endpoints(app):
                 status="ready",
                 service="gold-scalper-api",
                 database_connected=True,
-                execution_architecture={
-                    "backend": "RENDER",
-                    "vps_provider": "EXNESS",
-                    "terminal": "MT5",
-                    "ea_communication": "DIRECT_API",
-                    "trading_strategy": "RUNS_INSIDE_EXISTING_EA",
-                },
+                execution_architecture=_execution_architecture(),
                 live_trading_enabled=bool(
                     app.config.get("ALLOW_LIVE_TRADING", False)
                 ),
             ), 200
 
         except Exception:
-            app.logger.exception("Database readiness check failed")
+            app.logger.exception(
+                "Database readiness check failed"
+            )
             db.session.rollback()
 
             return jsonify(
                 status="not_ready",
                 service="gold-scalper-api",
                 database_connected=False,
-                execution_architecture={
-                    "backend": "RENDER",
-                    "vps_provider": "EXNESS",
-                    "terminal": "MT5",
-                    "ea_communication": "DIRECT_API",
-                },
+                execution_architecture=_execution_architecture(),
                 live_trading_enabled=bool(
                     app.config.get("ALLOW_LIVE_TRADING", False)
                 ),
             ), 503
 
+
+# ============================================================
+# WEB ROUTES
+# ============================================================
 
 def _register_web_routes(app):
     """Register the main web application route."""
@@ -215,6 +267,10 @@ def _register_web_routes(app):
             "index.html",
         )
 
+
+# ============================================================
+# ERROR HANDLERS
+# ============================================================
 
 def _register_error_handlers(app):
     """Register consistent API error responses."""
@@ -228,14 +284,20 @@ def _register_error_handlers(app):
         return jsonify(error="request_too_large"), 413
 
 
+# ============================================================
+# DATABASE INITIALIZATION
+# ============================================================
+
 def _initialize_database(app, settings):
     """Initialize development tables and optionally bootstrap an admin."""
 
     with app.app_context():
         try:
-            auto_create = _is_enabled(os.getenv("AUTO_CREATE_DB"))
+            auto_create = _is_enabled(
+                os.getenv("AUTO_CREATE_DB")
+            )
 
-            # Production schema changes must normally be applied using
+            # Production schema changes should normally use
             # numbered database migrations.
             if settings.app_env != "production" or auto_create:
                 db.create_all()
@@ -270,23 +332,31 @@ def _initialize_database(app, settings):
 
         except Exception:
             db.session.rollback()
+
             app.logger.exception(
                 "Application database initialization failed"
             )
+
             raise
 
+
+# ============================================================
+# APPLICATION FACTORY
+# ============================================================
 
 def create_app(settings=None):
     """Create and configure the Flask application."""
 
-    s = settings or Settings()
+    s = settings if settings is not None else Settings()
 
     if s.app_env == "production":
         from .config import validate_production_settings
 
         validate_production_settings(s)
 
-    database_url = _normalize_database_url(s.database_url)
+    database_url = _normalize_database_url(
+        s.database_url
+    )
 
     app = Flask(
         __name__,
@@ -310,9 +380,15 @@ def create_app(settings=None):
         JWT_REFRESH_TOKEN_EXPIRES=timedelta(days=14),
         JWT_TOKEN_LOCATION=["headers"],
 
-        # Retained for compatibility with existing agent routes.
+        # Retained for compatibility with the current agent routes.
+        # Replace with worker-specific authentication when the
+        # Windows worker protocol is implemented.
         AGENT_SHARED_SECRET=s.agent_shared_secret,
     )
+
+    # ========================================================
+    # CORS
+    # ========================================================
 
     origins = [
         origin.strip()
@@ -329,12 +405,20 @@ def create_app(settings=None):
         },
     )
 
+    # ========================================================
+    # EXTENSIONS
+    # ========================================================
+
     db.init_app(app)
     migrate.init_app(app, db)
     jwt.init_app(app)
 
-    # Import all models before migrations and route operations.
+    # Import models before migrations and route operations.
     from . import models  # noqa: F401
+
+    # ========================================================
+    # APPLICATION REGISTRATION
+    # ========================================================
 
     _register_jwt_callbacks(app)
     _register_blueprints(app)
@@ -342,12 +426,28 @@ def create_app(settings=None):
     _register_web_routes(app)
     _register_error_handlers(app)
 
+    # ========================================================
+    # DATABASE INITIALIZATION
+    # ========================================================
+
     _initialize_database(app, s)
+
+    app.logger.info(
+        "Gold Scalper API initialized: environment=%s",
+        s.app_env,
+    )
+
+    app.logger.info(
+        "Execution architecture configured: Windows MT5 worker"
+    )
 
     return app
 
 
-# WSGI entry point used by the deployment server.
+# ============================================================
+# WSGI ENTRY POINT
+# ============================================================
+
 app = create_app()
 
 
