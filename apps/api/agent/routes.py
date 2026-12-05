@@ -2,26 +2,25 @@
 """
 Gold Scalper AI — Authenticated MT5 Execution Worker API
 
-Architecture:
-- Each Windows computer registers as an independent worker.
-- Each worker has its own authentication secret.
-- MT5 accounts are assigned to one worker at a time.
-- Workers receive account metadata separately from credentials.
-- Broker passwords are decrypted only for the authenticated,
-  assigned worker.
-- No EA token is required.
-- Supports MT5 DEMO and REAL accounts.
+Render:
+- Authenticates Windows workers.
+- Assigns MT5 accounts to individual workers.
+- Delivers encrypted-at-rest broker credentials to the assigned worker.
+- Reports worker and account status.
+
+Windows worker:
+- Runs isolated MT5 terminal sessions.
+- Handles broker connections and execution.
+- Runs the trading strategy and position management.
+
+This API does not execute trades or implement the original MQL5 strategy.
 
 Security:
-- Worker secrets are stored as SHA-256 hashes.
-- Passwords remain encrypted in the database.
+- Individual worker secrets are stored as SHA-256 hashes.
+- Broker passwords remain encrypted in the database.
 - Credentials are delivered only to the assigned worker.
-- Credential responses are marked no-store.
-- No passwords or worker secrets are logged.
-
-IMPORTANT:
-This API coordinates workers. It does not implement the
-original MQL5 strategy or execute trades by itself.
+- Credential responses use no-store headers.
+- Licence failures disable new entries, not position management.
 """
 
 import hashlib
@@ -32,7 +31,14 @@ import secrets
 
 from datetime import datetime, timezone
 
-from flask import Blueprint, request, jsonify, current_app
+from flask import (
+    Blueprint,
+    current_app,
+    jsonify,
+    request,
+)
+
+from sqlalchemy.exc import SQLAlchemyError
 
 from ..extensions import db
 from ..models import (
@@ -42,11 +48,13 @@ from ..models import (
     AccountTelemetry,
 )
 
+
 bp = Blueprint(
     "agent_control",
     __name__,
     url_prefix="/api/agent",
 )
+
 
 MAX_WORKER_ID_LENGTH = 80
 MAX_WORKER_CAPACITY = 1000
@@ -57,6 +65,7 @@ TELEMETRY_MAX_AGE_SECONDS = 90
 
 SUPPORTED_PLATFORM = "MT5"
 SUPPORTED_MODES = {"demo", "live"}
+
 
 ALLOWED_METRICS = {
     "cpu_count",
@@ -139,10 +148,7 @@ def _safe_text(value, max_length):
 def _json_object():
     data = request.get_json(silent=True)
 
-    if not isinstance(data, dict):
-        return None
-
-    return data
+    return data if isinstance(data, dict) else None
 
 
 def _request_worker_id():
@@ -162,6 +168,13 @@ def _request_worker_secret():
 
 
 def _requested_worker_id():
+    """
+    Return:
+      None  -> no worker ID was supplied
+      ""    -> an invalid worker ID was supplied
+      str   -> a valid worker ID was supplied
+    """
+
     value = request.args.get(
         "worker_id",
         request.args.get("agent_id"),
@@ -183,6 +196,16 @@ def _no_store(response):
     return response
 
 
+def _database_error_response(error_code):
+    db.session.rollback()
+
+    current_app.logger.exception(
+        "Worker API database operation failed"
+    )
+
+    return jsonify(error=error_code), 500
+
+
 # ============================================================
 # WORKER AUTHENTICATION
 # ============================================================
@@ -190,7 +213,7 @@ def _no_store(response):
 def _bootstrap_authorized():
     supplied = request.headers.get(
         "X-Worker-Enrollment-Secret",
-        request.headers.get("X-Agent-Secret", ""),
+        "",
     )
 
     expected = str(
@@ -239,12 +262,6 @@ def _get_authenticated_worker():
 
 @bp.before_request
 def require_worker_authentication():
-    """
-    Require the enrollment secret for registration.
-
-    All other endpoints require the individual worker secret.
-    """
-
     endpoint = request.endpoint or ""
 
     if endpoint.endswith(".register_agent"):
@@ -285,6 +302,25 @@ def _require_online_worker(worker):
                 "account assignments or credentials."
             ),
         ), 409
+
+    return None
+
+
+def _validate_requested_worker_id(worker):
+    requested_id = _requested_worker_id()
+
+    if requested_id == "":
+        return jsonify(
+            error="invalid_worker_id"
+        ), 400
+
+    if (
+        requested_id is not None
+        and requested_id != worker.agent_id
+    ):
+        return jsonify(
+            error="worker_identity_mismatch"
+        ), 403
 
     return None
 
@@ -407,26 +443,13 @@ def _account_validation_error(account):
     if not login or not login.isdigit():
         return "valid_mt5_login_required"
 
-    server = str(
-        account.server or ""
-    ).strip()
-
-    if not server:
+    if not str(account.server or "").strip():
         return "mt5_server_required"
 
     if not str(account.broker or "").strip():
         return "broker_required"
 
     return None
-
-
-def _is_supported_mt5_account(account):
-    return (
-        str(
-            getattr(account, "platform", "") or ""
-        ).strip().upper()
-        == SUPPORTED_PLATFORM
-    )
 
 
 # ============================================================
@@ -471,6 +494,37 @@ def _credential_status(account):
 
 
 # ============================================================
+# LICENCE AUTHORIZATION
+# ============================================================
+
+def _new_entries_authorized(owner_id):
+    """
+    Licence authorization applies only to NEW entries.
+
+    A licence lookup failure fails closed for new entries,
+    but does not prevent credential delivery or position
+    management.
+    """
+
+    try:
+        from ..licences.service import can_start_new_entries
+
+        return bool(
+            can_start_new_entries(owner_id)
+        )
+
+    except Exception:
+        db.session.rollback()
+
+        current_app.logger.exception(
+            "Licence authorization check failed; "
+            "new entries will remain disabled"
+        )
+
+        return False
+
+
+# ============================================================
 # TELEMETRY HELPERS
 # ============================================================
 
@@ -481,10 +535,7 @@ def _get_account_telemetry(account_id):
 
 
 def _telemetry_is_recent(telemetry, now=None):
-    if telemetry is None:
-        return False
-
-    if telemetry.updated_at is None:
+    if telemetry is None or telemetry.updated_at is None:
         return False
 
     now = now or utcnow()
@@ -496,6 +547,28 @@ def _telemetry_is_recent(telemetry, now=None):
     age = (now - updated).total_seconds()
 
     return 0 <= age <= TELEMETRY_MAX_AGE_SECONDS
+
+
+def _live_trading_allowed(account):
+    """
+    REAL account mode alone must not enable live execution.
+
+    The global backend switch must also explicitly allow it.
+    """
+
+    mode = str(
+        account.mode or ""
+    ).strip().lower()
+
+    return (
+        mode == "live"
+        and bool(
+            current_app.config.get(
+                "ALLOW_LIVE_TRADING",
+                False,
+            )
+        )
+    )
 
 
 def _account_public_data(
@@ -542,9 +615,9 @@ def _account_public_data(
             "credential_version"
         ],
 
-        # REAL is supported when the customer registered a REAL
-        # account. No hidden ALLOW_LIVE_TRADING switch is applied.
-        "live_trading_allowed": mode == "live",
+        "live_trading_allowed": _live_trading_allowed(
+            account
+        ),
 
         "open_positions_count": (
             telemetry.open_positions_count
@@ -573,10 +646,10 @@ def _account_public_data(
 @bp.post("/register")
 def register_agent():
     """
-    Enroll a new Windows worker.
+    Enroll a Windows worker.
 
-    The enrollment secret is required.
-    The generated worker secret is returned only once.
+    Requires the backend enrollment secret.
+    The generated individual worker secret is returned once.
     """
 
     data = _json_object()
@@ -598,52 +671,45 @@ def register_agent():
             error="valid_worker_id_required"
         ), 400
 
-    worker = Agent.query.filter_by(
-        agent_id=worker_id
-    ).first()
-
-    if worker and worker.secret_hash:
-        return jsonify(
-            error=(
-                "worker_already_enrolled_"
-                "contact_admin_for_rotation"
-            )
-        ), 409
-
-    if worker is None:
-        worker = Agent(
+    try:
+        worker = Agent.query.filter_by(
             agent_id=worker_id
+        ).with_for_update().first()
+
+        if worker and worker.secret_hash:
+            return jsonify(
+                error=(
+                    "worker_already_enrolled_"
+                    "contact_admin_for_rotation"
+                )
+            ), 409
+
+        if worker is None:
+            worker = Agent(
+                agent_id=worker_id
+            )
+
+        generated_secret = secrets.token_urlsafe(48)
+
+        worker.secret_hash = hashlib.sha256(
+            generated_secret.encode("utf-8")
+        ).hexdigest()
+
+        worker.hostname = _safe_text(
+            data.get("hostname", ""),
+            120,
         )
 
-    generated_secret = secrets.token_urlsafe(48)
+        worker.status = "ONLINE"
+        worker.last_seen = utcnow()
 
-    worker.secret_hash = hashlib.sha256(
-        generated_secret.encode("utf-8")
-    ).hexdigest()
-
-    worker.hostname = _safe_text(
-        data.get("hostname", ""),
-        120,
-    )
-
-    worker.status = "ONLINE"
-    worker.last_seen = utcnow()
-
-    db.session.add(worker)
-
-    try:
+        db.session.add(worker)
         db.session.commit()
 
-    except Exception:
-        db.session.rollback()
-
-        current_app.logger.exception(
-            "Execution-worker enrollment failed"
+    except SQLAlchemyError:
+        return _database_error_response(
+            "worker_registration_failed"
         )
-
-        return jsonify(
-            error="worker_registration_failed"
-        ), 500
 
     response = jsonify(
         worker_id=worker_id,
@@ -705,31 +771,23 @@ def heartbeat():
             error=str(exc)
         ), 400
 
-    hostname = _safe_text(
-        data.get("hostname", worker.hostname or ""),
-        120,
-    )
-
-    worker.hostname = hostname
-    worker.metrics = safe_metrics
-    worker.status = "ONLINE"
-    worker.last_seen = utcnow()
-
-    db.session.add(worker)
-
     try:
-        db.session.commit()
-
-    except Exception:
-        db.session.rollback()
-
-        current_app.logger.exception(
-            "Worker heartbeat persistence failed"
+        worker.hostname = _safe_text(
+            data.get("hostname", worker.hostname or ""),
+            120,
         )
 
-        return jsonify(
-            error="heartbeat_failed"
-        ), 500
+        worker.metrics = safe_metrics
+        worker.status = "ONLINE"
+        worker.last_seen = utcnow()
+
+        db.session.add(worker)
+        db.session.commit()
+
+    except SQLAlchemyError:
+        return _database_error_response(
+            "heartbeat_failed"
+        )
 
     return jsonify(
         ok=True,
@@ -749,145 +807,141 @@ def assigned_accounts():
     """
     Return accounts assigned to this authenticated worker.
 
-    Unassigned accounts with valid encrypted MT5 credentials
-    may be assigned automatically, subject to worker capacity.
+    Eligible unassigned accounts can be assigned automatically
+    while respecting the worker's configured capacity.
     """
 
     worker = request.execution_worker
-    worker_id = worker.agent_id
 
-    requested_id = _requested_worker_id()
+    identity_error = _validate_requested_worker_id(
+        worker
+    )
 
-    if requested_id is not None:
-        if requested_id != worker_id:
-            return jsonify(
-                error="worker_identity_mismatch"
-            ), 403
+    if identity_error:
+        return identity_error
 
     online_error = _require_online_worker(worker)
 
     if online_error:
         return online_error
 
-    # Lock the worker row while calculating and allocating capacity.
-    worker = (
-        Agent.query
-        .filter_by(
-            agent_id=worker_id,
-            status="ONLINE",
+    worker_id = worker.agent_id
+
+    try:
+        # Lock this worker while calculating and consuming capacity.
+        worker = (
+            Agent.query
+            .filter_by(
+                agent_id=worker_id,
+                status="ONLINE",
+            )
+            .with_for_update()
+            .first()
         )
-        .with_for_update()
-        .first()
-    )
 
-    if worker is None or not _worker_is_online(worker):
-        return jsonify(
-            error="worker_not_online"
-        ), 409
+        if worker is None or not _worker_is_online(worker):
+            db.session.rollback()
 
-    now = utcnow()
+            return jsonify(
+                error="worker_not_online"
+            ), 409
 
-    assigned_rows = (
-        TradingAccount.query
-        .filter_by(
-            agent_id=worker_id,
-            is_deleted=False,
-        )
-        .order_by(TradingAccount.id)
-        .all()
-    )
+        now = utcnow()
 
-    active_rows = [
-        account
-        for account in assigned_rows
-        if _is_supported_mt5_account(account)
-    ]
-
-    capacity = _get_worker_capacity(worker)
-
-    available = max(
-        0,
-        capacity - len(active_rows),
-    )
-
-    pending_accounts = []
-
-    if available > 0:
-
-        candidates = (
+        assigned_rows = (
             TradingAccount.query
-            .filter(
-                TradingAccount.agent_id.is_(None),
-                TradingAccount.is_deleted.is_(False),
-                TradingAccount.platform == SUPPORTED_PLATFORM,
+            .filter_by(
+                agent_id=worker_id,
+                is_deleted=False,
             )
             .order_by(TradingAccount.id)
-            .with_for_update(skip_locked=True)
-            .limit(
-                min(
-                    MAX_ASSIGNMENT_BATCH,
-                    available,
-                )
-            )
             .all()
         )
 
-        for account in candidates:
+        active_rows = [
+            account
+            for account in assigned_rows
+            if str(
+                account.platform or ""
+            ).strip().upper() == SUPPORTED_PLATFORM
+        ]
 
-            if _account_validation_error(account):
-                continue
+        capacity = _get_worker_capacity(worker)
 
-            credential_info = _credential_status(
-                account
+        available = max(
+            0,
+            capacity - len(active_rows),
+        )
+
+        pending_accounts = []
+
+        if available > 0:
+            candidates = (
+                TradingAccount.query
+                .filter(
+                    TradingAccount.agent_id.is_(None),
+                    TradingAccount.is_deleted.is_(False),
+                    TradingAccount.platform == SUPPORTED_PLATFORM,
+                )
+                .order_by(TradingAccount.id)
+                .with_for_update(skip_locked=True)
+                .limit(
+                    min(
+                        MAX_ASSIGNMENT_BATCH,
+                        available,
+                    )
+                )
+                .all()
             )
 
-            if not credential_info["credential_ready"]:
-                continue
+            for account in candidates:
+                if _account_validation_error(account):
+                    continue
 
-            account.agent_id = worker_id
-            pending_accounts.append(account)
+                credential_info = _credential_status(
+                    account
+                )
 
-        if pending_accounts:
-            db.session.flush()
+                if not credential_info["credential_ready"]:
+                    continue
 
-    try:
+                account.agent_id = worker_id
+                pending_accounts.append(account)
+
+            if pending_accounts:
+                db.session.flush()
+
         db.session.commit()
 
-    except Exception:
-        db.session.rollback()
+        active_rows.extend(pending_accounts)
 
-        current_app.logger.exception(
-            "Worker account assignment failed"
-        )
+        assigned_count = len(active_rows)
+
+        response_accounts = [
+            _account_public_data(
+                account,
+                capacity,
+                assigned_count,
+                now,
+            )
+            for account in active_rows
+        ]
 
         return jsonify(
-            error="account_assignment_failed"
-        ), 500
+            worker_id=worker_id,
+            accounts=response_accounts,
+            capacity=capacity,
+            assigned_count=assigned_count,
+            available_capacity=max(
+                0,
+                capacity - assigned_count,
+            ),
+        ), 200
 
-    active_rows.extend(pending_accounts)
-
-    assigned_count = len(active_rows)
-
-    response_accounts = [
-        _account_public_data(
-            account,
-            capacity,
-            assigned_count,
-            now,
+    except SQLAlchemyError:
+        return _database_error_response(
+            "account_assignment_failed"
         )
-        for account in active_rows
-    ]
-
-    return jsonify(
-        worker_id=worker_id,
-        accounts=response_accounts,
-        capacity=capacity,
-        assigned_count=assigned_count,
-        available_capacity=max(
-            0,
-            capacity - assigned_count,
-        ),
-    ), 200
 
 
 # ============================================================
@@ -897,92 +951,97 @@ def assigned_accounts():
 @bp.get("/accounts/<int:account_id>/credentials")
 def account_credentials(account_id):
     """
-    Deliver the broker password to the authenticated worker
-    only when the account is assigned to that worker.
+    Deliver broker credentials only to the authenticated,
+    online worker currently assigned to the account.
 
-    EA tokens are deliberately not included.
+    Licence expiry or licence-service failure must not prevent
+    management of already-open positions.
     """
 
     worker = request.execution_worker
-    worker_id = worker.agent_id
 
-    requested_id = _requested_worker_id()
+    identity_error = _validate_requested_worker_id(
+        worker
+    )
 
-    if requested_id is not None:
-        if requested_id != worker_id:
-            return jsonify(
-                error="worker_identity_mismatch"
-            ), 403
+    if identity_error:
+        return identity_error
 
     online_error = _require_online_worker(worker)
 
     if online_error:
         return online_error
 
-    account = TradingAccount.query.filter_by(
-        id=account_id,
-        agent_id=worker_id,
-        is_deleted=False,
-    ).first()
-
-    if account is None:
-        return jsonify(
-            error="account_not_assigned_to_worker"
-        ), 403
-
-    validation_error = _account_validation_error(
-        account
-    )
-
-    if validation_error:
-        return jsonify(
-            error=validation_error
-        ), 409
-
-    credential = _get_account_credential(
-        account_id
-    )
-
-    if credential is None:
-        return jsonify(
-            error="credential_missing_or_revoked"
-        ), 404
-
-    credential_type = str(
-        getattr(
-            credential,
-            "credential_type",
-            "PASSWORD",
-        ) or "PASSWORD"
-    ).strip().upper()
-
-    if credential_type != "PASSWORD":
-        return jsonify(
-            error="invalid_mt5_credential_type"
-        ), 409
-
-    if not credential.password_ciphertext:
-        return jsonify(
-            error="credential_ciphertext_missing"
-        ), 404
-
-    # Import only after worker authentication and assignment checks.
-    from ..security.credential_vault import open_credential
+    worker_id = worker.agent_id
 
     try:
+        account = TradingAccount.query.filter_by(
+            id=account_id,
+            agent_id=worker_id,
+            is_deleted=False,
+        ).first()
+
+        if account is None:
+            return jsonify(
+                error="account_not_assigned_to_worker"
+            ), 403
+
+        validation_error = _account_validation_error(
+            account
+        )
+
+        if validation_error:
+            return jsonify(
+                error=validation_error
+            ), 409
+
+        credential = _get_account_credential(
+            account_id
+        )
+
+        if credential is None:
+            return jsonify(
+                error="credential_missing_or_revoked"
+            ), 404
+
+        credential_type = str(
+            getattr(
+                credential,
+                "credential_type",
+                "PASSWORD",
+            ) or "PASSWORD"
+        ).strip().upper()
+
+        if credential_type != "PASSWORD":
+            return jsonify(
+                error="invalid_mt5_credential_type"
+            ), 409
+
+        if not credential.password_ciphertext:
+            return jsonify(
+                error="credential_ciphertext_missing"
+            ), 404
+
+        # Decrypt only after verifying worker identity,
+        # worker status, account assignment and credential status.
+        from ..security.credential_vault import open_credential
+
         password = open_credential(
             credential.password_ciphertext,
             SUPPORTED_PLATFORM,
             account.id,
         )
 
-        # A licence controls NEW entries, not the management of
-        # already-open positions. The worker must use this field
-        # to prevent new entries when authorization expires.
-        from ..licences.service import can_start_new_entries
+        if not isinstance(password, str) or not password:
+            return jsonify(
+                error="credential_decryption_failed"
+            ), 503
 
-        new_entries_authorized = bool(
-            can_start_new_entries(account.owner_id)
+        # A failed licence check disables new entries only.
+        # It does not prevent delivery of credentials needed
+        # to manage positions that already exist.
+        new_entries_authorized = _new_entries_authorized(
+            account.owner_id
         )
 
         mode = str(
@@ -998,21 +1057,33 @@ def account_credentials(account_id):
             "login": account.login,
             "server": account.server,
             "password": password,
+
             "credential_version": int(
                 credential.version or 0
             ),
+
             "desired_state": account.desired_state,
             "risk_settings": account.risk_settings or {},
 
-            # No hidden server switch: REAL accounts are supported
-            # when registered as REAL and explicitly started.
-            "live_trading_allowed": mode == "live",
+            "live_trading_allowed": _live_trading_allowed(
+                account
+            ),
 
-            # Licence status controls opening new positions only.
-            "new_entries_authorized": new_entries_authorized,
+            "new_entries_authorized": (
+                new_entries_authorized
+            ),
 
             "ea_token_required": False,
+
+            # This field is deliberately explicit:
+            # the worker must continue managing existing positions
+            # even when new_entries_authorized is false.
+            "manage_existing_positions": True,
         }
+
+        response = jsonify(response_data)
+
+        return _no_store(response), 200
 
     except Exception:
         db.session.rollback()
@@ -1026,10 +1097,6 @@ def account_credentials(account_id):
             error="credential_unavailable"
         ), 503
 
-    response = jsonify(response_data)
-
-    return _no_store(response), 200
-
 
 # ============================================================
 # WORKER STATUS
@@ -1038,6 +1105,13 @@ def account_credentials(account_id):
 @bp.get("/status")
 def worker_status():
     worker = request.execution_worker
+
+    identity_error = _validate_requested_worker_id(
+        worker
+    )
+
+    if identity_error:
+        return identity_error
 
     online = _worker_is_online(worker)
 
