@@ -3,43 +3,38 @@
 GOLD SCALPER AI
 File: services/cloud_execution/windows/guest_agent.py
 
-Windows guest supervisor for dedicated Exness MT4 / MT5 machines.
+Windows execution-worker control service.
 
 Responsibilities:
-- Validate account-specific configuration.
-- Start and monitor the correct MetaTrader terminal.
-- Install the correct compiled EA artifact.
-- Deliver validated commands through terminal Common Files.
-- Collect EA outbox messages.
-- Publish local health status.
+- Enroll this Windows PC with the Gold Scalper backend.
+- Authenticate using its individual worker identity and secret.
+- Send worker heartbeats.
+- Retrieve accounts assigned to this worker.
+- Detect account assignment and configuration changes.
+- Retrieve credentials only when the execution runtime is ready.
+- Never save customer broker passwords to disk or logs.
 
 IMPORTANT:
-This is a local Windows supervisor, not a complete cloud connector.
-
-Backend enrollment, authenticated command retrieval, secure credential
-delivery, broker login, EA chart attachment and command acknowledgement
-must be integrated and tested separately.
-
-Never put broker passwords in account.json or VM metadata.
+This version implements worker-to-backend communication.
+It does not place trades or claim to run the original strategy.
+Trading remains disabled until the isolated MT5 execution runtime
+and verified strategy implementation are integrated.
 """
 
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import os
 import platform
 import re
-import shutil
 import signal
-import subprocess
 import sys
+import threading
 import time
-import uuid
+from typing import Any
 
-from pathlib import Path
-from typing import Any, Optional
+import requests
 
 try:
     import psutil
@@ -51,372 +46,394 @@ except ImportError:
 # CONFIGURATION
 # ============================================================
 
-CONFIG_PATH = Path(os.getenv(
-    "GOLD_SCALPER_GUEST_CONFIG",
-    r"C:\ProgramData\GoldScalper\account.json",
-))
+BACKEND_URL = os.getenv(
+    "GOLD_SCALPER_BACKEND_URL",
+    "",
+).strip().rstrip("/")
 
-ROOT_DIRECTORY = Path(os.getenv(
-    "GOLD_SCALPER_ROOT",
-    r"C:\ProgramData\GoldScalper",
-))
+WORKER_ID = os.getenv(
+    "GOLD_SCALPER_WORKER_ID",
+    "",
+).strip()
 
-LOG_DIRECTORY = Path(os.getenv(
-    "GOLD_SCALPER_LOG_DIR",
-    str(ROOT_DIRECTORY / "logs"),
-))
+WORKER_SECRET = os.getenv(
+    "GOLD_SCALPER_WORKER_SECRET",
+    "",
+).strip()
+
+ENROLLMENT_SECRET = os.getenv(
+    "GOLD_SCALPER_ENROLLMENT_SECRET",
+    "",
+).strip()
+
+WORKER_CAPACITY = int(
+    os.getenv("GOLD_SCALPER_WORKER_CAPACITY", "5")
+)
 
 POLL_SECONDS = max(
-    1.0,
-    float(os.getenv("GUEST_POLL_SECONDS", "2")),
+    5,
+    int(os.getenv("GOLD_SCALPER_POLL_SECONDS", "15")),
 )
 
-HEALTH_INTERVAL = max(
-    5.0,
-    float(os.getenv("GUEST_HEALTH_INTERVAL", "15")),
-)
+REQUEST_TIMEOUT = 20
 
-RESTART_DELAY = max(
-    5.0,
-    float(os.getenv("GUEST_RESTART_DELAY", "10")),
-)
+AGENT_VERSION = "2.0.0"
 
-MAX_JSON_BYTES = 256_000
-AGENT_VERSION = "1.2.0"
+# Trading is intentionally disabled in this stage.
+EXECUTION_RUNTIME_READY = False
 
-# Emergency-stop commands are intentionally unsupported.
-# RISK_RESET remains a separate risk-lock reset command.
-ALLOWED_COMMANDS = {
-    "START",
-    "STOP",
-    "CLOSE_ALL",
-    "RISK_RESET",
-    "SETTINGS",
-}
-
-LOG_DIRECTORY.mkdir(
-    parents=True,
-    exist_ok=True,
-)
-
-
-# ============================================================
-# LOGGING
-# ============================================================
+MAX_RESPONSE_BYTES = 2_000_000
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
     format=(
         "%(asctime)s %(levelname)s "
-        "[GoldScalperGuest] %(message)s"
+        "[GoldScalperWorker] %(message)s"
     ),
-    handlers=[
-        logging.StreamHandler(sys.stdout),
-        logging.FileHandler(
-            LOG_DIRECTORY / "guest-agent.log",
-            encoding="utf-8",
-        ),
-    ],
+    handlers=[logging.StreamHandler(sys.stdout)],
 )
 
-logger = logging.getLogger("gold_scalper.guest")
+logger = logging.getLogger("gold_scalper.worker")
 
 
 # ============================================================
 # EXCEPTIONS
 # ============================================================
 
-class GuestAgentError(Exception):
+class WorkerError(Exception):
     pass
 
 
-class ConfigurationError(GuestAgentError):
+class ConfigurationError(WorkerError):
     pass
 
 
-class TerminalError(GuestAgentError):
+class BackendError(WorkerError):
     pass
 
 
-class CommandError(GuestAgentError):
+class AuthenticationError(BackendError):
     pass
 
 
 # ============================================================
-# JSON HELPERS
+# VALIDATION
 # ============================================================
 
-def read_json(
-    path: Path,
-    maximum_bytes: int = MAX_JSON_BYTES,
-) -> dict:
+def validate_configuration() -> None:
+    if not BACKEND_URL:
+        raise ConfigurationError(
+            "GOLD_SCALPER_BACKEND_URL is required"
+        )
 
-    if not path.is_file():
-        raise FileNotFoundError(str(path))
-
-    if path.stat().st_size > maximum_bytes:
-        raise ValueError("JSON file exceeds size limit")
-
-    with path.open("r", encoding="utf-8") as file:
-        result = json.load(file)
-
-    if not isinstance(result, dict):
-        raise ValueError("JSON root must be an object")
-
-    return result
-
-
-def atomic_write_json(
-    path: Path,
-    data: dict,
-) -> None:
-
-    path.parent.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
-    temporary = path.with_name(
-        path.name + "." + uuid.uuid4().hex + ".tmp"
-    )
-
-    encoded = json.dumps(
-        data,
-        ensure_ascii=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    )
-
-    try:
-        with temporary.open("x", encoding="utf-8") as file:
-            file.write(encoded)
-            file.flush()
-            os.fsync(file.fileno())
-
-        os.replace(temporary, path)
-
-    finally:
-        try:
-            temporary.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-
-def safe_identifier(
-    value: Any,
-    field: str,
-) -> str:
-
-    value = str(value or "").strip()
+    if not BACKEND_URL.startswith("https://"):
+        raise ConfigurationError(
+            "Backend URL must use HTTPS"
+        )
 
     if not re.fullmatch(
-        r"[A-Za-z0-9_-]{1,100}",
-        value,
+        r"[A-Za-z0-9._-]{1,80}",
+        WORKER_ID,
     ):
         raise ConfigurationError(
-            f"{field} is missing or invalid"
+            "Invalid GOLD_SCALPER_WORKER_ID"
         )
 
-    return value
+    if WORKER_CAPACITY < 1 or WORKER_CAPACITY > 100:
+        raise ConfigurationError(
+            "Worker capacity must be between 1 and 100"
+        )
 
 
 # ============================================================
-# ACCOUNT CONFIGURATION
+# BACKEND CLIENT
 # ============================================================
 
-class GuestConfig:
+class BackendClient:
 
-    def __init__(self, data: dict):
+    def __init__(self):
+        self.session = requests.Session()
 
-        self.account_id = safe_identifier(
-            data.get("account_id"),
+        self.session.headers.update({
+            "User-Agent": (
+                f"GoldScalperWorker/{AGENT_VERSION}"
+            ),
+            "Accept": "application/json",
+        })
+
+        self.worker_secret = WORKER_SECRET
+
+    def _url(self, path: str) -> str:
+        return BACKEND_URL + path
+
+    def _check_response(self, response):
+        if len(response.content) > MAX_RESPONSE_BYTES:
+            raise BackendError(
+                "Backend response exceeded size limit"
+            )
+
+        if response.status_code == 401:
+            raise AuthenticationError(
+                "Worker authentication failed"
+            )
+
+        if response.status_code >= 400:
+            try:
+                body = response.json()
+                error = body.get("error", "backend_error")
+            except Exception:
+                error = "backend_error"
+
+            raise BackendError(
+                f"Backend returned HTTP "
+                f"{response.status_code}: {error}"
+            )
+
+        try:
+            result = response.json()
+        except ValueError as exc:
+            raise BackendError(
+                "Backend returned invalid JSON"
+            ) from exc
+
+        if not isinstance(result, dict):
+            raise BackendError(
+                "Backend response must be a JSON object"
+            )
+
+        return result
+
+    def _authenticated_headers(self) -> dict:
+        if not self.worker_secret:
+            raise AuthenticationError(
+                "Worker secret is not configured"
+            )
+
+        return {
+            "X-Worker-ID": WORKER_ID,
+            "X-Worker-Secret": self.worker_secret,
+        }
+
+    def enroll(self) -> None:
+        """
+        Register this worker once.
+
+        The backend returns the worker secret only once.
+        The secret is displayed once for secure installation.
+        """
+
+        if not ENROLLMENT_SECRET:
+            raise ConfigurationError(
+                "Worker is not enrolled. "
+                "Set GOLD_SCALPER_ENROLLMENT_SECRET "
+                "for initial enrollment."
+            )
+
+        response = self.session.post(
+            self._url("/api/agent/register"),
+            json={
+                "worker_id": WORKER_ID,
+                "hostname": platform.node(),
+                "capacity": WORKER_CAPACITY,
+                "agent_version": AGENT_VERSION,
+            },
+            headers={
+                "X-Worker-Enrollment-Secret": (
+                    ENROLLMENT_SECRET
+                ),
+            },
+            timeout=REQUEST_TIMEOUT,
+        )
+
+        result = self._check_response(response)
+
+        secret = result.get("worker_secret")
+
+        if not isinstance(secret, str) or len(secret) < 30:
+            raise BackendError(
+                "Backend did not return a valid worker secret"
+            )
+
+        logger.critical(
+            "WORKER ENROLMENT SUCCESSFUL. "
+            "Copy the worker secret below into "
+            "GOLD_SCALPER_WORKER_SECRET. "
+            "It will not be displayed again."
+        )
+
+        print()
+        print("=" * 65)
+        print("GOLD SCALPER WORKER SECRET - SAVE SECURELY")
+        print(secret)
+        print("=" * 65)
+        print()
+
+        raise ConfigurationError(
+            "Enrollment complete. Set "
+            "GOLD_SCALPER_WORKER_SECRET and restart."
+        )
+
+    def heartbeat(self) -> dict:
+        metrics = collect_metrics()
+
+        response = self.session.post(
+            self._url("/api/agent/heartbeat"),
+            json={
+                "worker_id": WORKER_ID,
+                "hostname": platform.node(),
+                "metrics": metrics,
+            },
+            headers=self._authenticated_headers(),
+            timeout=REQUEST_TIMEOUT,
+        )
+
+        return self._check_response(response)
+
+    def assigned_accounts(self) -> list[dict]:
+        response = self.session.get(
+            self._url("/api/agent/accounts"),
+            params={
+                "worker_id": WORKER_ID,
+            },
+            headers=self._authenticated_headers(),
+            timeout=REQUEST_TIMEOUT,
+        )
+
+        result = self._check_response(response)
+
+        accounts = result.get("accounts")
+
+        if not isinstance(accounts, list):
+            raise BackendError(
+                "Invalid assigned accounts response"
+            )
+
+        return [
+            item for item in accounts
+            if isinstance(item, dict)
+        ]
+
+    def account_credentials(
+        self,
+        account_id: int,
+    ) -> dict:
+        """
+        Retrieve credentials for an assigned account.
+
+        Never log the returned object.
+        Never write the password to a local file.
+        """
+
+        if isinstance(account_id, bool) or not isinstance(
+            account_id, int
+        ):
+            raise ValueError("Invalid account ID")
+
+        response = self.session.get(
+            self._url(
+                f"/api/agent/accounts/{account_id}/credentials"
+            ),
+            params={
+                "worker_id": WORKER_ID,
+            },
+            headers=self._authenticated_headers(),
+            timeout=REQUEST_TIMEOUT,
+        )
+
+        result = self._check_response(response)
+
+        required = (
             "account_id",
+            "platform",
+            "login",
+            "server",
+            "password",
         )
 
-        self.platform = str(
-            data.get("platform", "")
-        ).strip().upper()
-
-        if self.platform not in {"MT4", "MT5"}:
-            raise ConfigurationError(
-                "Platform must be MT4 or MT5"
-            )
-
-        terminal_value = data.get("terminal_exe")
-
-        if not isinstance(terminal_value, str):
-            raise ConfigurationError(
-                "terminal_exe must be configured"
-            )
-
-        self.terminal_exe = Path(
-            terminal_value
-        ).expanduser().resolve()
-
-        if not self.terminal_exe.is_file():
-            raise ConfigurationError(
-                "MetaTrader executable does not exist"
-            )
-
-        executable_name = (
-            self.terminal_exe.name.lower()
-        )
-
-        if self.platform == "MT4":
-            valid_names = {"terminal.exe"}
-        else:
-            valid_names = {
-                "terminal64.exe",
-                "terminal.exe",
-            }
-
-        if executable_name not in valid_names:
-            raise ConfigurationError(
-                f"Incorrect executable for {self.platform}"
-            )
-
-        self.terminal_directory = (
-            self.terminal_exe.parent
-        )
-
-        self.portable_mode = bool(
-            data.get("portable_mode", True)
-        )
-
-        common_files_value = data.get(
-            "common_files_dir"
-        )
-
-        if not isinstance(common_files_value, str):
-            raise ConfigurationError(
-                "common_files_dir must be configured"
-            )
-
-        self.common_files_root = Path(
-            common_files_value
-        ).expanduser().resolve()
-
-        self.ea_source = None
-
-        ea_source = data.get("ea_source")
-
-        if ea_source:
-            if not isinstance(ea_source, str):
-                raise ConfigurationError(
-                    "ea_source must be a file path"
+        for key in required:
+            if result.get(key) in (None, ""):
+                raise BackendError(
+                    f"Credential response missing {key}"
                 )
 
-            self.ea_source = Path(
-                ea_source
-            ).expanduser().resolve()
-
-        self.ea_name = str(
-            data.get(
-                "ea_name",
-                "GoldScalperEA",
-            )
-        ).strip()
-
-        if not re.fullmatch(
-            r"[A-Za-z0-9_-]{1,80}",
-            self.ea_name,
-        ):
-            raise ConfigurationError(
-                "Invalid EA name"
+        if result["account_id"] != account_id:
+            raise BackendError(
+                "Credential account identity mismatch"
             )
 
-        self.account_directory = (
-            ROOT_DIRECTORY / self.account_id
-        ).resolve()
-
-        self.command_inbox = (
-            self.account_directory / "inbox"
-        )
-
-        self.command_archive = (
-            self.account_directory / "processed"
-        )
-
-        self.outbox = (
-            self.account_directory / "outbox"
-        )
-
-        self.status_file = (
-            self.account_directory / "status.json"
-        )
-
-        self.terminal_account_directory = (
-            self.common_files_root
-            / "GoldScalperAI"
-            / self.account_id
-        )
-
-        self.terminal_command_directory = (
-            self.terminal_account_directory / "commands"
-        )
-
-        self.terminal_outbox_directory = (
-            self.terminal_account_directory / "outbox"
-        )
-
-        for directory in (
-            self.account_directory,
-            self.command_inbox,
-            self.command_archive,
-            self.outbox,
-            self.terminal_command_directory,
-            self.terminal_outbox_directory,
-        ):
-            directory.mkdir(
-                parents=True,
-                exist_ok=True,
+        if str(result["platform"]).upper() != "MT5":
+            raise BackendError(
+                "Only MT5 credentials are supported"
             )
+
+        return result
+
+    def close(self):
+        self.session.close()
 
 
 # ============================================================
-# TERMINAL SUPERVISOR
+# SYSTEM METRICS
 # ============================================================
 
-class TerminalSupervisor:
+def collect_metrics() -> dict:
+    metrics = {
+        "cpu_count": os.cpu_count() or 1,
+        "process_count": 0,
+        "mt5_terminal_processes": 0,
+        "active_account_count": 0,
+        "connected_account_count": 0,
+    }
 
-    def __init__(
-        self,
-        config: GuestConfig,
-    ):
+    if psutil is None:
+        return metrics
 
-        self.config = config
-        self.process: Optional[subprocess.Popen] = None
+    try:
+        metrics["cpu_percent"] = float(
+            psutil.cpu_percent(interval=None)
+        )
 
-        self.last_start_attempt = 0.0
-        self.restart_count = 0
+        memory = psutil.virtual_memory()
 
-    def is_running(self) -> bool:
+        metrics["memory_total_bytes"] = int(
+            memory.total
+        )
 
-        if psutil is None:
-            return (
-                self.process is not None
-                and self.process.poll() is None
-            )
+        metrics["memory_available_bytes"] = int(
+            memory.available
+        )
 
-        expected_path = str(
-            self.config.terminal_exe
-        ).lower()
+        metrics["memory_percent"] = float(
+            memory.percent
+        )
+
+        metrics["process_count"] = len(
+            psutil.pids()
+        )
+
+        disk = psutil.disk_usage(
+            os.environ.get("SystemDrive", "C:") + "\\"
+        )
+
+        metrics["disk_free_bytes"] = int(
+            disk.free
+        )
+
+        terminal_count = 0
 
         for process in psutil.process_iter(
-            ["name", "exe"]
+            ["name"]
         ):
             try:
-                executable = process.info.get("exe")
+                name = (
+                    process.info.get("name") or ""
+                ).lower()
 
-                if executable and (
-                    os.path.normcase(
-                        str(executable)
-                    )
-                    == os.path.normcase(
-                        expected_path
-                    )
-                ):
-                    return True
+                if name in {
+                    "terminal.exe",
+                    "terminal64.exe",
+                }:
+                    terminal_count += 1
 
             except (
                 psutil.NoSuchProcess,
@@ -424,591 +441,228 @@ class TerminalSupervisor:
             ):
                 continue
 
-        return False
+        metrics["mt5_terminal_processes"] = (
+            terminal_count
+        )
 
-    def start(self) -> bool:
+    except Exception:
+        logger.warning(
+            "Some system metrics could not be collected"
+        )
 
-        if self.is_running():
-            return True
+    return metrics
 
+
+# ============================================================
+# ACCOUNT ASSIGNMENT TRACKER
+# ============================================================
+
+class AccountAssignmentTracker:
+
+    def __init__(self):
+        self.accounts: dict[int, dict] = {}
+
+    def update(
+        self,
+        accounts: list[dict],
+    ) -> None:
+
+        new_accounts = {}
+
+        for account in accounts:
+            account_id = account.get("id")
+
+            if isinstance(account_id, bool) or not isinstance(
+                account_id, int
+            ):
+                continue
+
+            platform_name = str(
+                account.get("platform", "")
+            ).upper()
+
+            if platform_name != "MT5":
+                logger.error(
+                    "Ignoring unsupported platform "
+                    "for account %s",
+                    account_id,
+                )
+                continue
+
+            if account.get("is_deleted"):
+                continue
+
+            new_accounts[account_id] = account
+
+        previous_ids = set(self.accounts)
+        current_ids = set(new_accounts)
+
+        for account_id in sorted(
+            current_ids - previous_ids
+        ):
+            account = new_accounts[account_id]
+
+            logger.info(
+                "Account assigned: ID=%s, mode=%s, "
+                "broker=%s",
+                account_id,
+                account.get("mode"),
+                account.get("broker"),
+            )
+
+        for account_id in sorted(
+            previous_ids - current_ids
+        ):
+            logger.warning(
+                "Account assignment removed: ID=%s",
+                account_id,
+            )
+
+        self.accounts = new_accounts
+
+    def snapshot(self) -> list[dict]:
+        return list(self.accounts.values())
+
+
+# ============================================================
+# WORKER SERVICE
+# ============================================================
+
+class GoldScalperWorker:
+
+    def __init__(self):
+        self.backend = BackendClient()
+
+        self.assignments = (
+            AccountAssignmentTracker()
+        )
+
+        self.running = threading.Event()
+        self.running.set()
+
+        self.last_heartbeat = 0.0
+        self.last_assignment_poll = 0.0
+
+        self.heartbeat_interval = 20
+        self.assignment_interval = 15
+
+    def startup(self):
+        logger.info(
+            "Starting Gold Scalper worker %s",
+            WORKER_ID,
+        )
+
+        logger.info(
+            "Machine: %s",
+            platform.node(),
+        )
+
+        logger.info(
+            "Execution runtime ready: %s",
+            EXECUTION_RUNTIME_READY,
+        )
+
+        self.backend.heartbeat()
+
+        logger.info(
+            "Backend authentication successful"
+        )
+
+    def heartbeat_cycle(self):
         now = time.monotonic()
 
         if (
-            now - self.last_start_attempt
-            < RESTART_DELAY
+            now - self.last_heartbeat
+            < self.heartbeat_interval
         ):
-            return False
+            return
 
-        self.last_start_attempt = now
+        self.backend.heartbeat()
 
-        arguments = [
-            str(self.config.terminal_exe)
-        ]
-
-        if self.config.portable_mode:
-            arguments.append("/portable")
+        self.last_heartbeat = now
 
         logger.info(
-            "Starting %s terminal for account %s",
-            self.config.platform,
-            self.config.account_id,
+            "Worker heartbeat accepted"
         )
 
-        try:
-            self.process = subprocess.Popen(
-                arguments,
-                cwd=str(
-                    self.config.terminal_directory
-                ),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                close_fds=True,
-                creationflags=(
-                    subprocess.CREATE_NEW_PROCESS_GROUP
-                    if os.name == "nt"
-                    else 0
-                ),
-            )
+    def assignment_cycle(self):
+        now = time.monotonic()
 
-            self.restart_count += 1
-
-            return True
-
-        except OSError:
-            logger.exception(
-                "Could not start MetaTrader"
-            )
-
-            return False
-
-    def health(self) -> dict:
-
-        return {
-            "platform": self.config.platform,
-            "terminal_running": self.is_running(),
-            "terminal_executable": (
-                self.config.terminal_exe.name
-            ),
-            "restart_count": self.restart_count,
-        }
-
-    def stop(self) -> None:
-
-        # Do not terminate MetaTrader when the guest agent exits.
-        # Existing positions must remain under terminal management.
-
-        logger.info(
-            "Terminal supervisor stopped"
-        )
-
-
-# ============================================================
-# EA INSTALLER
-# ============================================================
-
-class EAInstaller:
-
-    def __init__(
-        self,
-        config: GuestConfig,
-    ):
-        self.config = config
-
-    def install(self) -> dict:
-
-        source = self.config.ea_source
-
-        if source is None:
-            return {
-                "installed": False,
-                "reason": "EA source not configured",
-            }
-
-        if not source.is_file():
-            raise TerminalError(
-                "Compiled EA file was not found"
-            )
-
-        if self.config.platform == "MT4":
-
-            required_extension = ".ex4"
-
-            experts_directory = (
-                self.config.terminal_directory
-                / "MQL4"
-                / "Experts"
-            )
-
-        else:
-
-            required_extension = ".ex5"
-
-            experts_directory = (
-                self.config.terminal_directory
-                / "MQL5"
-                / "Experts"
-            )
-
-        if source.suffix.lower() != required_extension:
-            raise TerminalError(
-                f"{self.config.platform} requires "
-                f"a compiled {required_extension} EA"
-            )
-
-        experts_directory.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
-
-        destination = (
-            experts_directory
-            / f"{self.config.ea_name}{required_extension}"
-        )
-
-        if source.resolve() != destination.resolve():
-            shutil.copy2(
-                source,
-                destination,
-            )
-
-        logger.info(
-            "Compiled EA copied into %s Experts directory",
-            self.config.platform,
-        )
-
-        return {
-            "installed": True,
-            "filename": destination.name,
-            "platform": self.config.platform,
-            "attached_to_chart": False,
-        }
-
-
-# ============================================================
-# COMMAND ROUTER
-# ============================================================
-
-class CommandRouter:
-
-    def __init__(
-        self,
-        config: GuestConfig,
-    ):
-
-        self.config = config
-
-    def validate(
-        self,
-        data: dict,
-    ) -> dict:
-
-        command_id = safe_identifier(
-            data.get("command_id"),
-            "command_id",
-        )
-
-        account_id = str(
-            data.get("account_id", "")
-        )
-
-        platform_name = str(
-            data.get("platform", "")
-        ).upper()
-
-        command_name = data.get("command")
-
-        payload = data.get("payload", {})
-
-        if account_id != self.config.account_id:
-            raise CommandError(
-                "Command account mismatch"
-            )
-
-        if platform_name != self.config.platform:
-            raise CommandError(
-                "Command platform mismatch"
-            )
-
-        if not isinstance(command_name, str):
-            raise CommandError(
-                "Invalid command name"
-            )
-
-        command_name = command_name.upper()
-
-        if command_name not in ALLOWED_COMMANDS:
-            raise CommandError(
-                "Unsupported command"
-            )
-
-        if not isinstance(payload, dict):
-            raise CommandError(
-                "Payload must be a JSON object"
-            )
-
-        encoded_payload = json.dumps(
-            payload,
-            allow_nan=False,
-        )
-
-        if len(encoded_payload) > 100_000:
-            raise CommandError(
-                "Command payload is too large"
-            )
-
-        return {
-            "command_id": command_id,
-            "account_id": self.config.account_id,
-            "platform": self.config.platform,
-            "command": command_name,
-            "payload": payload,
-            "received_at": time.time(),
-        }
-
-    def deliver(
-        self,
-        command: dict,
-    ) -> Path:
-
-        filename = (
-            f"command_{command['command_id']}.json"
-        )
-
-        destination = (
-            self.config.terminal_command_directory
-            / filename
-        )
-
-        if destination.exists():
-            raise CommandError(
-                "Duplicate command delivery"
-            )
-
-        atomic_write_json(
-            destination,
-            command,
-        )
-
-        return destination
-
-    def write_event(
-        self,
-        event_type: str,
-        payload: dict,
-    ) -> None:
-
-        event_id = str(uuid.uuid4())
-
-        event = {
-            "event_id": event_id,
-            "event_type": event_type,
-            "event_key": event_id,
-            "account_id": self.config.account_id,
-            "platform": self.config.platform,
-            "payload": payload,
-            "created_at": time.time(),
-        }
-
-        atomic_write_json(
-            self.config.outbox
-            / f"event_{event_id}.json",
-            event,
-        )
-
-    def process_inbox(self) -> int:
-
-        processed = 0
-
-        for path in sorted(
-            self.config.command_inbox.glob("*.json")
+        if (
+            now - self.last_assignment_poll
+            < self.assignment_interval
         ):
+            return
 
-            try:
-                raw_command = read_json(path)
+        accounts = self.backend.assigned_accounts()
 
-                command = self.validate(
-                    raw_command
-                )
+        self.assignments.update(accounts)
 
-                destination = self.deliver(
-                    command
-                )
-
-                archive_path = (
-                    self.config.command_archive
-                    / (
-                        path.stem
-                        + "_"
-                        + uuid.uuid4().hex
-                        + ".json"
-                    )
-                )
-
-                os.replace(
-                    path,
-                    archive_path,
-                )
-
-                self.write_event(
-                    "command_delivered_to_terminal",
-                    {
-                        "command_id": command["command_id"],
-                        "command": command["command"],
-                        "filename": destination.name,
-                    },
-                )
-
-                processed += 1
-
-            except Exception as exc:
-
-                logger.error(
-                    "Command rejected (%s)",
-                    type(exc).__name__,
-                )
-
-                self.write_event(
-                    "command_delivery_error",
-                    {
-                        "filename": path.name,
-                        "error": type(exc).__name__,
-                    },
-                )
-
-                rejected_path = (
-                    self.config.command_archive
-                    / (
-                        path.stem
-                        + "_rejected_"
-                        + uuid.uuid4().hex
-                        + ".json"
-                    )
-                )
-
-                try:
-                    os.replace(
-                        path,
-                        rejected_path,
-                    )
-                except OSError:
-                    logger.exception(
-                        "Could not archive rejected command"
-                    )
-
-        return processed
-
-
-# ============================================================
-# EA OUTBOX COLLECTOR
-# ============================================================
-
-class EAOutboxCollector:
-
-    def __init__(
-        self,
-        config: GuestConfig,
-    ):
-        self.config = config
-
-    def collect(self) -> int:
-
-        count = 0
-
-        for path in sorted(
-            self.config.terminal_outbox_directory.glob("*.json")
-        ):
-
-            try:
-                event = read_json(
-                    path,
-                    MAX_JSON_BYTES,
-                )
-
-                event_type = event.get("event_type")
-                payload = event.get("payload")
-
-                if not isinstance(event_type, str):
-                    raise ValueError(
-                        "Invalid event type"
-                    )
-
-                if not isinstance(payload, dict):
-                    raise ValueError(
-                        "Invalid event payload"
-                    )
-
-                event_id = safe_identifier(
-                    event.get("event_id", uuid.uuid4().hex),
-                    "event_id",
-                )
-
-                destination = (
-                    self.config.outbox
-                    / f"ea_{event_id}.json"
-                )
-
-                if destination.exists():
-                    path.unlink(missing_ok=True)
-                    continue
-
-                atomic_write_json(
-                    destination,
-                    {
-                        "event_id": event_id,
-                        "event_type": event_type,
-                        "event_key": event.get(
-                            "event_key",
-                            event_id,
-                        ),
-                        "account_id": self.config.account_id,
-                        "platform": self.config.platform,
-                        "payload": payload,
-                        "created_at": event.get(
-                            "created_at",
-                            time.time(),
-                        ),
-                    },
-                )
-
-                path.unlink(missing_ok=True)
-
-                count += 1
-
-            except Exception as exc:
-                logger.error(
-                    "EA outbox collection failed (%s)",
-                    type(exc).__name__,
-                )
-
-        return count
-
-
-# ============================================================
-# MAIN GUEST AGENT
-# ============================================================
-
-class GoldScalperGuestAgent:
-
-    def __init__(
-        self,
-        config: GuestConfig,
-    ):
-
-        self.config = config
-
-        self.terminal = TerminalSupervisor(
-            config
-        )
-
-        self.installer = EAInstaller(
-            config
-        )
-
-        self.commands = CommandRouter(
-            config
-        )
-
-        self.outbox = EAOutboxCollector(
-            config
-        )
-
-        self.running = True
-        self.last_health = 0.0
-
-        self.installation_status = {
-            "installed": False,
-            "reason": "Not checked",
-        }
-
-    def write_status(self) -> None:
-
-        status = {
-            "agent_version": AGENT_VERSION,
-            "account_id": self.config.account_id,
-            "platform": self.config.platform,
-            "machine": platform.node(),
-            "operating_system": platform.platform(),
-            "terminal": self.terminal.health(),
-            "ea_installation": self.installation_status,
-            "backend_connected": False,
-            "timestamp": time.time(),
-        }
-
-        atomic_write_json(
-            self.config.status_file,
-            status,
-        )
-
-    def startup(self) -> None:
+        self.last_assignment_poll = now
 
         logger.info(
-            "Starting guest supervisor for account %s (%s)",
-            self.config.account_id,
-            self.config.platform,
+            "Assigned MT5 accounts: %s",
+            len(self.assignments.snapshot()),
         )
 
-        self.installation_status = (
-            self.installer.install()
-        )
+        # Important:
+        # Account credentials are NOT retrieved here.
+        # They will be retrieved by the isolated MT5
+        # account runtime after that runtime is integrated.
+        #
+        # This prevents customer passwords being fetched
+        # into a worker that cannot yet use them safely.
 
-        self.terminal.start()
-
-        self.write_status()
-
-    def run(self) -> None:
-
+    def run(self):
         self.startup()
 
-        while self.running:
-
+        while self.running.is_set():
             try:
+                self.heartbeat_cycle()
+                self.assignment_cycle()
 
-                if not self.terminal.is_running():
-                    logger.warning(
-                        "MetaTrader is not running"
-                    )
+            except AuthenticationError:
+                logger.critical(
+                    "Worker authentication failed. "
+                    "Check the worker ID and secret."
+                )
+                self.running.clear()
 
-                    self.terminal.start()
+            except BackendError as exc:
+                logger.error(
+                    "Backend communication error: %s",
+                    str(exc),
+                )
 
-                self.commands.process_inbox()
-
-                self.outbox.collect()
-
-                now = time.monotonic()
-
-                if (
-                    now - self.last_health
-                    >= HEALTH_INTERVAL
-                ):
-                    self.write_status()
-                    self.last_health = now
+            except requests.RequestException:
+                logger.exception(
+                    "Network connection to backend failed"
+                )
 
             except Exception:
                 logger.exception(
-                    "Guest agent cycle failed"
+                    "Unexpected worker cycle failure"
                 )
 
-            time.sleep(POLL_SECONDS)
+            self.running.wait(POLL_SECONDS)
 
         self.shutdown()
 
-    def stop(self, *_args) -> None:
-
+    def stop(self, *_args):
         logger.info(
-            "Guest agent shutdown requested"
+            "Worker shutdown requested"
+        )
+        self.running.clear()
+
+    def shutdown(self):
+        logger.info(
+            "Stopping worker service"
         )
 
-        self.running = False
-
-    def shutdown(self) -> None:
-
-        self.terminal.stop()
-
-        self.write_status()
+        self.backend.close()
 
         logger.info(
-            "Guest agent stopped"
+            "Worker service stopped"
         )
 
 
@@ -1019,67 +673,50 @@ class GoldScalperGuestAgent:
 def main() -> int:
 
     if os.name != "nt":
-        logger.critical(
-            "This agent must run on Windows"
+        print(
+            "This worker must run on Windows.",
+            file=sys.stderr,
         )
         return 2
 
     if psutil is None:
-        logger.critical(
-            "Install the psutil dependency"
+        print(
+            "Install psutil before starting the worker.",
+            file=sys.stderr,
         )
         return 2
 
     try:
+        validate_configuration()
 
-        data = read_json(
-            CONFIG_PATH,
-            64_000,
-        )
-
-        config = GuestConfig(data)
-
-        agent = GoldScalperGuestAgent(
-            config
-        )
+        worker = GoldScalperWorker()
 
         signal.signal(
             signal.SIGINT,
-            agent.stop,
+            worker.stop,
         )
 
         if hasattr(signal, "SIGTERM"):
             signal.signal(
                 signal.SIGTERM,
-                agent.stop,
+                worker.stop,
             )
 
-        agent.run()
+        worker.run()
 
         return 0
 
-    except (
-        ConfigurationError,
-        TerminalError,
-        OSError,
-        ValueError,
-    ) as exc:
-
-        logger.critical(
-            "Guest agent startup failed: %s",
+    except ConfigurationError as exc:
+        logger.error(
+            "Worker configuration: %s",
             str(exc),
         )
-
         return 1
-
-    except KeyboardInterrupt:
-        return 0
 
     except Exception:
         logger.exception(
-            "Unexpected guest agent failure"
+            "Worker startup failed"
         )
-
         return 1
 
 
