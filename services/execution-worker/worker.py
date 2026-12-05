@@ -1,100 +1,158 @@
 
+"""
+GOLD SCALPER AI
+File: services/execution-worker/worker.py
+
+DISTRIBUTED WINDOWS EXECUTION WORKER
+
+Architecture:
+
+    Render API
+       |
+       +---- Windows Computer 1 / Worker A
+       |          |
+       |          +---- Assigned MT5 accounts
+       |
+       +---- Windows Computer 2 / Worker B
+       |          |
+       |          +---- Assigned MT5 accounts
+       |
+       +---- Windows Computer 3 / Worker C
+                  |
+                  +---- Assigned MT5 accounts
+
+Responsibilities:
+    - Register this computer with Render.
+    - Authenticate using its individual worker secret.
+    - Send regular heartbeats.
+    - Report hardware and process metrics.
+    - Calculate a conservative recommended capacity.
+    - Retrieve accounts assigned to this worker.
+    - Detect account assignment changes.
+    - Operate independently on multiple computers.
+    - Recover automatically from temporary network failures.
+
+IMPORTANT:
+    This file is the distributed worker control plane.
+
+    It does NOT yet:
+    - Retrieve broker passwords.
+    - Log into MT5.
+    - Install or attach the Gold Scalper EA.
+    - Execute trading commands.
+    - Move accounts between workers.
+    - Close or modify customer positions.
+
+    Those functions belong to the isolated MT5 runtime
+    and the central account-recovery system.
+
+Dependencies:
+    pip install requests psutil
+
+Required environment:
+    GOLD_SCALPER_API_URL
+    AGENT_SHARED_SECRET       (enrollment only)
+    GOLD_SCALPER_WORKER_SECRET (normal operation)
+
+Optional environment:
+    GOLD_SCALPER_WORKER_ID
+    GOLD_SCALPER_MAX_CAPACITY
+    GOLD_SCALPER_HEARTBEAT_SECONDS
+    GOLD_SCALPER_POLL_SECONDS
+    GOLD_SCALPER_REQUEST_TIMEOUT
+    GOLD_SCALPER_VERIFY_TLS
+"""
+
 from __future__ import annotations
 
 import argparse
 import hashlib
-import json
 import logging
 import os
+import platform
 import re
+import signal
+import socket
 import sys
+import threading
 import time
+import uuid
 
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from google.api_core.exceptions import (
-    Conflict,
-    GoogleAPICallError,
-    NotFound,
-)
-from google.cloud import compute_v1
+import psutil
+import requests
 
 
 # ============================================================
 # CONFIGURATION
 # ============================================================
 
-PROJECT_ID = os.getenv("GOOGLE_CLOUD_PROJECT", "").strip()
-DEFAULT_ZONE = os.getenv(
-    "GOOGLE_CLOUD_ZONE",
-    "europe-west1-b",
-).strip()
+API_URL = os.getenv(
+    "GOLD_SCALPER_API_URL",
+    "",
+).strip().rstrip("/")
 
-MACHINE_TYPE = os.getenv(
-    "GCP_WINDOWS_MACHINE_TYPE",
-    "e2-standard-4",
-).strip()
-
-BOOT_DISK_GB = int(
-    os.getenv("GCP_WINDOWS_BOOT_DISK_GB", "100")
-)
-
-WINDOWS_IMAGE_PROJECT = os.getenv(
-    "GCP_WINDOWS_IMAGE_PROJECT",
-    "windows-cloud",
-).strip()
-
-WINDOWS_IMAGE_FAMILY = os.getenv(
-    "GCP_WINDOWS_IMAGE_FAMILY",
-    "windows-2022",
-).strip()
-
-NETWORK_NAME = os.getenv(
-    "GCP_NETWORK",
-    "default",
-).strip()
-
-SUBNETWORK = os.getenv(
-    "GCP_SUBNETWORK",
+BOOTSTRAP_SECRET = os.getenv(
+    "AGENT_SHARED_SECRET",
     "",
 ).strip()
 
-ALLOW_EXTERNAL_IP = (
+WORKER_SECRET = os.getenv(
+    "GOLD_SCALPER_WORKER_SECRET",
+    "",
+).strip()
+
+CONFIGURED_WORKER_ID = os.getenv(
+    "GOLD_SCALPER_WORKER_ID",
+    "",
+).strip()
+
+MAX_CAPACITY = int(
     os.getenv(
-        "GCP_ALLOW_EXTERNAL_IP",
-        "false",
-    ).strip().lower() == "true"
+        "GOLD_SCALPER_MAX_CAPACITY",
+        "20",
+    )
 )
 
-GUEST_AGENT_URL = os.getenv(
-    "GOLD_SCALPER_GUEST_AGENT_URL",
-    "",
-).strip()
-
-GUEST_AGENT_VERSION = os.getenv(
-    "GOLD_SCALPER_GUEST_AGENT_VERSION",
-    "1",
-).strip()
-
-OPERATION_TIMEOUT_SECONDS = int(
-    os.getenv("GCP_OPERATION_TIMEOUT", "600")
+HEARTBEAT_SECONDS = int(
+    os.getenv(
+        "GOLD_SCALPER_HEARTBEAT_SECONDS",
+        "20",
+    )
 )
 
-POLL_INTERVAL_SECONDS = 3
-
-INSTANCE_PREFIX = "gold-scalper"
-MANAGED_LABEL_VALUE = "gold-scalper-ai"
-
-ACCOUNT_ID_PATTERN = re.compile(
-    r"^[A-Za-z0-9_-]{1,50}$"
+POLL_SECONDS = int(
+    os.getenv(
+        "GOLD_SCALPER_POLL_SECONDS",
+        "15",
+    )
 )
 
-ZONE_PATTERN = re.compile(
-    r"^[a-z]+-[a-z0-9]+-[a-z0-9]+$"
+REQUEST_TIMEOUT = int(
+    os.getenv(
+        "GOLD_SCALPER_REQUEST_TIMEOUT",
+        "15",
+    )
 )
 
-PLATFORM_VALUES = {"MT4", "MT5"}
+VERIFY_TLS = (
+    os.getenv(
+        "GOLD_SCALPER_VERIFY_TLS",
+        "true",
+    ).strip().lower() != "false"
+)
+
+MAX_WORKER_CAPACITY = 1000
+
+WORKER_ID_PATTERN = re.compile(
+    r"^[A-Za-z0-9._-]{1,80}$"
+)
+
+API_MAX_RESPONSE_BYTES = 2_000_000
+
+USER_AGENT = "GoldScalper-DistributedWorker/1.0"
 
 
 # ============================================================
@@ -108,9 +166,11 @@ logging.basicConfig(
     ).upper(),
     format=(
         "%(asctime)s %(levelname)s "
-        "[GoldScalperExecutionWorker] %(message)s"
+        "[GoldScalperWorker] %(message)s"
     ),
-    handlers=[logging.StreamHandler(sys.stdout)],
+    handlers=[
+        logging.StreamHandler(sys.stdout)
+    ],
 )
 
 logger = logging.getLogger(
@@ -122,964 +182,967 @@ logger = logging.getLogger(
 # EXCEPTIONS
 # ============================================================
 
-class CloudExecutionError(Exception):
+class WorkerError(Exception):
     pass
 
 
-class CloudConfigurationError(CloudExecutionError):
+class WorkerConfigurationError(WorkerError):
     pass
 
 
-class CloudInstanceNotFound(CloudExecutionError):
+class WorkerAuthenticationError(WorkerError):
     pass
 
 
-class CloudInstanceConflict(CloudExecutionError):
+class WorkerAPIError(WorkerError):
     pass
 
 
-class CloudOperationTimeout(CloudExecutionError):
-    pass
-
-
-class CloudOwnershipError(CloudExecutionError):
+class WorkerEnrollmentError(WorkerError):
     pass
 
 
 # ============================================================
-# MACHINE CONFIGURATION
+# WORKER IDENTITY
+# ============================================================
+
+def generate_worker_id() -> str:
+    """
+    Generate a stable worker identifier from the
+    computer hostname and network interface identifier.
+
+    Operators can override it using:
+        GOLD_SCALPER_WORKER_ID
+    """
+
+    hostname = socket.gethostname().strip()
+
+    safe_hostname = re.sub(
+        r"[^A-Za-z0-9_-]",
+        "-",
+        hostname,
+    )
+
+    safe_hostname = safe_hostname[:45].strip("-")
+
+    if not safe_hostname:
+        safe_hostname = "windows-worker"
+
+    node_identity = str(uuid.getnode())
+
+    digest = hashlib.sha256(
+        node_identity.encode("utf-8")
+    ).hexdigest()[:10]
+
+    return (
+        f"gsw-{safe_hostname}-{digest}"
+    )
+
+
+def get_worker_id() -> str:
+
+    worker_id = (
+        CONFIGURED_WORKER_ID
+        or generate_worker_id()
+    )
+
+    if not WORKER_ID_PATTERN.fullmatch(worker_id):
+        raise WorkerConfigurationError(
+            "Invalid GOLD_SCALPER_WORKER_ID."
+        )
+
+    return worker_id
+
+
+# ============================================================
+# CONFIGURATION MODEL
 # ============================================================
 
 @dataclass(frozen=True)
-class ExecutionMachineConfig:
-    account_id: str
-    platform: str
-    zone: str = DEFAULT_ZONE
-    machine_type: str = MACHINE_TYPE
-    boot_disk_gb: int = BOOT_DISK_GB
+class WorkerConfig:
+
+    api_url: str
+
+    worker_id: str
+
+    worker_secret: str = ""
+
+    bootstrap_secret: str = ""
+
+    max_capacity: int = MAX_CAPACITY
+
+    heartbeat_seconds: int = HEARTBEAT_SECONDS
+
+    poll_seconds: int = POLL_SECONDS
+
+    request_timeout: int = REQUEST_TIMEOUT
+
+    verify_tls: bool = VERIFY_TLS
 
     def __post_init__(self) -> None:
-        account_id = str(self.account_id).strip()
-        platform = str(self.platform).strip().upper()
-        zone = str(self.zone).strip()
-        machine_type = str(self.machine_type).strip()
 
-        if not ACCOUNT_ID_PATTERN.fullmatch(account_id):
-            raise ValueError("Invalid account ID.")
+        api_url = str(
+            self.api_url
+        ).strip().rstrip("/")
 
-        if platform not in PLATFORM_VALUES:
-            raise ValueError("Platform must be MT4 or MT5.")
+        worker_id = str(
+            self.worker_id
+        ).strip()
 
-        if not ZONE_PATTERN.fullmatch(zone):
-            raise ValueError("Invalid Google Cloud zone.")
+        if not api_url:
+            raise ValueError(
+                "GOLD_SCALPER_API_URL is required."
+            )
 
-        if not machine_type:
-            raise ValueError("Machine type is required.")
+        if not (
+            api_url.startswith("https://")
+            or api_url.startswith("http://127.0.0.1")
+            or api_url.startswith("http://localhost")
+        ):
+            raise ValueError(
+                "API URL must use HTTPS outside localhost."
+            )
+
+        if not WORKER_ID_PATTERN.fullmatch(worker_id):
+            raise ValueError(
+                "Invalid worker identifier."
+            )
+
+        if not 1 <= self.max_capacity <= MAX_WORKER_CAPACITY:
+            raise ValueError(
+                "Worker capacity must be between 1 and 1000."
+            )
+
+        if self.heartbeat_seconds < 5:
+            raise ValueError(
+                "Heartbeat interval must be at least 5 seconds."
+            )
+
+        if self.poll_seconds < 5:
+            raise ValueError(
+                "Account polling interval must be at least 5 seconds."
+            )
+
+        if self.request_timeout < 3:
+            raise ValueError(
+                "Request timeout must be at least 3 seconds."
+            )
+
+        object.__setattr__(
+            self,
+            "api_url",
+            api_url,
+        )
+
+        object.__setattr__(
+            self,
+            "worker_id",
+            worker_id,
+        )
+
+
+# ============================================================
+# CONFIGURATION VALIDATION
+# ============================================================
+
+def validate_environment(
+    enrollment: bool = False,
+) -> WorkerConfig:
+
+    if not API_URL:
+        raise WorkerConfigurationError(
+            "GOLD_SCALPER_API_URL is required."
+        )
+
+    if enrollment:
+
+        if not BOOTSTRAP_SECRET:
+            raise WorkerConfigurationError(
+                "AGENT_SHARED_SECRET is required for enrollment."
+            )
+
+    else:
+
+        if not WORKER_SECRET:
+            raise WorkerConfigurationError(
+                "GOLD_SCALPER_WORKER_SECRET is required."
+            )
+
+    return WorkerConfig(
+        api_url=API_URL,
+        worker_id=get_worker_id(),
+        worker_secret=WORKER_SECRET,
+        bootstrap_secret=BOOTSTRAP_SECRET,
+    )
+
+
+# ============================================================
+# API CLIENT
+# ============================================================
+
+class BackendClient:
+
+    def __init__(
+        self,
+        config: WorkerConfig,
+    ):
+
+        self.config = config
+
+        self.session = requests.Session()
+
+        self.session.headers.update({
+            "User-Agent": USER_AGENT,
+            "Accept": "application/json",
+        })
+
+        if config.worker_secret:
+
+            self.session.headers.update({
+                "X-Worker-ID": config.worker_id,
+                "X-Worker-Secret": config.worker_secret,
+            })
+
+    # --------------------------------------------------------
+    # REQUEST
+    # --------------------------------------------------------
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        payload: Optional[dict] = None,
+        enrollment: bool = False,
+    ) -> dict[str, Any]:
+
+        url = (
+            self.config.api_url
+            + path
+        )
+
+        headers = {}
+
+        if enrollment:
+
+            headers["X-Worker-Enrollment-Secret"] = (
+                self.config.bootstrap_secret
+            )
 
         try:
-            disk_size = int(self.boot_disk_gb)
-        except (TypeError, ValueError):
-            raise ValueError("Invalid boot disk size.")
 
-        if disk_size < 50:
-            raise ValueError(
-                "Windows boot disk must be at least 50 GB."
+            response = self.session.request(
+                method=method,
+                url=url,
+                json=payload,
+                headers=headers,
+                timeout=self.config.request_timeout,
+                verify=self.config.verify_tls,
+                allow_redirects=False,
+                stream=True,
             )
 
-        object.__setattr__(
-            self,
-            "account_id",
-            account_id,
-        )
+        except requests.RequestException as exc:
 
-        object.__setattr__(
-            self,
-            "platform",
-            platform,
-        )
+            raise WorkerAPIError(
+                "Could not communicate with the backend."
+            ) from exc
 
-        object.__setattr__(
-            self,
-            "zone",
-            zone,
-        )
+        try:
 
-        object.__setattr__(
-            self,
-            "machine_type",
-            machine_type,
-        )
+            if response.status_code in (401, 403):
 
-        object.__setattr__(
-            self,
-            "boot_disk_gb",
-            disk_size,
-        )
-
-
-# ============================================================
-# GOOGLE CLOUD EXECUTION MANAGER
-# ============================================================
-
-class GoogleCloudExecutionManager:
-    """
-    Manages dedicated Google Cloud Windows VMs.
-
-    This module handles infrastructure only.
-
-    It does not:
-      - Receive broker passwords.
-      - Log in to MT4 or MT5.
-      - Install or attach the Gold Scalper EA.
-      - Generate trading signals.
-      - Authorize or execute trades.
-      - Change the original MQL5 entry strategy.
-    """
-
-    def __init__(self) -> None:
-
-        if not PROJECT_ID:
-            raise CloudConfigurationError(
-                "GOOGLE_CLOUD_PROJECT is required."
-            )
-
-        if not DEFAULT_ZONE or not ZONE_PATTERN.fullmatch(
-            DEFAULT_ZONE
-        ):
-            raise CloudConfigurationError(
-                "GOOGLE_CLOUD_ZONE is invalid."
-            )
-
-        if not NETWORK_NAME:
-            raise CloudConfigurationError(
-                "GCP_NETWORK is required."
-            )
-
-        if BOOT_DISK_GB < 50:
-            raise CloudConfigurationError(
-                "GCP_WINDOWS_BOOT_DISK_GB must be at least 50."
-            )
-
-        if OPERATION_TIMEOUT_SECONDS <= 0:
-            raise CloudConfigurationError(
-                "GCP_OPERATION_TIMEOUT must be positive."
-            )
-
-        if not MACHINE_TYPE:
-            raise CloudConfigurationError(
-                "GCP_WINDOWS_MACHINE_TYPE is required."
-            )
-
-        if GUEST_AGENT_URL:
-            if not GUEST_AGENT_URL.startswith("https://"):
-                raise CloudConfigurationError(
-                    "Guest agent URL must use HTTPS."
+                raise WorkerAuthenticationError(
+                    "Worker authentication failed. "
+                    "Check the worker identity and secret."
                 )
 
-        self.project = PROJECT_ID
-
-        self.instances = compute_v1.InstancesClient()
-
-        self.operation_client = (
-            compute_v1.ZoneOperationsClient()
-        )
-
-        logger.info(
-            "Google Cloud manager initialized."
-        )
-
-        logger.info(
-            "Project: %s",
-            self.project,
-        )
-
-        logger.info(
-            "Default zone: %s",
-            DEFAULT_ZONE,
-        )
-
-    # ========================================================
-    # VALIDATION
-    # ========================================================
-
-    @staticmethod
-    def normalize_account_id(
-        account_id: str,
-    ) -> str:
-
-        value = str(account_id).strip()
-
-        if not ACCOUNT_ID_PATTERN.fullmatch(value):
-            raise ValueError("Invalid account ID.")
-
-        return value
-
-    @staticmethod
-    def validate_zone(zone: str) -> str:
-
-        value = str(zone).strip()
-
-        if not ZONE_PATTERN.fullmatch(value):
-            raise ValueError("Invalid Google Cloud zone.")
-
-        return value
-
-    @staticmethod
-    def region_from_zone(zone: str) -> str:
-
-        zone = GoogleCloudExecutionManager.validate_zone(
-            zone
-        )
-
-        return zone.rsplit("-", 1)[0]
-
-    # ========================================================
-    # INSTANCE NAMING
-    # ========================================================
-
-    @classmethod
-    def instance_name(
-        cls,
-        account_id: str,
-    ) -> str:
-
-        account_id = cls.normalize_account_id(
-            account_id
-        )
-
-        safe_id = re.sub(
-            r"[^a-z0-9-]",
-            "-",
-            account_id.lower(),
-        ).strip("-")
-
-        digest = hashlib.sha256(
-            account_id.encode("utf-8")
-        ).hexdigest()[:10]
-
-        name = (
-            f"{INSTANCE_PREFIX}-"
-            f"{safe_id}-"
-            f"{digest}"
-        )
-
-        return name[:63].rstrip("-")
-
-    # ========================================================
-    # INSTANCE LABELS
-    # ========================================================
-
-    @classmethod
-    def instance_labels(
-        cls,
-        config: ExecutionMachineConfig,
-    ) -> dict[str, str]:
-
-        account_hash = hashlib.sha256(
-            config.account_id.encode("utf-8")
-        ).hexdigest()[:16]
-
-        return {
-            "managed-by": MANAGED_LABEL_VALUE,
-            "account-hash": account_hash,
-            "platform": config.platform.lower(),
-            "application": "gold-scalper",
-        }
-
-    # ========================================================
-    # POWERSHELL ESCAPING
-    # ========================================================
-
-    @staticmethod
-    def powershell_literal(value: str) -> str:
-
-        return (
-            "'"
-            + str(value).replace("'", "''")
-            + "'"
-        )
-
-    # ========================================================
-    # WINDOWS STARTUP SCRIPT
-    # ========================================================
-
-    def startup_script(
-        self,
-        config: ExecutionMachineConfig,
-    ) -> str:
-
-        platform = self.powershell_literal(
-            config.platform
-        )
-
-        account_id = self.powershell_literal(
-            config.account_id
-        )
-
-        agent_url = self.powershell_literal(
-            GUEST_AGENT_URL
-        )
-
-        agent_version = self.powershell_literal(
-            GUEST_AGENT_VERSION
-        )
-
-        return f"""
-$ErrorActionPreference = "Stop"
-
-$Root = "C:\\GoldScalper"
-$Logs = Join-Path $Root "logs"
-
-New-Item -ItemType Directory -Force -Path $Root | Out-Null
-New-Item -ItemType Directory -Force -Path $Logs | Out-Null
-
-$LogFile = Join-Path $Logs "bootstrap.log"
-
-function Write-Log {{
-    param([string]$Message)
-
-    Add-Content -Path $LogFile -Value (
-        "$(Get-Date -Format o) $Message"
-    )
-}}
-
-$Platform = {platform}
-$AccountId = {account_id}
-$AgentUrl = {agent_url}
-$AgentVersion = {agent_version}
-
-Write-Log "Gold Scalper Windows bootstrap started."
-Write-Log "Platform: $Platform"
-Write-Log "Guest agent version: $AgentVersion"
-
-$NetworkReady = $false
-
-for ($i = 0; $i -lt 60; $i++) {{
-    try {{
-        $Response = Invoke-WebRequest `
-            -Uri "https://www.google.com" `
-            -UseBasicParsing `
-            -TimeoutSec 5
-
-        if ($Response.StatusCode -ge 200) {{
-            $NetworkReady = $true
-            break
-        }}
-    }}
-    catch {{
-        Start-Sleep -Seconds 5
-    }}
-}}
-
-if (-not $NetworkReady) {{
-    Write-Log "Outbound network unavailable."
-    exit 1
-}}
-
-Write-Log "Outbound networking available."
-
-if ([string]::IsNullOrWhiteSpace($AgentUrl)) {{
-    Write-Log "Guest agent URL is not configured."
-    Write-Log "No guest agent was installed."
-    exit 0
-}}
-
-if (-not $AgentUrl.StartsWith("https://")) {{
-    Write-Log "Guest agent URL must use HTTPS."
-    exit 1
-}}
-
-$Installer = Join-Path $Root "guest-agent-installer.exe"
-
-try {{
-    Write-Log "Downloading guest agent installer."
-
-    Invoke-WebRequest `
-        -Uri $AgentUrl `
-        -OutFile $Installer `
-        -UseBasicParsing `
-        -TimeoutSec 120
-
-    $Signature = Get-AuthenticodeSignature $Installer
-
-    if ($Signature.Status -ne "Valid") {{
-        throw "Installer signature validation failed."
-    }}
-
-    Write-Log "Installer signature verified."
-    Write-Log "Installer execution is not enabled."
-}}
-catch {{
-    Write-Log "Guest agent download or verification failed."
-    Write-Log $_.Exception.Message
-    exit 1
-}}
-
-Write-Log "Windows bootstrap completed."
-"""
-
-    # ========================================================
-    # BOOT DISK
-    # ========================================================
-
-    def create_boot_disk(
-        self,
-        config: ExecutionMachineConfig,
-    ) -> compute_v1.AttachedDisk:
-
-        disk = compute_v1.AttachedDisk()
-
-        disk.boot = True
-        disk.auto_delete = True
-        disk.type_ = "PERSISTENT"
-
-        initialize = (
-            compute_v1.AttachedDiskInitializeParams()
-        )
-
-        initialize.disk_size_gb = (
-            config.boot_disk_gb
-        )
-
-        initialize.disk_type = (
-            f"zones/{config.zone}/diskTypes/pd-balanced"
-        )
-
-        initialize.source_image = (
-            f"projects/{WINDOWS_IMAGE_PROJECT}"
-            f"/global/images/family/{WINDOWS_IMAGE_FAMILY}"
-        )
-
-        disk.initialize_params = initialize
-
-        return disk
-
-    # ========================================================
-    # NETWORK INTERFACE
-    # ========================================================
-
-    def create_network_interface(
-        self,
-        zone: str,
-    ) -> compute_v1.NetworkInterface:
-
-        zone = self.validate_zone(zone)
-
-        interface = compute_v1.NetworkInterface()
-
-        interface.name = "nic0"
-
-        interface.network = (
-            f"global/networks/{NETWORK_NAME}"
-        )
-
-        if SUBNETWORK:
-
-            region = self.region_from_zone(zone)
-
-            interface.subnetwork = (
-                f"regions/{region}/subnetworks/{SUBNETWORK}"
+            if response.status_code >= 300:
+
+                raise WorkerAPIError(
+                    f"Backend request failed with HTTP "
+                    f"{response.status_code}."
+                )
+
+            content_length = response.headers.get(
+                "Content-Length"
             )
 
-        # External IP is disabled by default.
-        # Use Cloud NAT for outbound internet access
-        # when no public IP is required.
+            if content_length:
 
-        if ALLOW_EXTERNAL_IP:
+                try:
+                    declared_size = int(content_length)
+                except ValueError:
+                    raise WorkerAPIError(
+                        "Invalid backend response size."
+                    )
 
-            access = compute_v1.AccessConfig()
+                if declared_size > API_MAX_RESPONSE_BYTES:
+                    raise WorkerAPIError(
+                        "Backend response is too large."
+                    )
 
-            access.name = "external-nat"
-            access.type_ = "ONE_TO_ONE_NAT"
+            chunks = []
+            received = 0
 
-            interface.access_configs = [access]
+            for chunk in response.iter_content(
+                chunk_size=65536
+            ):
 
-        return interface
+                if not chunk:
+                    continue
 
-    # ========================================================
-    # BUILD INSTANCE
-    # ========================================================
+                received += len(chunk)
 
-    def build_instance(
+                if received > API_MAX_RESPONSE_BYTES:
+                    raise WorkerAPIError(
+                        "Backend response exceeded size limit."
+                    )
+
+                chunks.append(chunk)
+
+            raw = b"".join(chunks)
+
+            if not raw:
+                return {}
+
+            try:
+
+                result = requests.models.complexjson.loads(
+                    raw.decode("utf-8")
+                )
+
+            except Exception as exc:
+
+                raise WorkerAPIError(
+                    "Backend returned invalid JSON."
+                ) from exc
+
+            if not isinstance(result, dict):
+                raise WorkerAPIError(
+                    "Backend response must be a JSON object."
+                )
+
+            return result
+
+        finally:
+
+            response.close()
+
+    # --------------------------------------------------------
+    # ENROLLMENT
+    # --------------------------------------------------------
+
+    def enroll(self) -> str:
+
+        result = self.request(
+            "POST",
+            "/api/agent/register",
+            payload={
+                "worker_id": self.config.worker_id,
+                "hostname": socket.gethostname(),
+            },
+            enrollment=True,
+        )
+
+        worker_id = result.get("worker_id")
+        worker_secret = result.get("worker_secret")
+
+        if worker_id != self.config.worker_id:
+            raise WorkerEnrollmentError(
+                "Backend returned an unexpected worker identity."
+            )
+
+        if not isinstance(worker_secret, str) or len(worker_secret) < 32:
+            raise WorkerEnrollmentError(
+                "Backend did not return a valid worker secret."
+            )
+
+        return worker_secret
+
+    # --------------------------------------------------------
+    # HEARTBEAT
+    # --------------------------------------------------------
+
+    def heartbeat(
         self,
-        config: ExecutionMachineConfig,
-    ) -> compute_v1.Instance:
+        metrics: dict[str, Any],
+    ) -> dict[str, Any]:
 
-        instance = compute_v1.Instance()
-
-        instance.name = self.instance_name(
-            config.account_id
+        return self.request(
+            "POST",
+            "/api/agent/heartbeat",
+            payload={
+                "worker_id": self.config.worker_id,
+                "hostname": socket.gethostname(),
+                "metrics": metrics,
+            },
         )
 
-        instance.machine_type = (
-            f"zones/{config.zone}/machineTypes/"
-            f"{config.machine_type}"
+    # --------------------------------------------------------
+    # ASSIGNED ACCOUNTS
+    # --------------------------------------------------------
+
+    def get_assigned_accounts(self) -> list[dict[str, Any]]:
+
+        result = self.request(
+            "GET",
+            "/api/agent/accounts",
         )
 
-        instance.labels = self.instance_labels(
+        accounts = result.get("accounts", [])
+
+        if not isinstance(accounts, list):
+            raise WorkerAPIError(
+                "Backend returned an invalid account list."
+            )
+
+        validated = []
+
+        for account in accounts:
+
+            if not isinstance(account, dict):
+                continue
+
+            account_id = account.get("id")
+
+            if (
+                isinstance(account_id, bool)
+                or not isinstance(account_id, int)
+                or account_id <= 0
+            ):
+                continue
+
+            if str(account.get("platform", "")).upper() != "MT5":
+                continue
+
+            validated.append(account)
+
+        return validated
+
+    def close(self) -> None:
+        self.session.close()
+
+
+# ============================================================
+# HARDWARE METRICS
+# ============================================================
+
+class HardwareMonitor:
+
+    def __init__(self):
+
+        self.hostname = socket.gethostname()
+
+        self.cpu_count = max(
+            1,
+            psutil.cpu_count(logical=True) or 1,
+        )
+
+        self.total_memory = (
+            psutil.virtual_memory().total
+        )
+
+        self.total_disk = self._disk_total()
+
+    @staticmethod
+    def _disk_total() -> int:
+
+        try:
+
+            usage = psutil.disk_usage(
+                os.getenv("SystemDrive", "C:") + "\\"
+            )
+
+            return usage.total
+
+        except Exception:
+
+            return 0
+
+    # --------------------------------------------------------
+    # PROCESS COUNT
+    # --------------------------------------------------------
+
+    @staticmethod
+    def process_counts() -> tuple[int, int]:
+
+        process_count = 0
+        mt5_count = 0
+
+        for process in psutil.process_iter(
+            attrs=["name"]
+        ):
+
+            try:
+
+                name = (
+                    process.info.get("name")
+                    or ""
+                ).lower()
+
+                process_count += 1
+
+                if name in {
+                    "terminal64.exe",
+                    "terminal.exe",
+                }:
+                    mt5_count += 1
+
+            except (
+                psutil.NoSuchProcess,
+                psutil.AccessDenied,
+            ):
+                continue
+
+        return process_count, mt5_count
+
+    # --------------------------------------------------------
+    # RECOMMENDED CAPACITY
+    # --------------------------------------------------------
+
+    def recommended_capacity(
+        self,
+        maximum: int,
+    ) -> int:
+
+        memory = psutil.virtual_memory()
+
+        available_gb = (
+            memory.available
+            / (1024 ** 3)
+        )
+
+        # Conservative initial estimates.
+        # Actual limits must be measured in DEMO testing.
+        cpu_capacity = max(
+            1,
+            self.cpu_count * 2,
+        )
+
+        memory_capacity = max(
+            1,
+            int(available_gb / 1.0),
+        )
+
+        return max(
+            1,
+            min(
+                maximum,
+                cpu_capacity,
+                memory_capacity,
+            ),
+        )
+
+    # --------------------------------------------------------
+    # COMPLETE METRICS
+    # --------------------------------------------------------
+
+    def collect(
+        self,
+        maximum_capacity: int,
+        active_accounts: int = 0,
+    ) -> dict[str, Any]:
+
+        memory = psutil.virtual_memory()
+
+        disk_free = 0
+
+        try:
+
+            disk_free = psutil.disk_usage(
+                os.getenv("SystemDrive", "C:") + "\\"
+            ).free
+
+        except Exception:
+            pass
+
+        process_count, mt5_count = (
+            self.process_counts()
+        )
+
+        return {
+            "cpu_count": self.cpu_count,
+            "cpu_percent": round(
+                psutil.cpu_percent(interval=0.2),
+                2,
+            ),
+            "memory_total_bytes": int(
+                memory.total
+            ),
+            "memory_available_bytes": int(
+                memory.available
+            ),
+            "memory_percent": round(
+                memory.percent,
+                2,
+            ),
+            "process_count": process_count,
+            "disk_free_bytes": int(
+                disk_free
+            ),
+            "recommended_capacity": (
+                self.recommended_capacity(
+                    maximum_capacity
+                )
+            ),
+            "mt5_terminal_processes": mt5_count,
+            "active_account_count": int(
+                active_accounts
+            ),
+            "connected_account_count": 0,
+        }
+
+
+# ============================================================
+# ACCOUNT ASSIGNMENT TRACKER
+# ============================================================
+
+class AssignmentTracker:
+
+    def __init__(self):
+
+        self._lock = threading.RLock()
+
+        self._accounts: dict[int, dict] = {}
+
+    def update(
+        self,
+        accounts: list[dict],
+    ) -> dict[str, list[int]]:
+
+        new_accounts = {
+            account["id"]: account
+            for account in accounts
+        }
+
+        with self._lock:
+
+            previous_ids = set(
+                self._accounts
+            )
+
+            current_ids = set(
+                new_accounts
+            )
+
+            added = sorted(
+                current_ids - previous_ids
+            )
+
+            removed = sorted(
+                previous_ids - current_ids
+            )
+
+            updated = []
+
+            for account_id in (
+                previous_ids & current_ids
+            ):
+
+                old = self._accounts[account_id]
+                new = new_accounts[account_id]
+
+                if (
+                    old.get("desired_state")
+                    != new.get("desired_state")
+                    or old.get("credential_version")
+                    != new.get("credential_version")
+                    or old.get("ea_token_version")
+                    != new.get("ea_token_version")
+                ):
+
+                    updated.append(account_id)
+
+            self._accounts = new_accounts
+
+            return {
+                "added": added,
+                "removed": removed,
+                "updated": sorted(updated),
+            }
+
+    def count(self) -> int:
+
+        with self._lock:
+            return len(self._accounts)
+
+    def snapshot(self) -> list[dict]:
+
+        with self._lock:
+            return list(
+                self._accounts.values()
+            )
+
+    def clear(self) -> None:
+
+        with self._lock:
+            self._accounts.clear()
+
+
+# ============================================================
+# DISTRIBUTED WORKER
+# ============================================================
+
+class DistributedWorker:
+
+    def __init__(
+        self,
+        config: WorkerConfig,
+    ):
+
+        self.config = config
+
+        self.backend = BackendClient(
             config
         )
 
-        instance.disks = [
-            self.create_boot_disk(config)
-        ]
+        self.hardware = HardwareMonitor()
 
-        instance.network_interfaces = [
-            self.create_network_interface(
-                config.zone
-            )
-        ]
+        self.assignments = AssignmentTracker()
 
-        metadata = compute_v1.Metadata()
+        self.stop_event = threading.Event()
 
-        metadata.items = [
-            compute_v1.Items(
-                key="windows-startup-script-ps1",
-                value=self.startup_script(config),
-            ),
-            compute_v1.Items(
-                key="gold-scalper-platform",
-                value=config.platform,
-            ),
-            compute_v1.Items(
-                key="gold-scalper-guest-agent-version",
-                value=GUEST_AGENT_VERSION,
-            ),
-        ]
+        self.last_heartbeat = 0.0
+        self.last_account_poll = 0.0
 
-        instance.metadata = metadata
+        self.consecutive_failures = 0
 
-        instance.tags = compute_v1.Tags(
-            items=["gold-scalper-execution"]
+        logger.info(
+            "Worker initialized."
         )
 
-        return instance
-
-    # ========================================================
-    # WAIT FOR GOOGLE CLOUD OPERATION
-    # ========================================================
-
-    def wait_for_operation(
-        self,
-        operation_name: str,
-        zone: str,
-    ) -> None:
-
-        zone = self.validate_zone(zone)
-
-        deadline = (
-            time.monotonic()
-            + OPERATION_TIMEOUT_SECONDS
+        logger.info(
+            "Worker ID: %s",
+            config.worker_id,
         )
 
-        while time.monotonic() < deadline:
-
-            operation = self.operation_client.get(
-                project=self.project,
-                zone=zone,
-                operation=operation_name,
-            )
-
-            if (
-                operation.status
-                == compute_v1.Operation.Status.DONE
-            ):
-
-                if operation.error:
-
-                    errors = [
-                        getattr(
-                            item,
-                            "message",
-                            "Unknown operation error",
-                        )
-                        for item in operation.error.errors
-                    ]
-
-                    raise CloudExecutionError(
-                        "Google Cloud operation failed: "
-                        + "; ".join(errors)
-                    )
-
-                return
-
-            time.sleep(POLL_INTERVAL_SECONDS)
-
-        raise CloudOperationTimeout(
-            f"Operation timed out: {operation_name}"
+        logger.info(
+            "Computer: %s",
+            socket.gethostname(),
         )
 
-    # ========================================================
-    # GET INSTANCE
-    # ========================================================
+        logger.info(
+            "CPU cores: %s",
+            self.hardware.cpu_count,
+        )
 
-    def get_instance(
-        self,
-        name: str,
-        zone: str,
-        allow_missing: bool = False,
-    ) -> Optional[compute_v1.Instance]:
+        logger.info(
+            "Memory GB: %.2f",
+            self.hardware.total_memory
+            / (1024 ** 3),
+        )
 
-        zone = self.validate_zone(zone)
+    # --------------------------------------------------------
+    # HEARTBEAT
+    # --------------------------------------------------------
+
+    def send_heartbeat(self) -> bool:
+
+        metrics = self.hardware.collect(
+            maximum_capacity=self.config.max_capacity,
+            active_accounts=self.assignments.count(),
+        )
 
         try:
 
-            return self.instances.get(
-                project=self.project,
-                zone=zone,
-                instance=name,
+            self.backend.heartbeat(
+                metrics
             )
 
-        except NotFound:
+            self.last_heartbeat = time.monotonic()
 
-            if allow_missing:
-                return None
-
-            raise CloudInstanceNotFound(
-                f"Machine not found: {name}"
+            logger.debug(
+                "Heartbeat accepted. Recommended capacity: %s",
+                metrics["recommended_capacity"],
             )
 
-    # ========================================================
-    # OWNERSHIP CHECK
-    # ========================================================
+            return True
 
-    @staticmethod
-    def verify_managed_instance(
-        instance: compute_v1.Instance,
-    ) -> None:
+        except WorkerAuthenticationError:
+            raise
 
-        labels = instance.labels or {}
+        except WorkerError:
 
-        if (
-            labels.get("managed-by")
-            != MANAGED_LABEL_VALUE
-        ):
-
-            raise CloudOwnershipError(
-                "Refusing to operate on an unmanaged VM."
+            logger.exception(
+                "Heartbeat failed."
             )
 
-    # ========================================================
-    # PROVISION ACCOUNT VM
-    # ========================================================
+            return False
 
-    def provision_account(
-        self,
-        config: ExecutionMachineConfig,
-    ) -> dict[str, Any]:
+    # --------------------------------------------------------
+    # ACCOUNT ASSIGNMENTS
+    # --------------------------------------------------------
 
-        name = self.instance_name(
-            config.account_id
-        )
+    def poll_accounts(self) -> bool:
 
-        existing = self.get_instance(
-            name,
-            config.zone,
-            allow_missing=True,
-        )
+        try:
 
-        if existing is not None:
-
-            self.verify_managed_instance(
-                existing
+            accounts = (
+                self.backend.get_assigned_accounts()
             )
 
-            expected_labels = self.instance_labels(
-                config
+            changes = self.assignments.update(
+                accounts
             )
 
-            actual_labels = existing.labels or {}
+            self.last_account_poll = time.monotonic()
 
-            if (
-                actual_labels.get("account-hash")
-                != expected_labels["account-hash"]
-            ):
+            if changes["added"]:
 
-                raise CloudOwnershipError(
-                    "Existing VM account identity does not match."
+                logger.info(
+                    "New account assignments received: %s",
+                    changes["added"],
                 )
 
-            raise CloudInstanceConflict(
-                "A managed VM already exists for this account."
+            if changes["removed"]:
+
+                logger.warning(
+                    "Account assignments removed: %s",
+                    changes["removed"],
+                )
+
+            if changes["updated"]:
+
+                logger.info(
+                    "Account assignment settings changed: %s",
+                    changes["updated"],
+                )
+
+            logger.debug(
+                "Current assigned accounts: %s",
+                self.assignments.count(),
             )
 
-        instance = self.build_instance(config)
+            return True
 
-        logger.info(
-            "Provisioning %s for account hash %s",
-            name,
-            self.instance_labels(config)["account-hash"],
-        )
+        except WorkerAuthenticationError:
+            raise
 
-        try:
-
-            operation = self.instances.insert(
-                project=self.project,
-                zone=config.zone,
-                instance_resource=instance,
-            )
-
-            self.wait_for_operation(
-                operation.name,
-                config.zone,
-            )
-
-        except Conflict as exc:
-
-            raise CloudInstanceConflict(
-                "Google Cloud reports an instance conflict."
-            ) from exc
-
-        except GoogleAPICallError as exc:
+        except WorkerError:
 
             logger.exception(
-                "Google Cloud provisioning failed."
+                "Could not retrieve account assignments."
             )
 
-            raise CloudExecutionError(
-                "Google Cloud provisioning failed."
-            ) from exc
+            return False
 
-        created = self.get_instance(
-            name,
-            config.zone,
-        )
+    # --------------------------------------------------------
+    # ONE WORKER CYCLE
+    # --------------------------------------------------------
 
-        if created is None:
+    def run_once(self) -> bool:
 
-            raise CloudExecutionError(
-                "VM creation completed but VM could not be retrieved."
-            )
+        success = True
 
-        self.verify_managed_instance(created)
-
-        logger.info(
-            "Managed VM created: %s",
-            name,
-        )
-
-        return self.serialize_instance(created)
-
-    # ========================================================
-    # ACCOUNT VM STATUS
-    # ========================================================
-
-    def get_status(
-        self,
-        account_id: str,
-        zone: str = DEFAULT_ZONE,
-    ) -> dict[str, Any]:
-
-        name = self.instance_name(account_id)
-
-        instance = self.get_instance(
-            name,
-            zone,
-        )
-
-        if instance is None:
-            raise CloudInstanceNotFound(name)
-
-        self.verify_managed_instance(instance)
-
-        expected_hash = hashlib.sha256(
-            self.normalize_account_id(
-                account_id
-            ).encode("utf-8")
-        ).hexdigest()[:16]
+        now = time.monotonic()
 
         if (
-            (instance.labels or {}).get("account-hash")
-            != expected_hash
+            now - self.last_heartbeat
+            >= self.config.heartbeat_seconds
         ):
 
-            raise CloudOwnershipError(
-                "VM account identity does not match."
-            )
+            if not self.send_heartbeat():
+                success = False
 
-        return self.serialize_instance(instance)
+        if (
+            now - self.last_account_poll
+            >= self.config.poll_seconds
+        ):
 
-    # ========================================================
-    # LIST MANAGED VMS
-    # ========================================================
+            if not self.poll_accounts():
+                success = False
 
-    def list_instances(
-        self,
-        zone: str = DEFAULT_ZONE,
-    ) -> list[dict[str, Any]]:
+        if success:
 
-        zone = self.validate_zone(zone)
+            self.consecutive_failures = 0
 
-        request = compute_v1.ListInstancesRequest(
-            project=self.project,
-            zone=zone,
-            filter=(
-                'labels.managed-by="'
-                f'{MANAGED_LABEL_VALUE}"'
-            ),
-        )
+        else:
 
-        results = self.instances.list(
-            request=request
-        )
+            self.consecutive_failures += 1
 
-        return [
-            self.serialize_instance(instance)
-            for instance in results
-            if (
-                (instance.labels or {}).get("managed-by")
-                == MANAGED_LABEL_VALUE
-            )
-        ]
+        return success
 
-    # ========================================================
-    # DELETE ACCOUNT VM
-    # ========================================================
+    # --------------------------------------------------------
+    # MAIN LOOP
+    # --------------------------------------------------------
 
-    def delete_account_machine(
-        self,
-        account_id: str,
-        zone: str = DEFAULT_ZONE,
-        confirm: bool = False,
-    ) -> dict[str, Any]:
-
-        if confirm is not True:
-
-            raise CloudExecutionError(
-                "Explicit deletion confirmation is required."
-            )
-
-        account_id = self.normalize_account_id(
-            account_id
-        )
-
-        zone = self.validate_zone(zone)
-
-        name = self.instance_name(account_id)
-
-        instance = self.get_instance(
-            name,
-            zone,
-            allow_missing=True,
-        )
-
-        if instance is None:
-
-            return {
-                "success": True,
-                "removed": False,
-                "instance": name,
-            }
-
-        self.verify_managed_instance(instance)
-
-        expected_hash = hashlib.sha256(
-            account_id.encode("utf-8")
-        ).hexdigest()[:16]
-
-        labels = instance.labels or {}
-
-        if labels.get("account-hash") != expected_hash:
-
-            raise CloudOwnershipError(
-                "VM account identity does not match."
-            )
-
-        try:
-
-            operation = self.instances.delete(
-                project=self.project,
-                zone=zone,
-                instance=name,
-            )
-
-            self.wait_for_operation(
-                operation.name,
-                zone,
-            )
-
-        except NotFound:
-
-            return {
-                "success": True,
-                "removed": False,
-                "instance": name,
-            }
-
-        except GoogleAPICallError as exc:
-
-            logger.exception(
-                "VM deletion failed."
-            )
-
-            raise CloudExecutionError(
-                "Google Cloud VM deletion failed."
-            ) from exc
+    def run(self) -> None:
 
         logger.info(
-            "Managed VM deleted: %s",
-            name,
+            "Distributed worker starting."
         )
 
-        return {
-            "success": True,
-            "removed": True,
-            "instance": name,
-        }
-
-    # ========================================================
-    # SERIALIZE INSTANCE
-    # ========================================================
-
-    @staticmethod
-    def serialize_instance(
-        instance: compute_v1.Instance,
-    ) -> dict[str, Any]:
-
-        external_ip = None
-        internal_ip = None
-
-        for interface in (
-            instance.network_interfaces or []
-        ):
-
-            internal_ip = interface.network_i_p
-
-            for access in (
-                interface.access_configs or []
-            ):
-
-                if access.nat_i_p:
-                    external_ip = access.nat_i_p
-
-        labels = instance.labels or {}
-
-        zone = (
-            instance.zone.split("/")[-1]
-            if instance.zone
-            else None
+        logger.info(
+            "Worker is ready to communicate with Render."
         )
 
-        machine_type = (
-            instance.machine_type.split("/")[-1]
-            if instance.machine_type
-            else None
+        while not self.stop_event.is_set():
+
+            try:
+
+                self.run_once()
+
+            except WorkerAuthenticationError:
+
+                logger.critical(
+                    "Worker authentication failed. "
+                    "Stopping until credentials are corrected."
+                )
+
+                break
+
+            except Exception:
+
+                self.consecutive_failures += 1
+
+                logger.exception(
+                    "Unexpected worker cycle failure."
+                )
+
+            if self.consecutive_failures >= 10:
+
+                logger.error(
+                    "Repeated communication failures. "
+                    "Worker will continue retrying."
+                )
+
+            self.stop_event.wait(2)
+
+        logger.info(
+            "Distributed worker stopped."
         )
 
-        return {
-            "name": instance.name,
-            "status": instance.status,
-            "zone": zone,
-            "machine_type": machine_type,
-            "platform": labels.get("platform"),
-            "account_hash": labels.get("account-hash"),
-            "internal_ip": internal_ip,
-            "external_ip": external_ip,
-            "managed": (
-                labels.get("managed-by")
-                == MANAGED_LABEL_VALUE
-            ),
-        }
+        self.backend.close()
+
+    # --------------------------------------------------------
+    # STOP
+    # --------------------------------------------------------
+
+    def stop(self) -> None:
+
+        self.stop_event.set()
+
+
+# ============================================================
+# SIGNAL HANDLING
+# ============================================================
+
+ACTIVE_WORKER: Optional[DistributedWorker] = None
+
+
+def handle_shutdown(
+    signum,
+    frame,
+) -> None:
+
+    logger.info(
+        "Shutdown signal received."
+    )
+
+    if ACTIVE_WORKER is not None:
+
+        ACTIVE_WORKER.stop()
 
 
 # ============================================================
@@ -1088,128 +1151,171 @@ Write-Log "Windows bootstrap completed."
 
 def main() -> int:
 
+    global ACTIVE_WORKER
+
     parser = argparse.ArgumentParser(
         description=(
-            "Gold Scalper AI Google Cloud VM manager"
+            "Gold Scalper AI Distributed Windows Worker"
         )
     )
 
-    subparsers = parser.add_subparsers(
-        dest="action",
-        required=True,
-    )
-
-    create_parser = subparsers.add_parser("create")
-
-    create_parser.add_argument(
-        "--account-id",
-        required=True,
-    )
-
-    create_parser.add_argument(
-        "--platform",
-        choices=["MT4", "MT5"],
-        required=True,
-    )
-
-    status_parser = subparsers.add_parser("status")
-
-    status_parser.add_argument(
-        "--account-id",
-        required=True,
-    )
-
-    delete_parser = subparsers.add_parser("delete")
-
-    delete_parser.add_argument(
-        "--account-id",
-        required=True,
-    )
-
-    delete_parser.add_argument(
-        "--confirm",
+    parser.add_argument(
+        "--enroll",
         action="store_true",
+        help="Register this computer with the Render backend.",
     )
 
-    list_parser = subparsers.add_parser("list")
+    parser.add_argument(
+        "--run-once",
+        action="store_true",
+        help="Send one heartbeat and retrieve assignments once.",
+    )
 
-    list_parser.add_argument(
-        "--zone",
-        default=DEFAULT_ZONE,
+    parser.add_argument(
+        "--check-config",
+        action="store_true",
+        help="Validate worker configuration without connecting.",
     )
 
     args = parser.parse_args()
 
     try:
 
-        manager = GoogleCloudExecutionManager()
+        if args.enroll:
 
-        if args.action == "create":
-
-            config = ExecutionMachineConfig(
-                account_id=args.account_id,
-                platform=args.platform,
+            config = validate_environment(
+                enrollment=True
             )
 
-            result = manager.provision_account(
+            backend = BackendClient(
                 config
             )
 
-        elif args.action == "status":
+            try:
 
-            result = manager.get_status(
-                args.account_id
+                worker_secret = backend.enroll()
+
+            finally:
+
+                backend.close()
+
+            print("")
+            print("=" * 60)
+            print("WORKER ENROLLMENT SUCCESSFUL")
+            print("=" * 60)
+            print(
+                f"Worker ID: {config.worker_id}"
+            )
+            print("")
+            print(
+                "Save this secret as the environment variable:"
+            )
+            print("")
+            print(
+                "GOLD_SCALPER_WORKER_SECRET"
+            )
+            print("")
+            print(
+                "Worker secret (shown once):"
+            )
+            print(worker_secret)
+            print("")
+            print(
+                "Do not share this secret or place it in source code."
+            )
+            print("=" * 60)
+
+            return 0
+
+        config = validate_environment()
+
+        if args.check_config:
+
+            print(
+                "Worker configuration is valid."
             )
 
-        elif args.action == "delete":
-
-            result = manager.delete_account_machine(
-                account_id=args.account_id,
-                confirm=args.confirm,
+            print(
+                f"Worker ID: {config.worker_id}"
             )
 
-        elif args.action == "list":
-
-            result = manager.list_instances(
-                zone=args.zone
+            print(
+                f"Backend: {config.api_url}"
             )
 
-        else:
-
-            parser.error("Unknown action.")
-            return 2
-
-        print(
-            json.dumps(
-                result,
-                indent=2,
-                ensure_ascii=False,
+            print(
+                f"Maximum configured capacity: "
+                f"{config.max_capacity}"
             )
+
+            return 0
+
+        worker = DistributedWorker(
+            config
         )
+
+        ACTIVE_WORKER = worker
+
+        if args.run_once:
+
+            success = worker.run_once()
+
+            worker.backend.close()
+
+            return 0 if success else 1
+
+        signal.signal(
+            signal.SIGINT,
+            handle_shutdown,
+        )
+
+        if hasattr(signal, "SIGTERM"):
+
+            signal.signal(
+                signal.SIGTERM,
+                handle_shutdown,
+            )
+
+        worker.run()
 
         return 0
 
     except (
-        CloudExecutionError,
-        GoogleAPICallError,
-        ValueError,
+        WorkerConfigurationError,
+        WorkerAuthenticationError,
+        WorkerEnrollmentError,
+        WorkerAPIError,
     ) as exc:
 
         logger.error(
-            "Cloud operation failed: %s",
+            "Worker startup failed: %s",
             str(exc),
         )
 
         return 1
 
+    except KeyboardInterrupt:
+
+        logger.info(
+            "Worker interrupted."
+        )
+
+        if ACTIVE_WORKER is not None:
+            ACTIVE_WORKER.stop()
+
+        return 0
+
     except Exception:
 
         logger.exception(
-            "Unexpected execution worker error."
+            "Unexpected worker failure."
         )
 
         return 1
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+
+    raise SystemExit(
+        main()
+    )
