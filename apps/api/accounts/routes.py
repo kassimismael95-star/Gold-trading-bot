@@ -2,8 +2,8 @@
 """
 Gold Scalper AI — Trading Account Commands
 
-Customer commands are stored in the database and consumed by the
-authenticated execution worker.
+Customer commands are stored in the database and consumed by
+the authenticated Windows MT5 execution worker.
 
 Supported commands:
     START
@@ -11,15 +11,30 @@ Supported commands:
     CLOSE_ALL
     SETTINGS
 
-Licence checks apply to new trading entries. They must not prevent
-management or closure of positions that are already open.
+Safety:
+- START requires an active direct licence.
+- REAL trading requires ALLOW_LIVE_TRADING=True.
+- START requires valid MT5 credentials and an assigned online worker.
+- STOP and CLOSE_ALL never require an active licence.
+- Licence expiry must never prevent management of existing positions.
+- This API never calculates signals or makes trading decisions.
 """
+
+import math
+
+from datetime import datetime, timezone
 
 from flask import Blueprint, jsonify, request, current_app
 from flask_jwt_extended import jwt_required
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from ..extensions import db
-from ..models import AccountCredential, Command
+from ..models import (
+    Agent,
+    AccountCredential,
+    Command,
+)
 from ..security import owner_account, current_user
 from ..security.audit_service import record_audit
 from ..licences.service import can_start_new_entries
@@ -31,6 +46,10 @@ bp = Blueprint(
     url_prefix="/api/accounts",
 )
 
+
+# ============================================================
+# CONSTANTS
+# ============================================================
 
 SUPPORTED_COMMANDS = {
     "START",
@@ -45,27 +64,160 @@ DEFAULT_RISK_SETTINGS = {
 }
 
 MAX_POSITIONS = 18
+MAX_PAYLOAD_BYTES = 65536
+WORKER_HEARTBEAT_TIMEOUT_SECONDS = 90
+
+
+# ============================================================
+# HELPERS
+# ============================================================
+
+def utcnow():
+    return datetime.now(timezone.utc)
+
+
+def normalize_datetime(value):
+    if value is None:
+        return None
+
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+
+    return value.astimezone(timezone.utc)
 
 
 def _json_object():
-    """Return a JSON object or None."""
     data = request.get_json(silent=True)
+
     return data if isinstance(data, dict) else None
 
 
 def _account_is_deleted(account):
-    return bool(getattr(account, "is_deleted", False))
+    return bool(
+        getattr(account, "is_deleted", False)
+    )
 
 
-def _active_credential_exists(account_id):
+def _worker_is_online(worker):
+    if worker is None:
+        return False
+
+    if str(worker.status or "").upper() != "ONLINE":
+        return False
+
+    last_seen = normalize_datetime(worker.last_seen)
+
+    if last_seen is None:
+        return False
+
+    age = (
+        utcnow() - last_seen
+    ).total_seconds()
+
+    return (
+        0 <= age <= WORKER_HEARTBEAT_TIMEOUT_SECONDS
+    )
+
+
+def _get_assigned_worker(account):
+    worker_id = str(
+        getattr(account, "agent_id", "") or ""
+    ).strip()
+
+    if not worker_id:
+        return None
+
+    return Agent.query.filter_by(
+        agent_id=worker_id
+    ).first()
+
+
+def _get_active_credential(account_id):
     return AccountCredential.query.filter_by(
         account_id=account_id,
         revoked=False,
-    ).first() is not None
+    ).first()
 
+
+def _credential_is_valid(credential):
+    if credential is None:
+        return False
+
+    credential_type = str(
+        getattr(
+            credential,
+            "credential_type",
+            "PASSWORD",
+        ) or "PASSWORD"
+    ).strip().upper()
+
+    return (
+        credential_type == "PASSWORD"
+        and isinstance(
+            credential.password_ciphertext,
+            str,
+        )
+        and bool(credential.password_ciphertext.strip())
+    )
+
+
+def _live_trading_allowed(account):
+    """
+    REAL mode requires an explicit global authorization switch.
+
+    DEMO accounts do not require the live-trading switch.
+    """
+
+    mode = str(
+        account.mode or ""
+    ).strip().lower()
+
+    if mode == "demo":
+        return True
+
+    if mode == "live":
+        return bool(
+            current_app.config.get(
+                "ALLOW_LIVE_TRADING",
+                False,
+            )
+        )
+
+    return False
+
+
+def _payload_is_safe(payload):
+    if not isinstance(payload, dict):
+        return False
+
+    try:
+        import json
+
+        encoded = json.dumps(
+            payload,
+            allow_nan=False,
+            separators=(",", ":"),
+        )
+
+        return (
+            len(encoded.encode("utf-8"))
+            <= MAX_PAYLOAD_BYTES
+        )
+
+    except (
+        TypeError,
+        ValueError,
+        OverflowError,
+    ):
+        return False
+
+
+# ============================================================
+# SETTINGS VALIDATION
+# ============================================================
 
 def _validate_settings(account, payload):
-    """Validate and merge the supported account settings."""
+    """Validate and merge supported account settings."""
 
     allowed = set(DEFAULT_RISK_SETTINGS)
 
@@ -104,7 +256,12 @@ def _validate_settings(account, payload):
 
         try:
             number = float(value)
-        except (TypeError, ValueError, OverflowError):
+
+        except (
+            TypeError,
+            ValueError,
+            OverflowError,
+        ):
             return None, (
                 jsonify(
                     error="invalid_setting_value",
@@ -114,7 +271,8 @@ def _validate_settings(account, payload):
             )
 
         if (
-            not number.is_integer()
+            not math.isfinite(number)
+            or not number.is_integer()
             or number < 0
             or number > MAX_POSITIONS
         ):
@@ -147,21 +305,29 @@ def _validate_settings(account, payload):
     return current, None
 
 
+# ============================================================
+# COMMAND ENDPOINT
+# ============================================================
+
 @bp.post("/<int:account_id>/commands")
 @jwt_required()
 @owner_account
 def command(account):
-    """Queue a customer command for the assigned execution worker."""
+    """Queue a customer command for the assigned worker."""
 
     data = _json_object()
 
     if data is None:
-        return jsonify(error="invalid_request_body"), 400
+        return jsonify(
+            error="invalid_request_body"
+        ), 400
 
     name = data.get("command")
 
     if not isinstance(name, str):
-        return jsonify(error="invalid_command"), 400
+        return jsonify(
+            error="invalid_command"
+        ), 400
 
     name = name.strip().upper()
 
@@ -183,34 +349,79 @@ def command(account):
             error="command_payload_must_be_object"
         ), 400
 
+    if not _payload_is_safe(payload):
+        return jsonify(
+            error="invalid_command_payload"
+        ), 400
+
     # --------------------------------------------------------
-    # START: require an active direct licence and credentials.
-    # Both DEMO and REAL account modes are supported.
+    # START AUTHORIZATION
     # --------------------------------------------------------
 
     if name == "START":
 
-        mode = str(account.mode or "").strip().lower()
+        mode = str(
+            account.mode or ""
+        ).strip().lower()
 
         if mode not in {"demo", "live"}:
             return jsonify(
                 error="invalid_account_mode"
             ), 409
 
-        if not can_start_new_entries(account.owner_id):
+        # Direct licence authorization.
+        try:
+            authorized = can_start_new_entries(
+                account.owner_id
+            )
+
+        except Exception:
+            db.session.rollback()
+
+            current_app.logger.exception(
+                "Licence authorization failed"
+            )
+
+            return jsonify(
+                error="licence_authorization_unavailable"
+            ), 503
+
+        if not authorized:
             return jsonify(
                 error="active_licence_required"
             ), 403
 
-        if not _active_credential_exists(account.id):
+        # REAL trading requires the global safety switch.
+        if mode == "live" and not _live_trading_allowed(account):
+            return jsonify(
+                error="live_trading_disabled",
+                message=(
+                    "REAL trading is disabled by the "
+                    "backend safety configuration."
+                ),
+            ), 403
+
+        # Validate account credentials.
+        credential = _get_active_credential(
+            account.id
+        )
+
+        if not _credential_is_valid(credential):
             return jsonify(
                 error="active_account_credentials_required"
             ), 409
 
-        # A worker must be assigned before trading can start.
-        if not account.agent_id:
+        # Validate worker assignment.
+        worker = _get_assigned_worker(account)
+
+        if worker is None:
             return jsonify(
                 error="execution_worker_not_assigned"
+            ), 409
+
+        if not _worker_is_online(worker):
+            return jsonify(
+                error="execution_worker_offline"
             ), 409
 
     # --------------------------------------------------------
@@ -218,6 +429,7 @@ def command(account):
     # --------------------------------------------------------
 
     if name == "SETTINGS":
+
         settings, error = _validate_settings(
             account,
             payload,
@@ -230,7 +442,7 @@ def command(account):
         payload = settings
 
     # --------------------------------------------------------
-    # Desired state
+    # DESIRED STATE
     # --------------------------------------------------------
 
     if name == "START":
@@ -240,7 +452,7 @@ def command(account):
         account.desired_state = "STOPPED"
 
     # --------------------------------------------------------
-    # Queue command
+    # QUEUE COMMAND
     # --------------------------------------------------------
 
     row = Command(
@@ -254,25 +466,38 @@ def command(account):
 
     user = current_user()
 
-    record_audit(
-        action="account.command.queued",
-        actor_user_id=user.id if user else None,
-        target_type="trading_account",
-        target_id=account.id,
-        details={
-            "command": name,
-        },
-        remote_addr=request.remote_addr,
-    )
-
     try:
+        record_audit(
+            action="account.command.queued",
+            actor_user_id=(
+                user.id if user else None
+            ),
+            target_type="trading_account",
+            target_id=account.id,
+            details={
+                "command": name,
+            },
+            remote_addr=request.remote_addr,
+        )
+
         db.session.commit()
+
+    except SQLAlchemyError:
+        db.session.rollback()
+
+        current_app.logger.exception(
+            "Could not queue account command"
+        )
+
+        return jsonify(
+            error="command_queue_failed"
+        ), 500
 
     except Exception:
         db.session.rollback()
 
         current_app.logger.exception(
-            "Could not queue account command"
+            "Unexpected account command failure"
         )
 
         return jsonify(
