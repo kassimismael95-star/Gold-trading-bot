@@ -3,24 +3,19 @@
 GOLD SCALPER AI
 File: services/cloud_execution/windows/guest_agent.py
 
-WINDOWS EXECUTION WORKER - BACKEND COMMUNICATION
+WINDOWS WORKER - BACKEND COMMUNICATION
 
 Responsibilities:
-- Enroll a Windows worker with the backend.
+- Enroll a Windows worker.
 - Authenticate using its individual worker identity and secret.
-- Send periodic heartbeats.
+- Send heartbeats and capacity metrics.
 - Retrieve assigned MT5 accounts.
 - Detect assignment and configuration changes.
-- Safely prepare future credential retrieval.
+- Retry temporary backend failures.
 - Never log or persist broker passwords.
 - Shut down cleanly.
 
-IMPORTANT:
-This is only the backend communication layer.
-It does not execute trades or run the original MQL5 strategy.
-
-Execution and credential retrieval remain disabled until
-the isolated MT5 runtime has been integrated and tested.
+This module does not itself launch MT5 or execute trades.
 """
 
 from __future__ import annotations
@@ -53,10 +48,13 @@ except ImportError:
 # ============================================================
 
 def env_int(name: str, default: int) -> int:
+    raw = os.getenv(name, str(default)).strip()
     try:
-        return int(os.getenv(name, str(default)).strip())
-    except (TypeError, ValueError):
-        raise RuntimeError(f"Invalid integer configuration: {name}")
+        return int(raw)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(
+            f"Invalid integer configuration: {name}"
+        ) from exc
 
 
 BACKEND_URL = os.getenv(
@@ -92,30 +90,39 @@ ASSIGNMENT_INTERVAL = max(
 )
 
 REQUEST_TIMEOUT = (5, 20)
-
-AGENT_VERSION = "2.3.0"
-
 MAX_RESPONSE_BYTES = 2_000_000
 MAX_REQUEST_BYTES = 256_000
 
-# Never enable this until the isolated MT5 runtime is
-# implemented, integrated and tested.
-EXECUTION_RUNTIME_READY = False
-
+AGENT_VERSION = "2.4.0"
 USER_AGENT = f"GoldScalperWorker/{AGENT_VERSION}"
 
 WORKER_ID_PATTERN = re.compile(
     r"^[A-Za-z0-9._-]{1,80}$"
 )
 
+# This is intentionally not enabled by this communication
+# module. A separately implemented and tested MT5 runtime
+# must own credential retrieval and execution.
+EXECUTION_RUNTIME_READY = False
+
 SENSITIVE_KEY_PARTS = (
     "password",
     "secret",
     "token",
-    "credential",
+    "private_key",
     "api_key",
     "apikey",
-    "private_key",
+)
+
+# These fields describe credential state; they are not
+# credential values and should remain visible to the worker.
+SAFE_CREDENTIAL_METADATA_SUFFIXES = (
+    "_ready",
+    "_version",
+    "_required",
+    "_authorized",
+    "_allowed",
+    "_status",
 )
 
 
@@ -140,23 +147,23 @@ logger = logging.getLogger("gold_scalper.worker")
 # ============================================================
 
 class WorkerError(Exception):
-    pass
+    """Base worker exception."""
 
 
 class ConfigurationError(WorkerError):
-    pass
+    """Invalid worker configuration."""
 
 
 class BackendError(WorkerError):
-    pass
+    """Backend communication or response error."""
 
 
 class AuthenticationError(BackendError):
-    pass
+    """Worker authentication was rejected."""
 
 
 class RuntimeNotReadyError(WorkerError):
-    pass
+    """MT5 execution runtime is not ready."""
 
 
 # ============================================================
@@ -198,16 +205,15 @@ def validate_worker_identity() -> None:
             "Invalid GOLD_SCALPER_WORKER_ID."
         )
 
-    if not 1 <= WORKER_CAPACITY <= 100:
+    if not 1 <= WORKER_CAPACITY <= 1000:
         raise ConfigurationError(
-            "Worker capacity must be between 1 and 100."
+            "Worker capacity must be between 1 and 1000."
         )
 
 
 def validate_configuration(
     enrollment_mode: bool = False,
 ) -> None:
-
     validate_backend_url()
     validate_worker_identity()
 
@@ -233,29 +239,36 @@ def validate_configuration(
 # SAFE DATA HELPERS
 # ============================================================
 
+def is_sensitive_key(key: Any) -> bool:
+    normalized = str(key).lower().replace("-", "_")
+
+    if normalized.endswith(
+        SAFE_CREDENTIAL_METADATA_SUFFIXES
+    ):
+        return False
+
+    return any(
+        part in normalized
+        for part in SENSITIVE_KEY_PARTS
+    )
+
+
 def sanitize_data(value: Any) -> Any:
     """
-    Remove credential-like fields recursively before
-    assignment information is retained in memory.
+    Remove actual secrets recursively while preserving
+    harmless metadata such as credential_ready.
     """
 
     if isinstance(value, dict):
-        result = {}
+        cleaned: dict[str, Any] = {}
 
         for key, item in value.items():
-            normalized = (
-                str(key).lower().replace("-", "_")
-            )
-
-            if any(
-                sensitive in normalized
-                for sensitive in SENSITIVE_KEY_PARTS
-            ):
+            if is_sensitive_key(key):
                 continue
 
-            result[str(key)] = sanitize_data(item)
+            cleaned[str(key)] = sanitize_data(item)
 
-        return result
+        return cleaned
 
     if isinstance(value, (list, tuple)):
         return [
@@ -273,7 +286,6 @@ def validate_json_size(
     value: Any,
     maximum: int,
 ) -> None:
-
     try:
         encoded = json.dumps(
             value,
@@ -291,6 +303,91 @@ def validate_json_size(
         raise BackendError(
             "Payload exceeds the configured size limit."
         )
+
+
+def safe_integer(
+    value: Any,
+    *,
+    minimum: int = 0,
+    maximum: int = 2_147_483_647,
+) -> bool:
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and minimum <= value <= maximum
+    )
+
+
+# ============================================================
+# SYSTEM METRICS
+# ============================================================
+
+def collect_metrics() -> dict[str, Any]:
+    """
+    Metric names match the backend heartbeat allowlist.
+    recommended_capacity is used by the assignment endpoint.
+    """
+
+    metrics: dict[str, Any] = {
+        "cpu_count": os.cpu_count() or 1,
+        "process_count": 0,
+        "mt5_terminal_processes": 0,
+        "active_account_count": 0,
+        "connected_account_count": 0,
+        "recommended_capacity": WORKER_CAPACITY,
+    }
+
+    if psutil is None:
+        return metrics
+
+    try:
+        metrics["cpu_percent"] = float(
+            psutil.cpu_percent(interval=None)
+        )
+
+        memory = psutil.virtual_memory()
+
+        metrics["memory_total_bytes"] = int(memory.total)
+        metrics["memory_available_bytes"] = int(memory.available)
+        metrics["memory_percent"] = float(memory.percent)
+
+        metrics["process_count"] = len(psutil.pids())
+
+        system_drive = os.environ.get(
+            "SystemDrive", "C:"
+        )
+
+        disk = psutil.disk_usage(system_drive + "\\")
+        metrics["disk_free_bytes"] = int(disk.free)
+
+        terminal_count = 0
+
+        for process in psutil.process_iter(["name"]):
+            try:
+                name = (
+                    process.info.get("name") or ""
+                ).lower()
+
+                if name in {
+                    "terminal.exe",
+                    "terminal64.exe",
+                }:
+                    terminal_count += 1
+
+            except (
+                psutil.NoSuchProcess,
+                psutil.AccessDenied,
+            ):
+                continue
+
+        metrics["mt5_terminal_processes"] = terminal_count
+
+    except Exception:
+        logger.warning(
+            "Some system metrics could not be collected."
+        )
+
+    return metrics
 
 
 # ============================================================
@@ -311,19 +408,19 @@ class BackendClient:
 
     @staticmethod
     def _url(path: str) -> str:
-
         if (
             not isinstance(path, str)
             or not path.startswith("/")
             or path.startswith("//")
             or "\\" in path
+            or "?" in path
+            or "#" in path
         ):
             raise ValueError("Invalid API path.")
 
         return BACKEND_URL + path
 
     def _authenticated_headers(self) -> dict[str, str]:
-
         if not self.worker_secret:
             raise AuthenticationError(
                 "Worker secret is not configured."
@@ -336,7 +433,6 @@ class BackendClient:
 
     @staticmethod
     def _parse_json(raw: bytes) -> dict[str, Any]:
-
         try:
             result = json.loads(raw.decode("utf-8"))
 
@@ -463,7 +559,6 @@ class BackendClient:
     # --------------------------------------------------------
 
     def enroll(self) -> None:
-
         if not ENROLLMENT_SECRET:
             raise ConfigurationError(
                 "Enrollment secret is not configured."
@@ -477,13 +572,22 @@ class BackendClient:
                 "worker_id": WORKER_ID,
                 "hostname": platform.node(),
                 "capacity": WORKER_CAPACITY,
-                "agent_version": AGENT_VERSION,
             },
             headers={
                 "X-Worker-Enrollment-Secret":
                     ENROLLMENT_SECRET,
             },
         )
+
+        returned_id = (
+            result.get("worker_id")
+            or result.get("agent_id")
+        )
+
+        if returned_id != WORKER_ID:
+            raise BackendError(
+                "Backend enrollment identity mismatch."
+            )
 
         secret = result.get("worker_secret")
 
@@ -514,14 +618,12 @@ class BackendClient:
     # --------------------------------------------------------
 
     def heartbeat(self) -> dict[str, Any]:
-
         return self._request(
             "POST",
             "/api/agent/heartbeat",
             json={
                 "worker_id": WORKER_ID,
                 "hostname": platform.node(),
-                "agent_version": AGENT_VERSION,
                 "metrics": collect_metrics(),
             },
         )
@@ -531,7 +633,6 @@ class BackendClient:
     # --------------------------------------------------------
 
     def assigned_accounts(self) -> list[dict[str, Any]]:
-
         result = self._request(
             "GET",
             "/api/agent/accounts",
@@ -551,7 +652,7 @@ class BackendClient:
                 "the configured worker capacity."
             )
 
-        validated = []
+        validated: list[dict[str, Any]] = []
 
         for account in accounts:
             if not isinstance(account, dict):
@@ -559,17 +660,16 @@ class BackendClient:
 
             account_id = account.get("id")
 
-            if (
-                isinstance(account_id, bool)
-                or not isinstance(account_id, int)
-                or account_id <= 0
-            ):
+            if not safe_integer(account_id, minimum=1):
                 logger.warning(
                     "Ignoring assignment with invalid account ID."
                 )
                 continue
 
-            if str(account.get("platform", "")).upper() != "MT5":
+            if (
+                str(account.get("platform", "")).upper()
+                != "MT5"
+            ):
                 logger.warning(
                     "Ignoring unsupported platform for account %s.",
                     account_id,
@@ -579,6 +679,19 @@ class BackendClient:
             if account.get("is_deleted"):
                 continue
 
+            mode = str(
+                account.get("mode", "")
+            ).strip().lower()
+
+            if mode not in {"demo", "live"}:
+                logger.warning(
+                    "Ignoring account %s with invalid account mode.",
+                    account_id,
+                )
+                continue
+
+            # Both DEMO and LIVE are valid assignment modes.
+            # No DEMO-only restriction is applied here.
             validated.append(
                 sanitize_data(account)
             )
@@ -586,7 +699,7 @@ class BackendClient:
         return validated
 
     # --------------------------------------------------------
-    # FUTURE CREDENTIAL RETRIEVAL
+    # CREDENTIAL RETRIEVAL
     # --------------------------------------------------------
 
     def account_credentials(
@@ -595,18 +708,20 @@ class BackendClient:
         *,
         runtime_ready: bool = False,
     ) -> dict[str, Any]:
+        """
+        Credential retrieval remains unavailable until a
+        separately tested isolated MT5 runtime is integrated.
+
+        Do not remove this gate merely to make the worker
+        appear operational.
+        """
 
         if not EXECUTION_RUNTIME_READY or not runtime_ready:
             raise RuntimeNotReadyError(
-                "Credential retrieval is disabled until "
-                "the isolated MT5 runtime is integrated."
+                "The isolated MT5 runtime is not integrated."
             )
 
-        if (
-            isinstance(account_id, bool)
-            or not isinstance(account_id, int)
-            or account_id <= 0
-        ):
+        if not safe_integer(account_id, minimum=1):
             raise ValueError("Invalid account ID.")
 
         result = self._request(
@@ -639,80 +754,19 @@ class BackendClient:
                 "Only MT5 credentials are supported."
             )
 
-        # The future runtime must consume this in memory.
-        # Never log, serialize or persist this response.
+        mode = str(result.get("mode", "")).lower()
+
+        if mode not in {"demo", "live"}:
+            raise BackendError(
+                "Credential response has an invalid account mode."
+            )
+
+        # The runtime must consume this result in memory only.
+        # Never log, serialize, cache or persist this response.
         return result
 
     def close(self) -> None:
         self.session.close()
-
-
-# ============================================================
-# SYSTEM METRICS
-# ============================================================
-
-def collect_metrics() -> dict[str, Any]:
-
-    metrics: dict[str, Any] = {
-        "cpu_count": os.cpu_count() or 1,
-        "process_count": 0,
-        "mt5_terminal_processes": 0,
-        "active_account_count": 0,
-        "connected_account_count": 0,
-        "execution_runtime_ready": EXECUTION_RUNTIME_READY,
-    }
-
-    if psutil is None:
-        return metrics
-
-    try:
-        metrics["cpu_percent"] = float(
-            psutil.cpu_percent(interval=None)
-        )
-
-        memory = psutil.virtual_memory()
-
-        metrics["memory_total_bytes"] = int(memory.total)
-        metrics["memory_available_bytes"] = int(memory.available)
-        metrics["memory_percent"] = float(memory.percent)
-
-        metrics["process_count"] = len(psutil.pids())
-
-        system_drive = os.environ.get(
-            "SystemDrive", "C:"
-        )
-
-        disk = psutil.disk_usage(system_drive + "\\")
-        metrics["disk_free_bytes"] = int(disk.free)
-
-        terminal_count = 0
-
-        for process in psutil.process_iter(["name"]):
-            try:
-                name = (
-                    process.info.get("name") or ""
-                ).lower()
-
-                if name in {
-                    "terminal.exe",
-                    "terminal64.exe",
-                }:
-                    terminal_count += 1
-
-            except (
-                psutil.NoSuchProcess,
-                psutil.AccessDenied,
-            ):
-                continue
-
-        metrics["mt5_terminal_processes"] = terminal_count
-
-    except Exception:
-        logger.warning(
-            "Some system metrics could not be collected."
-        )
-
-    return metrics
 
 
 # ============================================================
@@ -721,31 +775,41 @@ def collect_metrics() -> dict[str, Any]:
 
 class AccountAssignmentTracker:
 
+    FINGERPRINT_FIELDS = (
+        "id",
+        "platform",
+        "mode",
+        "broker",
+        "server",
+        "symbol",
+        "desired_state",
+        "risk_settings",
+        "settings",
+        "live_trading_allowed",
+        "credential_ready",
+        "credential_version",
+        "telemetry",
+    )
+
     def __init__(self):
         self.accounts: dict[int, dict[str, Any]] = {}
         self.fingerprints: dict[int, str] = {}
 
-    @staticmethod
+    @classmethod
     def _fingerprint(
+        cls,
         account: dict[str, Any],
     ) -> str:
-
         safe_fields = {
-            "id": account.get("id"),
-            "platform": account.get("platform"),
-            "mode": account.get("mode"),
-            "broker": account.get("broker"),
-            "server": account.get("server"),
-            "is_deleted": account.get("is_deleted"),
-            "settings": sanitize_data(
-                account.get("settings")
-            ),
+            field: sanitize_data(account.get(field))
+            for field in cls.FINGERPRINT_FIELDS
         }
 
         encoded = json.dumps(
             safe_fields,
             sort_keys=True,
             separators=(",", ":"),
+            ensure_ascii=False,
             default=str,
         ).encode("utf-8")
 
@@ -755,21 +819,19 @@ class AccountAssignmentTracker:
         self,
         accounts: list[dict[str, Any]],
     ) -> None:
-
         new_accounts: dict[int, dict[str, Any]] = {}
         new_fingerprints: dict[int, str] = {}
 
         for account in accounts:
             account_id = account.get("id")
 
-            if (
-                isinstance(account_id, bool)
-                or not isinstance(account_id, int)
-                or account_id <= 0
-            ):
+            if not safe_integer(account_id, minimum=1):
                 continue
 
-            if str(account.get("platform", "")).upper() != "MT5":
+            if (
+                str(account.get("platform", "")).upper()
+                != "MT5"
+            ):
                 continue
 
             if account.get("is_deleted"):
@@ -778,7 +840,6 @@ class AccountAssignmentTracker:
             safe_account = sanitize_data(account)
 
             new_accounts[account_id] = safe_account
-
             new_fingerprints[account_id] = (
                 self._fingerprint(safe_account)
             )
@@ -812,7 +873,10 @@ class AccountAssignmentTracker:
         self.fingerprints = new_fingerprints
 
     def snapshot(self) -> list[dict[str, Any]]:
-        return list(self.accounts.values())
+        return [
+            dict(account)
+            for account in self.accounts.values()
+        ]
 
     def account_ids(self) -> list[int]:
         return sorted(self.accounts)
@@ -836,7 +900,6 @@ class GoldScalperWorker:
         self.last_assignment_poll = 0.0
 
     def startup(self) -> None:
-
         logger.info(
             "Starting Gold Scalper worker %s",
             WORKER_ID,
@@ -844,10 +907,9 @@ class GoldScalperWorker:
 
         logger.info("Machine: %s", platform.node())
         logger.info("Agent version: %s", AGENT_VERSION)
-        logger.info("Configured capacity: %s", WORKER_CAPACITY)
         logger.info(
-            "Execution runtime ready: %s",
-            EXECUTION_RUNTIME_READY,
+            "Configured capacity: %s",
+            WORKER_CAPACITY,
         )
 
         self.backend.heartbeat()
@@ -858,7 +920,6 @@ class GoldScalperWorker:
         self.refresh_assignments()
 
     def heartbeat_cycle(self) -> None:
-
         now = time.monotonic()
 
         if now - self.last_heartbeat < HEARTBEAT_INTERVAL:
@@ -870,7 +931,6 @@ class GoldScalperWorker:
         logger.info("Worker heartbeat accepted.")
 
     def refresh_assignments(self) -> None:
-
         accounts = self.backend.assigned_accounts()
 
         self.assignments.update(accounts)
@@ -881,27 +941,27 @@ class GoldScalperWorker:
             self.assignments.count(),
         )
 
-        # No credentials are retrieved here.
-        # No MT5 terminals are started here.
+        # Account execution is deliberately not claimed here.
+        # The MT5 runtime must be integrated separately.
 
     def assignment_cycle(self) -> None:
-
         now = time.monotonic()
 
-        if now - self.last_assignment_poll < ASSIGNMENT_INTERVAL:
+        if (
+            now - self.last_assignment_poll
+            < ASSIGNMENT_INTERVAL
+        ):
             return
 
         self.refresh_assignments()
 
     def run(self) -> None:
-
         try:
             self.startup()
 
             logger.info("Worker service is running.")
 
             while not self.stop_event.is_set():
-
                 try:
                     self.heartbeat_cycle()
                     self.assignment_cycle()
@@ -929,12 +989,11 @@ class GoldScalperWorker:
         finally:
             self.shutdown()
 
-    def stop(self, *_args) -> None:
+    def stop(self, *_args: Any) -> None:
         logger.info("Worker shutdown requested.")
         self.stop_event.set()
 
     def shutdown(self) -> None:
-
         logger.info("Stopping Gold Scalper worker.")
 
         try:
@@ -953,7 +1012,6 @@ class GoldScalperWorker:
 # ============================================================
 
 def main() -> int:
-
     if os.name != "nt":
         print(
             "This worker must run on Windows.",
@@ -962,7 +1020,7 @@ def main() -> int:
         return 2
 
     parser = argparse.ArgumentParser(
-        description="Gold Scalper Windows execution worker"
+        description="Gold Scalper Windows worker"
     )
 
     parser.add_argument(
@@ -985,9 +1043,8 @@ def main() -> int:
             enrollment_mode=args.enroll
         )
 
-        backend = BackendClient()
-
         if args.enroll:
+            backend = BackendClient()
             try:
                 backend.enroll()
             finally:
