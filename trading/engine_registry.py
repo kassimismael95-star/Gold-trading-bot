@@ -1,29 +1,34 @@
 """
-Gold Scalper AI
+GOLD SCALPER AI
 File: trading/engine_registry.py
 
-Per-account trading engine registry.
+PER-ACCOUNT TRADING ENGINE REGISTRY
 
 Responsibilities:
 - Maintain isolated engine instances per account.
 - Provide callbacks for AccountManager.
 - Start and stop each account's engine independently.
 - Require successful broker-position reconciliation before startup.
+- Verify that startup uses the same positions that were reconciled.
 
 The original trading engine is injected through engine_factory.
-No strategy, lot sizing, trading thresholds, or entry rules are defined here.
+
+No strategy, lot sizing, trading thresholds, or entry rules
+are defined or modified here.
 """
 
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import logging
+
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("gold_scalper.engine_registry")
 
 EngineFactory = Callable[[str, dict[str, Any]], Any]
 Callback = Callable[..., Any]
@@ -36,6 +41,8 @@ class EngineRecord:
 
     running: bool = False
     reconciled: bool = False
+    reconciled_positions: Optional[list[dict[str, Any]]] = None
+
     last_error: Optional[str] = None
 
     lock: asyncio.Lock = field(
@@ -65,27 +72,40 @@ class EngineRegistry:
         self,
         engine_factory: EngineFactory,
     ) -> None:
+
         if not callable(engine_factory):
-            raise ValueError("engine_factory must be callable")
+            raise ValueError(
+                "engine_factory must be callable"
+            )
 
         self.engine_factory = engine_factory
 
         self._records: dict[str, EngineRecord] = {}
+
         self._registry_lock = asyncio.Lock()
 
-    # ---------------------------------------------------------
+        self._shutdown = False
+
+    # =========================================================
     # NORMALISATION AND VALIDATION
-    # ---------------------------------------------------------
+    # =========================================================
 
     @staticmethod
-    def _normalise_account_id(account_id: str) -> str:
+    def _normalise_account_id(
+        account_id: str,
+    ) -> str:
+
         if account_id is None:
-            raise ValueError("account_id is required")
+            raise ValueError(
+                "account_id is required"
+            )
 
         account_id = str(account_id).strip()
 
         if not account_id:
-            raise ValueError("account_id cannot be empty")
+            raise ValueError(
+                "account_id cannot be empty"
+            )
 
         return account_id
 
@@ -106,7 +126,29 @@ class EngineRegistry:
                 "Account snapshot must contain broker positions as a list"
             )
 
-        return snapshot
+        try:
+            return copy.deepcopy(snapshot)
+
+        except Exception as exc:
+            raise ValueError(
+                "Account snapshot could not be copied safely"
+            ) from exc
+
+    @staticmethod
+    def _validate_snapshot_account(
+        account_id: str,
+        snapshot: dict[str, Any],
+    ) -> None:
+
+        snapshot_account_id = snapshot.get("account_id")
+
+        if snapshot_account_id is None:
+            return
+
+        if str(snapshot_account_id).strip() != account_id:
+            raise ValueError(
+                "Account snapshot belongs to a different account"
+            )
 
     @staticmethod
     def _check_result(
@@ -116,7 +158,8 @@ class EngineRegistry:
         """
         Reject explicit failure responses.
 
-        None is accepted for engines that report failures through exceptions.
+        None is accepted for engines that report failures
+        through exceptions.
         """
 
         if result is False:
@@ -142,8 +185,8 @@ class EngineRegistry:
                     )
                 )
 
+    @staticmethod
     async def _invoke(
-        self,
         callback: Optional[Callback],
         *args: Any,
     ) -> Any:
@@ -163,7 +206,9 @@ class EngineRegistry:
         account_id: str,
     ) -> EngineRecord:
 
-        account_id = self._normalise_account_id(account_id)
+        account_id = self._normalise_account_id(
+            account_id
+        )
 
         record = self._records.get(account_id)
 
@@ -175,24 +220,16 @@ class EngineRegistry:
         return record
 
     @staticmethod
-    def _validate_snapshot_account(
-        account_id: str,
-        snapshot: dict[str, Any],
+    def _invalidate_reconciliation(
+        record: EngineRecord,
     ) -> None:
 
-        snapshot_account_id = snapshot.get("account_id")
+        record.reconciled = False
+        record.reconciled_positions = None
 
-        if (
-            snapshot_account_id is not None
-            and str(snapshot_account_id).strip() != account_id
-        ):
-            raise ValueError(
-                "Account snapshot belongs to a different account"
-            )
-
-    # ---------------------------------------------------------
+    # =========================================================
     # ENGINE CREATION
-    # ---------------------------------------------------------
+    # =========================================================
 
     async def create_engine(
         self,
@@ -200,18 +237,25 @@ class EngineRegistry:
         account_snapshot: dict[str, Any],
     ) -> dict[str, Any]:
 
-        account_id = self._normalise_account_id(account_id)
+        account_id = self._normalise_account_id(
+            account_id
+        )
 
-        account_snapshot = self._validate_snapshot(
+        snapshot = self._validate_snapshot(
             account_snapshot
         )
 
         self._validate_snapshot_account(
             account_id,
-            account_snapshot,
+            snapshot,
         )
 
         async with self._registry_lock:
+
+            if self._shutdown:
+                raise RuntimeError(
+                    "Engine registry has been shut down"
+                )
 
             existing = self._records.get(account_id)
 
@@ -223,10 +267,12 @@ class EngineRegistry:
                     "already_registered": True,
                 }
 
+            # The factory is called once while the registry lock
+            # protects against duplicate account creation.
             engine = await self._invoke(
                 self.engine_factory,
                 account_id,
-                dict(account_snapshot),
+                copy.deepcopy(snapshot),
             )
 
             if engine is None:
@@ -234,10 +280,12 @@ class EngineRegistry:
                     "engine_factory returned no engine instance"
                 )
 
-            self._records[account_id] = EngineRecord(
+            record = EngineRecord(
                 account_id=account_id,
                 engine=engine,
             )
+
+            self._records[account_id] = record
 
         logger.info(
             "Trading engine registered for account %s",
@@ -250,9 +298,9 @@ class EngineRegistry:
             "created": True,
         }
 
-    # ---------------------------------------------------------
+    # =========================================================
     # BROKER POSITION RECONCILIATION
-    # ---------------------------------------------------------
+    # =========================================================
 
     async def reconcile_account(
         self,
@@ -262,11 +310,15 @@ class EngineRegistry:
         """
         Reconcile the engine against broker-confirmed positions.
 
-        A failed reconciliation always leaves the engine
-        ineligible for startup.
+        Startup remains blocked if reconciliation fails.
+
+        The exact reconciled position snapshot is saved. Startup
+        must receive the same positions before it can proceed.
         """
 
-        account_id = self._normalise_account_id(account_id)
+        account_id = self._normalise_account_id(
+            account_id
+        )
 
         snapshot = self._validate_snapshot(snapshot)
 
@@ -278,6 +330,19 @@ class EngineRegistry:
         record = self._get_record(account_id)
 
         async with record.lock:
+
+            if record.running:
+                return {
+                    "success": False,
+                    "account_id": account_id,
+                    "positions_reconciled": False,
+                    "error": (
+                        "Cannot reconcile a running engine; "
+                        "stop it before reconciliation"
+                    ),
+                }
+
+            self._invalidate_reconciliation(record)
 
             try:
                 method = getattr(
@@ -292,7 +357,9 @@ class EngineRegistry:
                         "startup is blocked"
                     )
 
-                positions = snapshot["positions"]
+                positions = copy.deepcopy(
+                    snapshot["positions"]
+                )
 
                 result = await self._invoke(
                     method,
@@ -302,6 +369,11 @@ class EngineRegistry:
                 self._check_result(
                     result,
                     "reconcile broker positions",
+                )
+
+                # Store only after the engine confirms success.
+                record.reconciled_positions = copy.deepcopy(
+                    positions
                 )
 
                 record.reconciled = True
@@ -321,7 +393,8 @@ class EngineRegistry:
 
             except Exception as exc:
 
-                record.reconciled = False
+                self._invalidate_reconciliation(record)
+
                 record.last_error = str(exc)
 
                 logger.exception(
@@ -336,9 +409,9 @@ class EngineRegistry:
                     "error": str(exc),
                 }
 
-    # ---------------------------------------------------------
+    # =========================================================
     # ENGINE STARTUP
-    # ---------------------------------------------------------
+    # =========================================================
 
     async def start_account(
         self,
@@ -349,11 +422,18 @@ class EngineRegistry:
         Start one account engine.
 
         Successful broker-position reconciliation is mandatory.
+
+        The supplied startup positions must match the positions
+        that were successfully reconciled.
         """
 
-        account_id = self._normalise_account_id(account_id)
+        account_id = self._normalise_account_id(
+            account_id
+        )
 
-        snapshot = self._validate_snapshot(snapshot)
+        snapshot = self._validate_snapshot(
+            snapshot
+        )
 
         self._validate_snapshot_account(
             account_id,
@@ -381,6 +461,21 @@ class EngineRegistry:
                         "Engine has not successfully reconciled "
                         "broker positions"
                     ),
+                }
+
+            if record.reconciled_positions != snapshot["positions"]:
+                self._invalidate_reconciliation(record)
+
+                record.last_error = (
+                    "Startup positions differ from the "
+                    "successfully reconciled broker positions"
+                )
+
+                return {
+                    "success": False,
+                    "account_id": account_id,
+                    "running": False,
+                    "error": record.last_error,
                 }
 
             method = getattr(
@@ -433,7 +528,7 @@ class EngineRegistry:
                 )
 
                 # A start operation may have partially succeeded
-                # before raising an exception. Attempt a safe rollback.
+                # before raising. Attempt a safe rollback.
                 stop_method = getattr(
                     record.engine,
                     "stop",
@@ -456,9 +551,9 @@ class EngineRegistry:
 
                     except Exception as stop_exc:
 
-                        # The actual engine state is uncertain.
-                        # Keep it marked as running so another start
-                        # or unsafe removal cannot occur.
+                        # Actual engine state is uncertain.
+                        # Keep it marked as running to prevent
+                        # duplicate startup or unsafe removal.
                         record.running = True
 
                         record.last_error = (
@@ -467,7 +562,8 @@ class EngineRegistry:
                         )
 
                         logger.exception(
-                            "Engine startup rollback failed for account %s",
+                            "Engine startup rollback failed "
+                            "for account %s",
                             account_id,
                         )
 
@@ -475,7 +571,8 @@ class EngineRegistry:
                     record.running = True
 
                     record.last_error = (
-                        f"Startup failed and no stop() method exists: {exc}"
+                        "Startup failed and no stop() method exists: "
+                        f"{exc}"
                     )
 
                 return {
@@ -485,16 +582,18 @@ class EngineRegistry:
                     "error": record.last_error,
                 }
 
-    # ---------------------------------------------------------
+    # =========================================================
     # ENGINE STOP
-    # ---------------------------------------------------------
+    # =========================================================
 
     async def stop_account(
         self,
         account_id: str,
     ) -> dict[str, Any]:
 
-        account_id = self._normalise_account_id(account_id)
+        account_id = self._normalise_account_id(
+            account_id
+        )
 
         record = self._get_record(account_id)
 
@@ -537,6 +636,9 @@ class EngineRegistry:
                 record.running = False
                 record.last_error = None
 
+                # A new startup must reconcile again.
+                self._invalidate_reconciliation(record)
+
                 logger.info(
                     "Trading engine stopped for account %s",
                     account_id,
@@ -550,8 +652,8 @@ class EngineRegistry:
 
             except Exception as exc:
 
-                # Do not report a successful stop when the engine
-                # has rejected the operation or raised an exception.
+                # Do not claim the engine stopped when its
+                # stop operation failed.
                 record.running = True
                 record.last_error = str(exc)
 
@@ -567,9 +669,9 @@ class EngineRegistry:
                     "error": str(exc),
                 }
 
-    # ---------------------------------------------------------
+    # =========================================================
     # ACCOUNT REMOVAL
-    # ---------------------------------------------------------
+    # =========================================================
 
     async def remove_account(
         self,
@@ -579,7 +681,9 @@ class EngineRegistry:
         Remove an engine only after it has stopped successfully.
         """
 
-        account_id = self._normalise_account_id(account_id)
+        account_id = self._normalise_account_id(
+            account_id
+        )
 
         record = self._get_record(account_id)
 
@@ -660,9 +764,9 @@ class EngineRegistry:
             "removed": True,
         }
 
-    # ---------------------------------------------------------
+    # =========================================================
     # STATUS
-    # ---------------------------------------------------------
+    # =========================================================
 
     def get_status(
         self,
@@ -690,9 +794,9 @@ class EngineRegistry:
             for record in list(self._records.values())
         ]
 
-    # ---------------------------------------------------------
+    # =========================================================
     # ACCOUNT MANAGER CALLBACKS
-    # ---------------------------------------------------------
+    # =========================================================
 
     async def account_manager_reconcile_callback(
         self,
@@ -705,11 +809,13 @@ class EngineRegistry:
         Create the account engine if necessary, then reconcile
         the current broker-confirmed positions.
 
-        A failed reconciliation raises an exception so the
+        Failed reconciliation raises an exception so the
         AccountManager cannot continue with startup.
         """
 
-        account_id = self._normalise_account_id(account_id)
+        account_id = self._normalise_account_id(
+            account_id
+        )
 
         snapshot = self._validate_snapshot(snapshot)
 
@@ -718,7 +824,10 @@ class EngineRegistry:
             snapshot,
         )
 
-        if account_id not in self._records:
+        async with self._registry_lock:
+            exists = account_id in self._records
+
+        if not exists:
             await self.create_engine(
                 account_id,
                 snapshot,
@@ -747,12 +856,13 @@ class EngineRegistry:
         """
         AccountManager startup callback.
 
-        AccountManager already invokes the reconciliation callback
-        before this callback. Do not reconcile the same snapshot
-        a second time here.
+        AccountManager should invoke the reconciliation callback
+        before this callback.
         """
 
-        account_id = self._normalise_account_id(account_id)
+        account_id = self._normalise_account_id(
+            account_id
+        )
 
         snapshot = self._validate_snapshot(snapshot)
 
@@ -784,9 +894,14 @@ class EngineRegistry:
         AccountManager stop callback.
         """
 
-        account_id = self._normalise_account_id(account_id)
+        account_id = self._normalise_account_id(
+            account_id
+        )
 
-        if account_id not in self._records:
+        async with self._registry_lock:
+            exists = account_id in self._records
+
+        if not exists:
             return {
                 "success": True,
                 "account_id": account_id,
@@ -794,7 +909,9 @@ class EngineRegistry:
                 "engine_not_registered": True,
             }
 
-        result = await self.stop_account(account_id)
+        result = await self.stop_account(
+            account_id
+        )
 
         if not result.get("success"):
             raise RuntimeError(
@@ -806,9 +923,9 @@ class EngineRegistry:
 
         return result
 
-    # ---------------------------------------------------------
+    # =========================================================
     # SHUTDOWN
-    # ---------------------------------------------------------
+    # =========================================================
 
     async def shutdown(self) -> dict[str, Any]:
         """
@@ -816,19 +933,29 @@ class EngineRegistry:
 
         One account's failure does not prevent attempts to stop
         the remaining account engines.
+
+        Failed engines remain registered so their state is not
+        silently discarded.
         """
+
+        async with self._registry_lock:
+            self._shutdown = True
+            account_ids = list(self._records.keys())
 
         results = []
 
-        account_ids = list(self._records.keys())
-
         for account_id in account_ids:
 
-            if account_id not in self._records:
+            async with self._registry_lock:
+                exists = account_id in self._records
+
+            if not exists:
                 continue
 
             try:
-                result = await self.stop_account(account_id)
+                result = await self.stop_account(
+                    account_id
+                )
 
                 results.append(result)
 
