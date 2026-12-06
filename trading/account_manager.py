@@ -2,7 +2,7 @@
 GOLD SCALPER AI
 File: trading/account_manager.py
 
-Multi-account orchestration layer.
+MULTI-ACCOUNT ORCHESTRATION LAYER
 
 Coordinates isolated MT5 account connections and injected trading engines.
 
@@ -22,12 +22,14 @@ Broker credentials are passed only to MT5Connector.
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import logging
 import math
 import time
 
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, Callable, Optional
 
 from trading.mt5_connector import MT5Connector
@@ -47,7 +49,9 @@ class AccountRuntime:
     registered: bool = False
     connected: bool = False
     readiness_verified: bool = False
+
     trading_enabled: bool = False
+    engine_state_uncertain: bool = False
 
     last_check_time: Optional[float] = None
     last_error: Optional[str] = None
@@ -58,11 +62,6 @@ class AccountRuntime:
         default_factory=list
     )
     price_snapshot: Optional[dict[str, Any]] = None
-
-    lock: asyncio.Lock = field(
-        default_factory=asyncio.Lock,
-        repr=False,
-    )
 
 
 class AccountManager:
@@ -96,7 +95,13 @@ class AccountManager:
         self.stop_callback = stop_callback
 
         self._accounts: dict[str, AccountRuntime] = {}
+
         self._registry_lock = asyncio.Lock()
+
+        # Separate lifecycle locks prevent one account's connector
+        # operations from blocking unrelated accounts.
+        self._account_locks: dict[str, asyncio.Lock] = {}
+
         self._shutdown = False
 
     # ========================================================
@@ -104,13 +109,23 @@ class AccountManager:
     # ========================================================
 
     @staticmethod
-    def _validate_text(value: Any, name: str) -> str:
+    def _validate_text(
+        value: Any,
+        name: str,
+    ) -> str:
+
         if not isinstance(value, str) or not value.strip():
-            raise ValueError(f"{name} is required")
+            raise ValueError(
+                f"{name} is required"
+            )
+
         return value.strip()
 
     @staticmethod
-    def _validate_timeout(value: Any) -> float:
+    def _validate_timeout(
+        value: Any,
+    ) -> float:
+
         if isinstance(value, bool):
             raise ValueError(
                 "timeout must be a positive finite number"
@@ -118,6 +133,7 @@ class AccountManager:
 
         try:
             timeout = float(value)
+
         except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError(
                 "timeout must be a positive finite number"
@@ -140,32 +156,60 @@ class AccountManager:
                 "MT5 credentials must be a non-empty dictionary"
             )
 
-        if not all(isinstance(key, str) for key in credentials):
+        if not all(
+            isinstance(key, str)
+            for key in credentials
+        ):
             raise ValueError(
                 "Credential field names must be strings"
             )
 
-        return dict(credentials)
+        try:
+            return copy.deepcopy(credentials)
+
+        except Exception as exc:
+            raise ValueError(
+                "MT5 credentials could not be copied safely"
+            ) from exc
 
     @staticmethod
-    def _validate_settings(settings: Any) -> dict[str, Any]:
+    def _validate_settings(
+        settings: Any,
+    ) -> dict[str, Any]:
+
         if settings is None:
             return {}
 
         if not isinstance(settings, dict):
-            raise ValueError("settings must be a dictionary")
+            raise ValueError(
+                "settings must be a dictionary"
+            )
 
-        return dict(settings)
+        try:
+            return copy.deepcopy(settings)
+
+        except Exception as exc:
+            raise ValueError(
+                "Account settings could not be copied safely"
+            ) from exc
 
     @staticmethod
-    def _check_result(result: Any, operation: str) -> None:
+    def _check_result(
+        result: Any,
+        operation: str,
+    ) -> None:
+
         if result is False:
-            raise RuntimeError(f"{operation} was rejected")
+            raise RuntimeError(
+                f"{operation} was rejected"
+            )
 
         if isinstance(result, dict):
+
             if result.get("success") is False:
                 raise RuntimeError(
-                    result.get("error") or f"{operation} failed"
+                    result.get("error")
+                    or f"{operation} failed"
                 )
 
             if result.get("accepted") is False:
@@ -182,17 +226,23 @@ class AccountManager:
     ) -> tuple[dict, list, Optional[dict]]:
 
         if not isinstance(snapshot, dict):
-            raise RuntimeError("Invalid broker snapshot")
+            raise RuntimeError(
+                "Invalid broker snapshot"
+            )
 
         account_data = snapshot.get("account")
         positions_data = snapshot.get("positions")
         price_data = snapshot.get("price")
 
         if not isinstance(account_data, dict):
-            raise RuntimeError("Broker account data unavailable")
+            raise RuntimeError(
+                "Broker account data unavailable"
+            )
 
         if not isinstance(positions_data, list):
-            raise RuntimeError("Broker positions data unavailable")
+            raise RuntimeError(
+                "Broker positions data unavailable"
+            )
 
         if any(
             not isinstance(position, dict)
@@ -203,13 +253,25 @@ class AccountManager:
             )
 
         if verify_price and not isinstance(price_data, dict):
-            raise RuntimeError("Broker price data unavailable")
+            raise RuntimeError(
+                "Broker price data unavailable"
+            )
 
-        return (
-            dict(account_data),
-            [dict(position) for position in positions_data],
-            dict(price_data) if isinstance(price_data, dict) else None,
-        )
+        try:
+            return (
+                copy.deepcopy(account_data),
+                copy.deepcopy(positions_data),
+                (
+                    copy.deepcopy(price_data)
+                    if isinstance(price_data, dict)
+                    else None
+                ),
+            )
+
+        except Exception as exc:
+            raise RuntimeError(
+                "Broker snapshot could not be copied safely"
+            ) from exc
 
     # ========================================================
     # CALLBACK EXECUTION
@@ -227,7 +289,10 @@ class AccountManager:
         if inspect.iscoroutinefunction(callback):
             return await callback(*args)
 
-        result = await asyncio.to_thread(callback, *args)
+        result = await asyncio.to_thread(
+            callback,
+            *args,
+        )
 
         if inspect.isawaitable(result):
             return await result
@@ -235,10 +300,29 @@ class AccountManager:
         return result
 
     # ========================================================
-    # INTERNAL LOOKUP
+    # INTERNAL LOCKS AND LOOKUP
     # ========================================================
 
-    def _get_runtime(self, account_id: str) -> AccountRuntime:
+    async def _get_account_lock(
+        self,
+        account_id: str,
+    ) -> asyncio.Lock:
+
+        async with self._registry_lock:
+
+            lock = self._account_locks.get(account_id)
+
+            if lock is None:
+                lock = asyncio.Lock()
+                self._account_locks[account_id] = lock
+
+            return lock
+
+    def _get_runtime(
+        self,
+        account_id: str,
+    ) -> AccountRuntime:
+
         account_id = self._validate_text(
             account_id,
             "account_id",
@@ -254,6 +338,7 @@ class AccountManager:
         return runtime
 
     def _ensure_available(self) -> None:
+
         if self._shutdown:
             raise RuntimeError(
                 "AccountManager is shutting down"
@@ -282,12 +367,16 @@ class AccountManager:
 
         try:
             signature = inspect.signature(method)
+
             parameters = signature.parameters
+
             accepts_kwargs = any(
                 parameter.kind == inspect.Parameter.VAR_KEYWORD
                 for parameter in parameters.values()
             )
+
         except (TypeError, ValueError):
+
             parameters = {}
             accepts_kwargs = True
 
@@ -299,15 +388,21 @@ class AccountManager:
 
         if "symbol" in parameters or accepts_kwargs:
             kwargs["symbol"] = symbol
+
         else:
-            settings = dict(settings)
-            settings["symbol"] = symbol
-            kwargs["settings"] = settings
+            updated_settings = copy.deepcopy(settings)
+            updated_settings["symbol"] = symbol
+            kwargs["settings"] = updated_settings
 
         if "platform" in parameters or accepts_kwargs:
             kwargs["platform"] = "MT5"
 
-        result = method(**kwargs)
+        if inspect.iscoroutinefunction(method):
+            return await method(**kwargs)
+
+        result = await asyncio.to_thread(
+            partial(method, **kwargs)
+        )
 
         if inspect.isawaitable(result):
             return await result
@@ -334,7 +429,12 @@ class AccountManager:
             account_id,
             "account_id",
         )
-        symbol = self._validate_text(symbol, "symbol")
+
+        symbol = self._validate_text(
+            symbol,
+            "symbol",
+        )
+
         timeout = self._validate_timeout(timeout)
 
         if bridge_url is not None or api_key is not None:
@@ -346,46 +446,64 @@ class AccountManager:
         private_credentials = self._validate_credentials(
             credentials
         )
-        private_settings = self._validate_settings(settings)
+
+        private_settings = self._validate_settings(
+            settings
+        )
+
         private_settings["timeout"] = timeout
 
-        async with self._registry_lock:
-            self._ensure_available()
+        account_lock = await self._get_account_lock(
+            account_id
+        )
 
-            existing = self._accounts.get(account_id)
+        async with account_lock:
+
+            async with self._registry_lock:
+                self._ensure_available()
+
+                existing = self._accounts.get(account_id)
 
             if existing is not None:
-                async with existing.lock:
-                    if existing.trading_enabled:
-                        raise RuntimeError(
-                            "Stop trading before replacing "
-                            "account configuration"
-                        )
 
-                    disconnect_result = (
-                        await self.connector.disconnect_account(
-                            account_id
-                        )
-                    )
-                    self._check_result(
-                        disconnect_result,
-                        "Existing account disconnection",
+                if existing.trading_enabled:
+                    raise RuntimeError(
+                        "Stop trading before replacing "
+                        "account configuration"
                     )
 
-                    existing.connected = False
-                    existing.readiness_verified = False
-
-                    remove_result = (
-                        await self.connector.remove_account(
-                            account_id
-                        )
+                disconnect_result = (
+                    await self.connector.disconnect_account(
+                        account_id
                     )
-                    self._check_result(
-                        remove_result,
-                        "Existing connector account removal",
-                    )
+                )
 
-                    self._accounts.pop(account_id, None)
+                self._check_result(
+                    disconnect_result,
+                    "Existing account disconnection",
+                )
+
+                existing.connected = False
+                existing.readiness_verified = False
+
+                remove_result = (
+                    await self.connector.remove_account(
+                        account_id
+                    )
+                )
+
+                self._check_result(
+                    remove_result,
+                    "Existing connector account removal",
+                )
+
+                async with self._registry_lock:
+
+                    if self._accounts.get(account_id) is existing:
+                        self._accounts.pop(account_id, None)
+
+            async with self._registry_lock:
+                self._ensure_available()
 
             registration_result = (
                 await self._register_connector_account(
@@ -408,7 +526,43 @@ class AccountManager:
                 registered=True,
             )
 
-            self._accounts[account_id] = runtime
+            async with self._registry_lock:
+
+                if self._shutdown:
+                    # The connector was registered while shutdown
+                    # began. Do not publish an unmanaged runtime.
+                    registration_interrupted = True
+
+                else:
+                    registration_interrupted = False
+                    self._accounts[account_id] = runtime
+
+            if registration_interrupted:
+
+                try:
+                    await self.connector.disconnect_account(
+                        account_id
+                    )
+
+                    await self.connector.remove_account(
+                        account_id
+                    )
+
+                except Exception:
+                    logger.exception(
+                        "Could not clean up registration interrupted "
+                        "by shutdown for account %s",
+                        account_id,
+                    )
+
+                raise RuntimeError(
+                    "AccountManager shut down during account registration"
+                )
+
+        logger.info(
+            "MT5 account registered: %s",
+            account_id,
+        )
 
         return {
             "success": True,
@@ -428,11 +582,21 @@ class AccountManager:
         verify_price: bool = True,
     ) -> dict[str, Any]:
 
-        self._ensure_available()
-        runtime = self._get_runtime(account_id)
+        account_id = self._validate_text(
+            account_id,
+            "account_id",
+        )
 
-        async with runtime.lock:
+        account_lock = await self._get_account_lock(
+            account_id
+        )
+
+        async with account_lock:
+
             self._ensure_available()
+
+            runtime = self._get_runtime(account_id)
+
             return await self._connect_locked(
                 runtime,
                 verify_price,
@@ -453,6 +617,7 @@ class AccountManager:
                     runtime.account_id
                 )
             )
+
             self._check_result(
                 connection_result,
                 "Broker connection",
@@ -468,7 +633,11 @@ class AccountManager:
                 )
 
             snapshot = await client.get_broker_snapshot(
-                symbol=runtime.symbol if verify_price else None
+                symbol=(
+                    runtime.symbol
+                    if verify_price
+                    else None
+                )
             )
 
             (
@@ -499,14 +668,15 @@ class AccountManager:
             }
 
         except Exception as exc:
+
             runtime.connected = False
             runtime.readiness_verified = False
             runtime.last_check_time = time.time()
             runtime.last_error = str(exc)
 
-            # Do not set trading_enabled=False here.
-            # A failed connection check does not prove that the
-            # trading engine has stopped.
+            # A failed connection check does not prove that
+            # the trading engine has stopped.
+            # Never change trading_enabled here.
 
             logger.warning(
                 "Account readiness failed for %s: %s",
@@ -520,6 +690,9 @@ class AccountManager:
                 "connected": False,
                 "readiness_verified": False,
                 "trading_enabled": runtime.trading_enabled,
+                "engine_state_uncertain": (
+                    runtime.engine_state_uncertain
+                ),
                 "error": str(exc),
             }
 
@@ -532,11 +705,20 @@ class AccountManager:
         account_id: str,
     ) -> dict[str, Any]:
 
-        self._ensure_available()
-        runtime = self._get_runtime(account_id)
+        account_id = self._validate_text(
+            account_id,
+            "account_id",
+        )
 
-        async with runtime.lock:
+        account_lock = await self._get_account_lock(
+            account_id
+        )
+
+        async with account_lock:
+
             self._ensure_available()
+
+            runtime = self._get_runtime(account_id)
 
             try:
                 client = await self.connector.get_client(
@@ -579,6 +761,7 @@ class AccountManager:
                 }
 
             except Exception as exc:
+
                 runtime.readiness_verified = False
                 runtime.last_check_time = time.time()
                 runtime.last_error = str(exc)
@@ -589,6 +772,9 @@ class AccountManager:
                     "connected": runtime.connected,
                     "readiness_verified": False,
                     "trading_enabled": runtime.trading_enabled,
+                    "engine_state_uncertain": (
+                        runtime.engine_state_uncertain
+                    ),
                     "error": str(exc),
                 }
 
@@ -602,13 +788,14 @@ class AccountManager:
     ) -> dict[str, Any]:
 
         return {
-            "account": dict(runtime.account_snapshot or {}),
-            "positions": [
-                dict(position)
-                for position in runtime.positions_snapshot
-            ],
+            "account": copy.deepcopy(
+                runtime.account_snapshot or {}
+            ),
+            "positions": copy.deepcopy(
+                runtime.positions_snapshot
+            ),
             "price": (
-                dict(runtime.price_snapshot)
+                copy.deepcopy(runtime.price_snapshot)
                 if runtime.price_snapshot is not None
                 else None
             ),
@@ -624,17 +811,29 @@ class AccountManager:
         account_id: str,
     ) -> dict[str, Any]:
 
-        self._ensure_available()
-        runtime = self._get_runtime(account_id)
+        account_id = self._validate_text(
+            account_id,
+            "account_id",
+        )
 
-        async with runtime.lock:
+        account_lock = await self._get_account_lock(
+            account_id
+        )
+
+        async with account_lock:
+
             self._ensure_available()
+
+            runtime = self._get_runtime(account_id)
 
             if runtime.trading_enabled:
                 return {
                     "success": True,
                     "account_id": runtime.account_id,
                     "trading_enabled": True,
+                    "engine_state_uncertain": (
+                        runtime.engine_state_uncertain
+                    ),
                     "already_running": True,
                 }
 
@@ -676,12 +875,17 @@ class AccountManager:
                     ),
                 }
 
-            if not runtime.connected or not runtime.readiness_verified:
+            if (
+                not runtime.connected
+                or not runtime.readiness_verified
+            ):
                 return {
                     "success": False,
                     "account_id": runtime.account_id,
                     "trading_enabled": False,
-                    "error": "Account readiness is not verified",
+                    "error": (
+                        "Account readiness is not verified"
+                    ),
                 }
 
             snapshot = self._build_snapshot(runtime)
@@ -710,6 +914,7 @@ class AccountManager:
                 )
 
                 runtime.trading_enabled = True
+                runtime.engine_state_uncertain = False
                 runtime.runtime_started_at = time.time()
                 runtime.last_error = None
 
@@ -721,25 +926,54 @@ class AccountManager:
                 }
 
             except Exception as exc:
-                runtime.trading_enabled = False
-                runtime.runtime_started_at = None
+
                 runtime.last_error = str(exc)
 
+                rollback_confirmed = False
+
                 if self.stop_callback is not None:
+
                     try:
                         rollback_result = await self._invoke(
                             self.stop_callback,
                             runtime.account_id,
                         )
+
                         self._check_result(
                             rollback_result,
                             "Trading engine rollback",
                         )
-                    except Exception:
+
+                        rollback_confirmed = True
+
+                    except Exception as rollback_exc:
+
                         logger.exception(
                             "Engine rollback failed for account %s",
                             runtime.account_id,
                         )
+
+                        runtime.last_error = (
+                            f"Startup failed: {exc}; "
+                            f"rollback failed: {rollback_exc}"
+                        )
+
+                if rollback_confirmed:
+
+                    runtime.trading_enabled = False
+                    runtime.engine_state_uncertain = False
+                    runtime.runtime_started_at = None
+
+                else:
+                    # A failed or unavailable rollback means the
+                    # actual engine state cannot be confirmed.
+                    # Keep the account locked against another start
+                    # or an unsafe disconnect/removal.
+                    runtime.trading_enabled = True
+                    runtime.engine_state_uncertain = True
+                    runtime.runtime_started_at = (
+                        runtime.runtime_started_at or time.time()
+                    )
 
                 logger.exception(
                     "Trading start failed for account %s",
@@ -749,74 +983,108 @@ class AccountManager:
                 return {
                     "success": False,
                     "account_id": runtime.account_id,
-                    "trading_enabled": False,
-                    "error": str(exc),
+                    "trading_enabled": runtime.trading_enabled,
+                    "engine_state_uncertain": (
+                        runtime.engine_state_uncertain
+                    ),
+                    "error": runtime.last_error,
                 }
 
     # ========================================================
     # ENGINE STOP
     # ========================================================
 
+    async def _stop_locked(
+        self,
+        runtime: AccountRuntime,
+    ) -> dict[str, Any]:
+
+        if not runtime.trading_enabled:
+            return {
+                "success": True,
+                "account_id": runtime.account_id,
+                "trading_enabled": False,
+                "already_stopped": True,
+                "positions_closed": False,
+            }
+
+        if self.stop_callback is None:
+
+            runtime.last_error = (
+                "Trading engine stop_callback is not configured"
+            )
+
+            return {
+                "success": False,
+                "account_id": runtime.account_id,
+                "trading_enabled": True,
+                "engine_state_uncertain": True,
+                "error": runtime.last_error,
+            }
+
+        try:
+            result = await self._invoke(
+                self.stop_callback,
+                runtime.account_id,
+            )
+
+            self._check_result(
+                result,
+                "Trading engine stop",
+            )
+
+            runtime.trading_enabled = False
+            runtime.engine_state_uncertain = False
+            runtime.runtime_started_at = None
+            runtime.last_error = None
+
+            return {
+                "success": True,
+                "account_id": runtime.account_id,
+                "trading_enabled": False,
+                "positions_closed": False,
+            }
+
+        except Exception as exc:
+
+            runtime.trading_enabled = True
+            runtime.engine_state_uncertain = True
+            runtime.last_error = str(exc)
+
+            logger.exception(
+                "Trading engine stop failed for account %s",
+                runtime.account_id,
+            )
+
+            return {
+                "success": False,
+                "account_id": runtime.account_id,
+                "trading_enabled": True,
+                "engine_state_uncertain": True,
+                "error": str(exc),
+            }
+
     async def stop_account(
         self,
         account_id: str,
     ) -> dict[str, Any]:
 
-        runtime = self._get_runtime(account_id)
+        account_id = self._validate_text(
+            account_id,
+            "account_id",
+        )
 
-        async with runtime.lock:
+        account_lock = await self._get_account_lock(
+            account_id
+        )
 
-            if not runtime.trading_enabled:
-                return {
-                    "success": True,
-                    "account_id": runtime.account_id,
-                    "trading_enabled": False,
-                    "already_stopped": True,
-                    "positions_closed": False,
-                }
+        async with account_lock:
 
-            if self.stop_callback is None:
-                runtime.last_error = (
-                    "Trading engine stop_callback is not configured"
-                )
+            runtime = self._get_runtime(account_id)
 
-                return {
-                    "success": False,
-                    "account_id": runtime.account_id,
-                    "trading_enabled": True,
-                    "error": runtime.last_error,
-                }
-
-            try:
-                result = await self._invoke(
-                    self.stop_callback,
-                    runtime.account_id,
-                )
-                self._check_result(
-                    result,
-                    "Trading engine stop",
-                )
-
-                runtime.trading_enabled = False
-                runtime.runtime_started_at = None
-                runtime.last_error = None
-
-                return {
-                    "success": True,
-                    "account_id": runtime.account_id,
-                    "trading_enabled": False,
-                    "positions_closed": False,
-                }
-
-            except Exception as exc:
-                runtime.last_error = str(exc)
-
-                return {
-                    "success": False,
-                    "account_id": runtime.account_id,
-                    "trading_enabled": runtime.trading_enabled,
-                    "error": str(exc),
-                }
+            # Ordinary Stop only stops the engine.
+            # It does not close broker positions.
+            return await self._stop_locked(runtime)
 
     # ========================================================
     # DISCONNECTION
@@ -829,22 +1097,36 @@ class AccountManager:
         stop_trading: bool = True,
     ) -> dict[str, Any]:
 
-        runtime = self._get_runtime(account_id)
+        account_id = self._validate_text(
+            account_id,
+            "account_id",
+        )
 
-        if stop_trading and runtime.trading_enabled:
-            stop_result = await self.stop_account(
-                runtime.account_id
-            )
+        account_lock = await self._get_account_lock(
+            account_id
+        )
 
-            if not stop_result.get("success"):
-                return stop_result
+        async with account_lock:
 
-        async with runtime.lock:
+            runtime = self._get_runtime(account_id)
+
+            if stop_trading and runtime.trading_enabled:
+
+                stop_result = await self._stop_locked(
+                    runtime
+                )
+
+                if not stop_result.get("success"):
+                    return stop_result
 
             if runtime.trading_enabled:
                 return {
                     "success": False,
                     "account_id": runtime.account_id,
+                    "trading_enabled": True,
+                    "engine_state_uncertain": (
+                        runtime.engine_state_uncertain
+                    ),
                     "error": (
                         "Cannot disconnect while trading "
                         "is still enabled"
@@ -855,6 +1137,7 @@ class AccountManager:
                 result = await self.connector.disconnect_account(
                     runtime.account_id
                 )
+
                 self._check_result(
                     result,
                     "Broker disconnection",
@@ -872,12 +1155,14 @@ class AccountManager:
                 }
 
             except Exception as exc:
+
                 runtime.last_error = str(exc)
 
                 return {
                     "success": False,
                     "account_id": runtime.account_id,
                     "connected": runtime.connected,
+                    "trading_enabled": runtime.trading_enabled,
                     "error": str(exc),
                 }
 
@@ -895,8 +1180,14 @@ class AccountManager:
             "account_id",
         )
 
-        async with self._registry_lock:
-            runtime = self._accounts.get(account_id)
+        account_lock = await self._get_account_lock(
+            account_id
+        )
+
+        async with account_lock:
+
+            async with self._registry_lock:
+                runtime = self._accounts.get(account_id)
 
             if runtime is None:
                 return {
@@ -906,77 +1197,89 @@ class AccountManager:
                     "error": "Account is not registered",
                 }
 
-            async with runtime.lock:
-                try:
-                    if runtime.trading_enabled:
-                        if self.stop_callback is None:
-                            raise RuntimeError(
-                                "Cannot remove an account without "
-                                "a configured stop callback"
-                            )
+            try:
+                if runtime.trading_enabled:
 
-                        stop_result = await self._invoke(
-                            self.stop_callback,
-                            account_id,
-                        )
-                        self._check_result(
-                            stop_result,
-                            "Trading engine stop",
-                        )
-
-                        runtime.trading_enabled = False
-                        runtime.runtime_started_at = None
-
-                    disconnect_result = (
-                        await self.connector.disconnect_account(
-                            account_id
-                        )
-                    )
-                    self._check_result(
-                        disconnect_result,
-                        "Broker disconnection",
+                    stop_result = await self._stop_locked(
+                        runtime
                     )
 
-                    runtime.connected = False
-                    runtime.readiness_verified = False
+                    if not stop_result.get("success"):
+                        return {
+                            "success": False,
+                            "account_id": account_id,
+                            "removed": False,
+                            "trading_enabled": True,
+                            "error": stop_result.get(
+                                "error",
+                                "Could not confirm engine stop",
+                            ),
+                        }
 
-                    remove_result = await self.connector.remove_account(
+                disconnect_result = (
+                    await self.connector.disconnect_account(
                         account_id
                     )
-                    self._check_result(
-                        remove_result,
-                        "Connector account removal",
-                    )
+                )
 
-                    self._accounts.pop(account_id, None)
+                self._check_result(
+                    disconnect_result,
+                    "Broker disconnection",
+                )
 
-                    return {
-                        "success": True,
-                        "account_id": account_id,
-                        "removed": True,
-                    }
+                runtime.connected = False
+                runtime.readiness_verified = False
 
-                except Exception as exc:
-                    runtime.last_error = str(exc)
+                remove_result = await self.connector.remove_account(
+                    account_id
+                )
 
-                    logger.exception(
-                        "Account removal failed for %s",
-                        account_id,
-                    )
+                self._check_result(
+                    remove_result,
+                    "Connector account removal",
+                )
 
-                    return {
-                        "success": False,
-                        "account_id": account_id,
-                        "removed": False,
-                        "error": str(exc),
-                    }
+                async with self._registry_lock:
+
+                    if self._accounts.get(account_id) is runtime:
+                        self._accounts.pop(account_id, None)
+
+                logger.info(
+                    "Account removed: %s",
+                    account_id,
+                )
+
+                return {
+                    "success": True,
+                    "account_id": account_id,
+                    "removed": True,
+                }
+
+            except Exception as exc:
+
+                runtime.last_error = str(exc)
+
+                logger.exception(
+                    "Account removal failed for %s",
+                    account_id,
+                )
+
+                return {
+                    "success": False,
+                    "account_id": account_id,
+                    "removed": False,
+                    "error": str(exc),
+                }
 
     # ========================================================
     # STATUS
     # ========================================================
 
     @staticmethod
-    def _status(runtime: AccountRuntime) -> dict[str, Any]:
+    def _status(
+        runtime: AccountRuntime,
+    ) -> dict[str, Any]:
+
         return {
             "account_id": runtime.account_id,
             "symbol": runtime.symbol,
@@ -984,6 +1287,9 @@ class AccountManager:
             "connected": runtime.connected,
             "readiness_verified": runtime.readiness_verified,
             "trading_enabled": runtime.trading_enabled,
+            "engine_state_uncertain": (
+                runtime.engine_state_uncertain
+            ),
             "positions_count": len(runtime.positions_snapshot),
             "last_check_time": runtime.last_check_time,
             "runtime_started_at": runtime.runtime_started_at,
@@ -995,7 +1301,9 @@ class AccountManager:
         account_id: str,
     ) -> dict[str, Any]:
 
-        return self._status(self._get_runtime(account_id))
+        return self._status(
+            self._get_runtime(account_id)
+        )
 
     def get_all_account_statuses(
         self,
@@ -1011,52 +1319,55 @@ class AccountManager:
     # ========================================================
 
     async def shutdown(self) -> None:
+        """
+        Stop account engines before disconnecting broker clients.
+
+        If an engine cannot be confirmed stopped, its broker
+        connection is retained and connector-wide shutdown is
+        skipped to avoid abandoning a potentially active engine.
+        """
 
         async with self._registry_lock:
+
             if self._shutdown:
                 return
+
             self._shutdown = True
 
-        all_engines_stopped = True
+            account_ids = list(
+                self._accounts.keys()
+            )
 
-        for account_id in list(self._accounts.keys()):
-            runtime = self._accounts.get(account_id)
+        all_accounts_safe = True
 
-            if runtime is None:
-                continue
+        for account_id in account_ids:
 
-            async with runtime.lock:
+            account_lock = await self._get_account_lock(
+                account_id
+            )
+
+            async with account_lock:
+
+                runtime = self._accounts.get(account_id)
+
+                if runtime is None:
+                    continue
+
                 if runtime.trading_enabled:
-                    if self.stop_callback is None:
-                        all_engines_stopped = False
-                        logger.error(
-                            "No stop callback for active account %s",
-                            account_id,
-                        )
-                        continue
 
-                    try:
-                        stop_result = await self._invoke(
-                            self.stop_callback,
-                            account_id,
-                        )
-                        self._check_result(
-                            stop_result,
-                            "Trading engine stop",
-                        )
+                    stop_result = await self._stop_locked(
+                        runtime
+                    )
 
-                        runtime.trading_enabled = False
-                        runtime.runtime_started_at = None
+                    if not stop_result.get("success"):
 
-                    except Exception as exc:
-                        all_engines_stopped = False
-                        runtime.last_error = str(exc)
+                        all_accounts_safe = False
 
                         logger.error(
-                            "Could not confirm engine stop for %s: %s",
+                            "Could not confirm engine stop for %s",
                             account_id,
-                            type(exc).__name__,
                         )
+
                         continue
 
                 try:
@@ -1065,6 +1376,7 @@ class AccountManager:
                             account_id
                         )
                     )
+
                     self._check_result(
                         disconnect_result,
                         "Broker disconnection",
@@ -1074,7 +1386,8 @@ class AccountManager:
                     runtime.readiness_verified = False
 
                 except Exception as exc:
-                    all_engines_stopped = False
+
+                    all_accounts_safe = False
                     runtime.last_error = str(exc)
 
                     logger.error(
@@ -1083,15 +1396,18 @@ class AccountManager:
                         type(exc).__name__,
                     )
 
-        if all_engines_stopped:
+        if all_accounts_safe:
+
             try:
                 await self.connector.shutdown()
+
             except Exception:
                 logger.exception(
                     "MT5 connector shutdown failed"
                 )
+
         else:
             logger.error(
-                "Connector shutdown skipped because one or more "
+                "Connector-wide shutdown skipped because one or more "
                 "accounts could not be safely stopped or disconnected."
-)
+                )
