@@ -1,4 +1,3 @@
-
 """
 GOLD SCALPER AI
 File: trading/broker_adapter.py
@@ -18,6 +17,8 @@ Safety:
 - No blind retry after an uncertain execution result.
 - Reconcile broker orders and positions before retrying.
 - Connector implementations must be registered explicitly.
+- Connector replacement is isolated from active account operations.
+- Closing the registry prevents new registrations and operations.
 """
 
 from __future__ import annotations
@@ -62,7 +63,7 @@ class BrokerCommandTimeout(BrokerAdapterError):
     The caller must reconcile broker state before retrying.
     """
 
-    def __init__(self, message, command_id=None):
+    def __init__(self, message: str, command_id: Optional[str] = None):
         super().__init__(message)
         self.command_id = command_id
 
@@ -113,7 +114,7 @@ def normalize_platform(value: str) -> str:
     return platform
 
 
-def finite_number(value, name, minimum=None):
+def finite_number(value: Any, name: str, minimum=None) -> float:
     if isinstance(value, bool):
         raise ValueError(f"{name}_must_be_numeric")
 
@@ -131,18 +132,31 @@ def finite_number(value, name, minimum=None):
     return number
 
 
-def required_text(value, name):
+def required_text(value: Any, name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name}_required")
 
     return value.strip()
 
 
-def validate_dictionary(value, name):
+def validate_dictionary(value: Any, name: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError(f"{name}_must_be_dictionary")
 
     return dict(value)
+
+
+def validate_connector_result(
+    result: Any,
+    expected_type: type,
+    operation: str,
+):
+    if not isinstance(result, expected_type):
+        raise BrokerResponseError(
+            f"{operation}_returned_invalid_response"
+        )
+
+    return result
 
 
 # ============================================================
@@ -187,8 +201,14 @@ class BrokerAdapterBase(ABC):
     """
     Common asynchronous interface for broker connectors.
 
-    Each instance belongs to exactly one trading account.
-    Implementations must not access another account's credentials.
+    Every instance belongs to exactly one trading account.
+
+    Implementations must:
+    - Use only credentials supplied for their account.
+    - Never access another account's credentials.
+    - Return broker-confirmed information.
+    - Raise BrokerCommandTimeout for uncertain execution outcomes.
+    - Avoid blind retries of uncertain trading actions.
     """
 
     def __init__(self, config: BrokerAccountConfig):
@@ -202,9 +222,7 @@ class BrokerAdapterBase(ABC):
 
     def _ensure_open(self):
         if self._closed:
-            raise BrokerConnectionError(
-                "broker_adapter_closed"
-            )
+            raise BrokerConnectionError("broker_adapter_closed")
 
     @abstractmethod
     async def health_check(self) -> dict[str, Any]:
@@ -248,6 +266,7 @@ class BrokerAdapterBase(ABC):
         self,
         symbol: Optional[str] = None,
     ) -> dict[str, Any]:
+
         self._ensure_open()
 
         try:
@@ -255,6 +274,22 @@ class BrokerAdapterBase(ABC):
                 self.get_account_information(),
                 self.get_positions(),
             )
+
+            validate_connector_result(
+                account,
+                dict,
+                "get_account_information",
+            )
+
+            validate_connector_result(
+                positions,
+                list,
+                "get_positions",
+            )
+
+        except BrokerAdapterError:
+            raise
+
         except Exception as exc:
             raise BrokerStateUnavailable(
                 "broker_snapshot_unavailable"
@@ -267,11 +302,23 @@ class BrokerAdapterBase(ABC):
             "positions": positions,
         }
 
-        if symbol:
+        if symbol is not None:
+            symbol = required_text(symbol, "symbol")
+
             try:
-                snapshot["price"] = await self.get_symbol_price(
-                    required_text(symbol, "symbol")
+                price = await self.get_symbol_price(symbol)
+
+                validate_connector_result(
+                    price,
+                    dict,
+                    "get_symbol_price",
                 )
+
+                snapshot["price"] = price
+
+            except BrokerAdapterError:
+                raise
+
             except Exception as exc:
                 raise BrokerStateUnavailable(
                     "broker_price_snapshot_unavailable"
@@ -290,9 +337,11 @@ class BrokerConnectorRegistry:
 
     Factories are registered by platform.
 
-    A factory may be either:
+    A factory may be:
     - A normal function returning a connector.
     - An asynchronous function returning a connector.
+
+    Account operations are serialized independently.
 
     The registry does not itself implement broker connectivity.
     """
@@ -306,14 +355,20 @@ class BrokerConnectorRegistry:
         self._account_locks: dict[str, asyncio.Lock] = {}
 
         self._closing = False
+        self._closed = False
 
-    def _get_account_lock(self, account_id: str):
+    # --------------------------------------------------------
+    # INTERNAL STATE
+    # --------------------------------------------------------
+
+    def _get_account_lock(self, account_id: str) -> asyncio.Lock:
         """
         Return the lock dedicated to one account.
 
-        Account operations are serialized so a connector cannot be
-        replaced or removed while a registry operation is using it.
+        This method contains no await, so lock creation is atomic
+        within the registry's event loop.
         """
+
         lock = self._account_locks.get(account_id)
 
         if lock is None:
@@ -322,21 +377,36 @@ class BrokerConnectorRegistry:
 
         return lock
 
+    def _ensure_available(self):
+        if self._closing or self._closed:
+            raise BrokerConnectionError(
+                "broker_registry_is_closing"
+            )
+
+    # --------------------------------------------------------
+    # FACTORY REGISTRATION
+    # --------------------------------------------------------
+
     def register_factory(self, platform: str, factory):
         platform = normalize_platform(platform)
 
         if not callable(factory):
             raise TypeError("factory_must_be_callable")
 
-        if self._closing:
-            raise BrokerConnectionError(
-                "broker_registry_is_closing"
-            )
+        self._ensure_available()
 
         self._factories[platform] = factory
 
     def has_factory(self, platform: str) -> bool:
-        return normalize_platform(platform) in self._factories
+        platform = normalize_platform(platform)
+        return platform in self._factories
+
+    def registered_platforms(self) -> list[str]:
+        return sorted(self._factories.keys())
+
+    # --------------------------------------------------------
+    # ACCOUNT REGISTRATION
+    # --------------------------------------------------------
 
     async def register_account(
         self,
@@ -363,10 +433,7 @@ class BrokerConnectorRegistry:
             "settings",
         )
 
-        if self._closing:
-            raise BrokerConnectionError(
-                "broker_registry_is_closing"
-            )
+        self._ensure_available()
 
         factory = self._factories.get(platform)
 
@@ -384,13 +451,17 @@ class BrokerConnectorRegistry:
         account_lock = self._get_account_lock(account_id)
 
         async with account_lock:
-            if self._closing:
-                raise BrokerConnectionError(
-                    "broker_registry_is_closing"
+            self._ensure_available()
+
+            factory = self._factories.get(platform)
+
+            if factory is None:
+                raise BrokerPlatformNotImplemented(
+                    f"No {platform} connector implementation is registered"
                 )
 
-            # Build the replacement before changing the active client.
-            # A failed factory must not destroy a working connection.
+            client = None
+
             try:
                 client = factory(
                     config=config,
@@ -409,7 +480,27 @@ class BrokerConnectorRegistry:
                     "connector_initialization_timeout"
                 ) from exc
 
+            except BrokerAdapterError:
+                raise
+
+            except Exception as exc:
+                raise BrokerConnectionError(
+                    "connector_initialization_failed"
+                ) from exc
+
             if not isinstance(client, BrokerAdapterBase):
+                close_method = getattr(client, "close", None)
+
+                if callable(close_method):
+                    try:
+                        result = close_method()
+
+                        if inspect.isawaitable(result):
+                            await result
+
+                    except Exception:
+                        pass
+
                 raise TypeError(
                     "connector_factory_must_return_BrokerAdapterBase"
                 )
@@ -417,34 +508,51 @@ class BrokerConnectorRegistry:
             if client.account_id != account_id:
                 try:
                     await client.close()
-                finally:
-                    raise BrokerAccountConflict(
-                        "connector_account_identity_mismatch"
-                    )
+                except Exception:
+                    pass
+
+                raise BrokerAccountConflict(
+                    "connector_account_identity_mismatch"
+                )
 
             if client.platform != platform:
                 try:
                     await client.close()
-                finally:
-                    raise BrokerAccountConflict(
-                        "connector_platform_identity_mismatch"
-                    )
+                except Exception:
+                    pass
 
-            previous = self._clients.get(account_id)
+                raise BrokerAccountConflict(
+                    "connector_platform_identity_mismatch"
+                )
 
-            self._clients[account_id] = client
-            self._platforms[account_id] = platform
+            if client._closed:
+                raise BrokerConnectionError(
+                    "connector_factory_returned_closed_client"
+                )
 
-            # Do not close the old connector until the replacement
-            # has been successfully created and installed.
+            # Install the new client atomically.
+            async with self._lock:
+                self._ensure_available()
+
+                previous = self._clients.get(account_id)
+
+                self._clients[account_id] = client
+                self._platforms[account_id] = platform
+
+            # The account lock ensures no registry-managed operation
+            # is using the old connector during this replacement.
             if previous is not None and previous is not client:
                 try:
                     await previous.close()
                 except Exception:
-                    # The new connector remains registered.
+                    # Keep the newly installed connector.
                     pass
 
             return client
+
+    # --------------------------------------------------------
+    # ACCOUNT LOOKUP
+    # --------------------------------------------------------
 
     async def get_account_client(
         self,
@@ -456,6 +564,8 @@ class BrokerConnectorRegistry:
             account_id,
             "account_id",
         )
+
+        self._ensure_available()
 
         async with self._lock:
             client = self._clients.get(account_id)
@@ -484,10 +594,15 @@ class BrokerConnectorRegistry:
         account_id: str,
         platform: Optional[str] = None,
     ) -> BrokerAdapterBase:
+
         return await self.get_account_client(
             account_id,
             platform,
         )
+
+    # --------------------------------------------------------
+    # ACCOUNT REMOVAL
+    # --------------------------------------------------------
 
     async def remove_account(self, account_id: str):
         account_id = required_text(
@@ -498,11 +613,21 @@ class BrokerConnectorRegistry:
         account_lock = self._get_account_lock(account_id)
 
         async with account_lock:
-            client = self._clients.pop(account_id, None)
-            self._platforms.pop(account_id, None)
+            async with self._lock:
+                client = self._clients.pop(account_id, None)
+                self._platforms.pop(account_id, None)
 
             if client is not None:
-                await client.close()
+                try:
+                    await client.close()
+                except Exception as exc:
+                    raise BrokerConnectionError(
+                        "account_connector_close_failed"
+                    ) from exc
+
+    # --------------------------------------------------------
+    # SERIALIZED ACCOUNT OPERATIONS
+    # --------------------------------------------------------
 
     async def _run_account_operation(
         self,
@@ -510,14 +635,19 @@ class BrokerConnectorRegistry:
         method_name: str,
         *args,
     ):
+
         account_id = required_text(
             account_id,
             "account_id",
         )
 
+        self._ensure_available()
+
         account_lock = self._get_account_lock(account_id)
 
         async with account_lock:
+            self._ensure_available()
+
             client = await self.get_account_client(account_id)
 
             method = getattr(client, method_name, None)
@@ -535,36 +665,74 @@ class BrokerConnectorRegistry:
 
             except asyncio.TimeoutError as exc:
                 if method_name == "execute_action":
+                    command_id = None
+
+                    if args and isinstance(args[0], dict):
+                        command_id = args[0].get("command_id")
+
                     raise BrokerCommandTimeout(
                         "broker_execution_outcome_unknown",
-                        command_id=(
-                            args[0].get("command_id")
-                            if args and isinstance(args[0], dict)
-                            else None
-                        ),
+                        command_id=command_id,
                     ) from exc
 
                 raise BrokerConnectionError(
                     f"{method_name}_timeout"
                 ) from exc
 
+            except BrokerAdapterError:
+                raise
+
+            except Exception as exc:
+                if method_name == "execute_action":
+                    # An unexpected connector failure during an
+                    # execution action may have an uncertain outcome.
+                    raise BrokerCommandTimeout(
+                        "broker_execution_outcome_unknown"
+                    ) from exc
+
+                raise BrokerConnectionError(
+                    f"{method_name}_failed"
+                ) from exc
+
             return result
 
+    # --------------------------------------------------------
+    # PUBLIC BROKER OPERATIONS
+    # --------------------------------------------------------
+
     async def health_check(self, account_id: str):
-        return await self._run_account_operation(
+        result = await self._run_account_operation(
             account_id,
             "health_check",
         )
 
+        return validate_connector_result(
+            result,
+            dict,
+            "health_check",
+        )
+
     async def get_positions(self, account_id: str):
-        return await self._run_account_operation(
+        result = await self._run_account_operation(
             account_id,
             "get_positions",
         )
 
+        return validate_connector_result(
+            result,
+            list,
+            "get_positions",
+        )
+
     async def get_account_information(self, account_id: str):
-        return await self._run_account_operation(
+        result = await self._run_account_operation(
             account_id,
+            "get_account_information",
+        )
+
+        return validate_connector_result(
+            result,
+            dict,
             "get_account_information",
         )
 
@@ -573,12 +741,19 @@ class BrokerConnectorRegistry:
         account_id: str,
         symbol: str,
     ):
+
         symbol = required_text(symbol, "symbol")
 
-        return await self._run_account_operation(
+        result = await self._run_account_operation(
             account_id,
             "get_symbol_price",
             symbol,
+        )
+
+        return validate_connector_result(
+            result,
+            dict,
+            "get_symbol_price",
         )
 
     async def get_broker_snapshot(
@@ -586,13 +761,20 @@ class BrokerConnectorRegistry:
         account_id: str,
         symbol: Optional[str] = None,
     ):
+
         if symbol is not None:
             symbol = required_text(symbol, "symbol")
 
-        return await self._run_account_operation(
+        result = await self._run_account_operation(
             account_id,
             "get_broker_snapshot",
             symbol,
+        )
+
+        return validate_connector_result(
+            result,
+            dict,
+            "get_broker_snapshot",
         )
 
     async def execute_action(
@@ -600,39 +782,49 @@ class BrokerConnectorRegistry:
         account_id: str,
         action: dict[str, Any],
     ):
+
         action = validate_dictionary(
             action,
             "action",
         )
 
-        try:
-            return await self._run_account_operation(
-                account_id,
-                "execute_action",
-                action,
-            )
+        # Do not retry here. The connector must report the result.
+        # An uncertain result must be reconciled against broker state.
+        result = await self._run_account_operation(
+            account_id,
+            "execute_action",
+            action,
+        )
 
-        except BrokerCommandTimeout:
-            # Unknown execution result.
-            # Never automatically retry this command.
-            raise
+        return validate_connector_result(
+            result,
+            dict,
+            "execute_action",
+        )
+
+    # --------------------------------------------------------
+    # REGISTRY SHUTDOWN
+    # --------------------------------------------------------
 
     async def close(self):
+        if self._closed:
+            return
+
         if self._closing:
             return
 
         self._closing = True
 
         account_ids = list(self._clients.keys())
-
         failures = []
 
         for account_id in account_ids:
             account_lock = self._get_account_lock(account_id)
 
             async with account_lock:
-                client = self._clients.pop(account_id, None)
-                self._platforms.pop(account_id, None)
+                async with self._lock:
+                    client = self._clients.pop(account_id, None)
+                    self._platforms.pop(account_id, None)
 
                 if client is None:
                     continue
@@ -641,6 +833,8 @@ class BrokerConnectorRegistry:
                     await client.close()
                 except Exception as exc:
                     failures.append(exc)
+
+        self._closed = True
 
         if failures:
             raise BrokerConnectionError(
@@ -660,6 +854,9 @@ class MT5BridgeClient:
 
     Register an actual MT5 BrokerAdapterBase implementation
     through BrokerConnectorRegistry instead.
+
+    This class does not execute trades or communicate with
+    the MT5 bridge server.
     """
 
     def __init__(
@@ -669,6 +866,7 @@ class MT5BridgeClient:
         api_key: str,
         timeout: float = 10.0,
     ):
+
         required_text(account_id, "account_id")
         required_text(bridge_url, "bridge_url")
         required_text(api_key, "api_key")
