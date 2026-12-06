@@ -10,6 +10,7 @@ Responsibilities:
 - Start and stop each account's engine independently.
 - Require successful broker-position reconciliation before startup.
 - Verify that startup uses the same positions that were reconciled.
+- Protect account lifecycle operations against concurrent changes.
 
 The original trading engine is injected through engine_factory.
 
@@ -84,6 +85,10 @@ class EngineRegistry:
 
         self._registry_lock = asyncio.Lock()
 
+        # Serializes creation attempts for the same account
+        # without blocking creation or operations for other accounts.
+        self._creation_locks: dict[str, asyncio.Lock] = {}
+
         self._shutdown = False
 
     # =========================================================
@@ -127,12 +132,14 @@ class EngineRegistry:
             )
 
         try:
-            return copy.deepcopy(snapshot)
+            copied = copy.deepcopy(snapshot)
 
         except Exception as exc:
             raise ValueError(
                 "Account snapshot could not be copied safely"
             ) from exc
+
+        return copied
 
     @staticmethod
     def _validate_snapshot_account(
@@ -201,7 +208,7 @@ class EngineRegistry:
 
         return result
 
-    def _get_record(
+    async def _get_record(
         self,
         account_id: str,
     ) -> EngineRecord:
@@ -210,14 +217,16 @@ class EngineRegistry:
             account_id
         )
 
-        record = self._records.get(account_id)
+        async with self._registry_lock:
 
-        if record is None:
-            raise KeyError(
-                f"No engine registered for account: {account_id}"
-            )
+            record = self._records.get(account_id)
 
-        return record
+            if record is None:
+                raise KeyError(
+                    f"No engine registered for account: {account_id}"
+                )
+
+            return record
 
     @staticmethod
     def _invalidate_reconciliation(
@@ -226,6 +235,18 @@ class EngineRegistry:
 
         record.reconciled = False
         record.reconciled_positions = None
+
+    @staticmethod
+    def _status_from_record(
+        record: EngineRecord,
+    ) -> dict[str, Any]:
+
+        return {
+            "account_id": record.account_id,
+            "running": record.running,
+            "reconciled": record.reconciled,
+            "last_error": record.last_error,
+        }
 
     # =========================================================
     # ENGINE CREATION
@@ -250,6 +271,8 @@ class EngineRegistry:
             snapshot,
         )
 
+        # Obtain a per-account creation lock.
+        # The global lock is held only while accessing the lock map.
         async with self._registry_lock:
 
             if self._shutdown:
@@ -257,18 +280,38 @@ class EngineRegistry:
                     "Engine registry has been shut down"
                 )
 
-            existing = self._records.get(account_id)
+            creation_lock = self._creation_locks.get(
+                account_id
+            )
 
-            if existing is not None:
-                return {
-                    "success": True,
-                    "account_id": account_id,
-                    "created": False,
-                    "already_registered": True,
-                }
+            if creation_lock is None:
+                creation_lock = asyncio.Lock()
 
-            # The factory is called once while the registry lock
-            # protects against duplicate account creation.
+                self._creation_locks[account_id] = (
+                    creation_lock
+                )
+
+        async with creation_lock:
+
+            async with self._registry_lock:
+
+                if self._shutdown:
+                    raise RuntimeError(
+                        "Engine registry has been shut down"
+                    )
+
+                existing = self._records.get(account_id)
+
+                if existing is not None:
+                    return {
+                        "success": True,
+                        "account_id": account_id,
+                        "created": False,
+                        "already_registered": True,
+                    }
+
+            # Never hold the global registry lock while invoking
+            # user-supplied engine_factory code.
             engine = await self._invoke(
                 self.engine_factory,
                 account_id,
@@ -285,7 +328,61 @@ class EngineRegistry:
                 engine=engine,
             )
 
-            self._records[account_id] = record
+            async with self._registry_lock:
+
+                if self._shutdown:
+                    # The registry closed while the factory was running.
+                    # Attempt to stop the newly created engine rather
+                    # than leaving an unmanaged instance behind.
+                    shutdown_during_creation = True
+
+                else:
+                    shutdown_during_creation = False
+
+                    existing = self._records.get(account_id)
+
+                    if existing is not None:
+                        # Defensive protection against unexpected
+                        # duplicate registration.
+                        return {
+                            "success": True,
+                            "account_id": account_id,
+                            "created": False,
+                            "already_registered": True,
+                        }
+
+                    self._records[account_id] = record
+
+            if shutdown_during_creation:
+
+                stop_method = getattr(
+                    engine,
+                    "stop",
+                    None,
+                )
+
+                if callable(stop_method):
+
+                    try:
+                        stop_result = await self._invoke(
+                            stop_method
+                        )
+
+                        self._check_result(
+                            stop_result,
+                            "stop engine created during shutdown",
+                        )
+
+                    except Exception:
+                        logger.exception(
+                            "Could not stop engine created during shutdown "
+                            "for account %s",
+                            account_id,
+                        )
+
+                raise RuntimeError(
+                    "Engine registry shut down during engine creation"
+                )
 
         logger.info(
             "Trading engine registered for account %s",
@@ -327,7 +424,7 @@ class EngineRegistry:
             snapshot,
         )
 
-        record = self._get_record(account_id)
+        record = await self._get_record(account_id)
 
         async with record.lock:
 
@@ -440,7 +537,7 @@ class EngineRegistry:
             snapshot,
         )
 
-        record = self._get_record(account_id)
+        record = await self._get_record(account_id)
 
         async with record.lock:
 
@@ -463,7 +560,11 @@ class EngineRegistry:
                     ),
                 }
 
-            if record.reconciled_positions != snapshot["positions"]:
+            if (
+                record.reconciled_positions
+                != snapshot["positions"]
+            ):
+
                 self._invalidate_reconciliation(record)
 
                 record.last_error = (
@@ -527,8 +628,8 @@ class EngineRegistry:
                     account_id,
                 )
 
-                # A start operation may have partially succeeded
-                # before raising. Attempt a safe rollback.
+                # Startup may have partially succeeded before
+                # raising. Attempt a safe rollback.
                 stop_method = getattr(
                     record.engine,
                     "stop",
@@ -547,7 +648,11 @@ class EngineRegistry:
                             "rollback failed startup",
                         )
 
+                        # A successful rollback confirms stopped state.
                         record.running = False
+
+                        # Require fresh broker reconciliation before retry.
+                        self._invalidate_reconciliation(record)
 
                     except Exception as stop_exc:
 
@@ -568,6 +673,8 @@ class EngineRegistry:
                         )
 
                 else:
+                    # No stop method means the engine state cannot
+                    # safely be assumed to be stopped.
                     record.running = True
 
                     record.last_error = (
@@ -595,7 +702,7 @@ class EngineRegistry:
             account_id
         )
 
-        record = self._get_record(account_id)
+        record = await self._get_record(account_id)
 
         async with record.lock:
 
@@ -679,13 +786,26 @@ class EngineRegistry:
     ) -> dict[str, Any]:
         """
         Remove an engine only after it has stopped successfully.
+
+        The record lock is held until registry removal completes,
+        preventing another lifecycle operation from using the
+        engine while it is being removed.
         """
 
         account_id = self._normalise_account_id(
             account_id
         )
 
-        record = self._get_record(account_id)
+        try:
+            record = await self._get_record(account_id)
+
+        except KeyError:
+            return {
+                "success": True,
+                "account_id": account_id,
+                "removed": False,
+                "already_removed": True,
+            }
 
         async with record.lock:
 
@@ -718,9 +838,11 @@ class EngineRegistry:
                     )
 
                     record.running = False
+                    self._invalidate_reconciliation(record)
 
                 except Exception as exc:
 
+                    record.running = True
                     record.last_error = str(exc)
 
                     logger.exception(
@@ -773,25 +895,32 @@ class EngineRegistry:
         account_id: str,
     ) -> dict[str, Any]:
 
-        record = self._get_record(account_id)
+        account_id = self._normalise_account_id(
+            account_id
+        )
 
-        return {
-            "account_id": record.account_id,
-            "running": record.running,
-            "reconciled": record.reconciled,
-            "last_error": record.last_error,
-        }
+        # Dictionary lookup is atomic in the event loop.
+        # This synchronous method intentionally does not acquire
+        # an asyncio lock, preserving compatibility with callers
+        # that expect an ordinary status dictionary.
+        record = self._records.get(account_id)
+
+        if record is None:
+            raise KeyError(
+                f"No engine registered for account: {account_id}"
+            )
+
+        return self._status_from_record(record)
 
     def get_all_statuses(self) -> list[dict[str, Any]]:
 
+        records = list(
+            self._records.values()
+        )
+
         return [
-            {
-                "account_id": record.account_id,
-                "running": record.running,
-                "reconciled": record.reconciled,
-                "last_error": record.last_error,
-            }
-            for record in list(self._records.values())
+            self._status_from_record(record)
+            for record in records
         ]
 
     # =========================================================
@@ -824,14 +953,10 @@ class EngineRegistry:
             snapshot,
         )
 
-        async with self._registry_lock:
-            exists = account_id in self._records
-
-        if not exists:
-            await self.create_engine(
-                account_id,
-                snapshot,
-            )
+        await self.create_engine(
+            account_id,
+            snapshot,
+        )
 
         result = await self.reconcile_account(
             account_id,
@@ -898,10 +1023,10 @@ class EngineRegistry:
             account_id
         )
 
-        async with self._registry_lock:
-            exists = account_id in self._records
+        try:
+            record = await self._get_record(account_id)
 
-        if not exists:
+        except KeyError:
             return {
                 "success": True,
                 "account_id": account_id,
@@ -909,8 +1034,10 @@ class EngineRegistry:
                 "engine_not_registered": True,
             }
 
+        # Use the normal stop path so that its lock and
+        # failure handling remain authoritative.
         result = await self.stop_account(
-            account_id
+            record.account_id
         )
 
         if not result.get("success"):
@@ -939,15 +1066,22 @@ class EngineRegistry:
         """
 
         async with self._registry_lock:
+
             self._shutdown = True
-            account_ids = list(self._records.keys())
+
+            account_ids = list(
+                self._records.keys()
+            )
 
         results = []
 
         for account_id in account_ids:
 
             async with self._registry_lock:
-                exists = account_id in self._records
+
+                exists = (
+                    account_id in self._records
+                )
 
             if not exists:
                 continue
@@ -969,6 +1103,7 @@ class EngineRegistry:
                 results.append({
                     "success": False,
                     "account_id": account_id,
+                    "running": True,
                     "error": str(exc),
                 })
 
@@ -979,4 +1114,4 @@ class EngineRegistry:
             ),
             "accounts_processed": len(results),
             "results": results,
-                    }
+                }
