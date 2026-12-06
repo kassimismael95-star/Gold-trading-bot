@@ -1,4 +1,3 @@
-
 """
 Gold Scalper AI — Authenticated MT5 Execution Worker API
 
@@ -213,7 +212,7 @@ def _database_error_response(error_code):
 def _bootstrap_authorized():
     supplied = request.headers.get(
         "X-Worker-Enrollment-Secret",
-        "",
+        request.headers.get("X-Agent-Secret", ""),
     )
 
     expected = str(
@@ -828,7 +827,6 @@ def assigned_accounts():
     worker_id = worker.agent_id
 
     try:
-        # Lock this worker while calculating and consuming capacity.
         worker = (
             Agent.query
             .filter_by(
@@ -1022,8 +1020,6 @@ def account_credentials(account_id):
                 error="credential_ciphertext_missing"
             ), 404
 
-        # Decrypt only after verifying worker identity,
-        # worker status, account assignment and credential status.
         from ..security.credential_vault import open_credential
 
         password = open_credential(
@@ -1037,9 +1033,6 @@ def account_credentials(account_id):
                 error="credential_decryption_failed"
             ), 503
 
-        # A failed licence check disables new entries only.
-        # It does not prevent delivery of credentials needed
-        # to manage positions that already exist.
         new_entries_authorized = _new_entries_authorized(
             account.owner_id
         )
@@ -1074,10 +1067,6 @@ def account_credentials(account_id):
             ),
 
             "ea_token_required": False,
-
-            # This field is deliberately explicit:
-            # the worker must continue managing existing positions
-            # even when new_entries_authorized is false.
             "manage_existing_positions": True,
         }
 
@@ -1120,7 +1109,7 @@ def worker_status():
         "status": "ONLINE" if online else "OFFLINE",
         "hostname": worker.hostname,
         "last_seen": (
-            worker.last_seen.isoformat()
+            _normalize_datetime(worker.last_seen).isoformat()
             if worker.last_seen else None
         ),
         "capacity": _get_worker_capacity(worker),
