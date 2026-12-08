@@ -1,0 +1,2011 @@
+#!/usr/bin/env python3
+"""
+GOLD SCALPER AI - BOT (Render control plane), single file, pure Python (no compiling).
+
+Run on Render:   gunicorn GoldScalperAI_BOT:app --bind 0.0.0.0:$PORT --workers 1 --threads 8
+requirements.txt:  cryptography  gunicorn  psycopg[binary]
+
+WHO OWNS WHAT
+  WEB  (your website) owns: customer registration/login, email, password reset, licence activation UI,
+       and customer-facing pages.
+  BOT  (this file) authoritatively enforces licence identity, trial expiry, the 96-hour trial cooldown,
+       the two-activation lifetime cap, and revocation. The web cannot override those rules.
+  BOT also owns: identifying/verifying what the web sends, MT5 account records (passwords
+       encrypted), worker leases, commands, telemetry, history, audit. It never trades by itself.
+  BOT owns: original tick-momentum entries, sizing, dynamic stops, position intelligence and management decisions.
+  CONNECTOR (Windows) owns only MT5 connectivity, broker data/execution, verification and telemetry transport.
+
+The web talks to this bot with a signed server-to-server API (HMAC, see "WEB API" below).
+Licences recognised: BOSSMODE98, BOSSMODE99 (full)  and  BOSSMODE01D (24-hour trial). Nothing else.
+No payments, no plans, no daily loss limit, no AI entry gates.
+Commands: START, STOP, CLOSE_ALL.
+
+ENVIRONMENT (set in Render, never in GitHub)
+  WEB_SHARED_SECRET   >=32 random chars; the same value is configured in the web backend
+  CREDENTIAL_KEY      Fernet key: python -c "from cryptography.fernet import Fernet;print(Fernet.generate_key().decode())"
+  DATABASE_URL        Render PostgreSQL URL (sqlite:///file.db works for development)
+  WORKER_ENROLL_KEY   long random string typed once into the connector so it can self-register
+  LIVE mode is selected per account in the WEB dashboard; START is the customer's trading command.
+  SUPERVISOR_THRESHOLDS_VALIDATED (default false)  MAX_ACCOUNTS_PER_USER (0 = unlimited)  MAX_ACCOUNTS_PER_WORKER (0 = resource-managed)
+  LEASE_TTL_SECONDS (90)
+
+WEB API  (every request signed; headers X-Web-Timestamp, X-Web-Actor, X-Web-Role[customer|admin], X-Web-Signature)
+  signature = hex(HMAC_SHA256(WEB_SHARED_SECRET, "{ts}\n{METHOD}\n{path?query}\n{actor}\n{role}\n{sha256hex(body)}"))
+  (role=admin, i.e. the web backend acting as a service)
+  POST /api/v1/web/users/sync                 {user_id, is_active}
+  POST /api/v1/web/entitlements/sync          {user_id, ref, code, activated_at, expires_at|null, revoked}
+  (role=customer: X-Web-Actor MUST equal the customer's user_id; admin may act on any account)
+  POST /api/v1/web/accounts                   {user_id, server, login, password, mode: demo|live, broker?, symbol?}
+  GET  /api/v1/web/users/<uid>/accounts
+  GET  /api/v1/web/accounts/<id>              (also /positions /history /commands)
+  DELETE /api/v1/web/accounts/<id>
+  POST /api/v1/web/accounts/<id>/commands     {user_id, type: START|STOP|CLOSE_ALL|EMERGENCY_STOP|RESET, idempotency_key?}
+  admin (role=admin): GET /api/v1/web/admin/accounts|workers|audit|entitlements
+                      POST /api/v1/web/admin/accounts/<id>/commands {type}
+                      POST /api/v1/web/admin/accounts/<id>/release-lease {force_after_worker_stopped}
+                      POST /api/v1/web/admin/workers/<id>/revoke
+                      POST /api/v1/web/admin/enroll-tokens
+CONNECTOR API (worker token): register, heartbeat, command ack/result, credentials, engine config.
+"""
+import base64, collections, hashlib, hmac, json, logging, math, os, re, secrets, sqlite3, threading, time, uuid
+from contextlib import contextmanager
+from urllib.parse import parse_qs
+
+VERSION = "5.7.0"
+
+def _bool(name, default):
+    v = os.environ.get(name)
+    return default if v is None else v.strip().lower() in ("1", "true", "yes", "on")
+
+class Config:
+    def __init__(self):
+        e = os.environ
+        self.web_secret = e.get("WEB_SHARED_SECRET", "")
+        self.credential_key = e.get("CREDENTIAL_KEY", "")
+        self.database_url = e.get("DATABASE_URL", "sqlite:///gold_scalper.db")
+        self.enroll_key = e.get("WORKER_ENROLL_KEY", "")
+        # LIVE permission is account-scoped: customer-selected mode + START.
+        self.max_accounts_per_user = int(e.get("MAX_ACCOUNTS_PER_USER", "0"))  # 0 = no arbitrary per-user count cap
+        self.max_accounts_per_worker = int(e.get("MAX_ACCOUNTS_PER_WORKER", "0"))  # 0 = resource-managed, no fixed account count
+        self.lease_ttl = int(e.get("LEASE_TTL_SECONDS", "90"))
+    def validate(self):
+        if len(self.web_secret) < 32:
+            raise RuntimeError("WEB_SHARED_SECRET must be at least 32 characters")
+        if not self.credential_key:
+            raise RuntimeError("CREDENTIAL_KEY is required")
+        if self.lease_ttl < 30 or self.lease_ttl > 600:
+            raise RuntimeError("LEASE_TTL_SECONDS must be between 30 and 600")
+        if self.max_accounts_per_user < 0:
+            raise RuntimeError("MAX_ACCOUNTS_PER_USER cannot be negative")
+        if self.max_accounts_per_worker < 0:
+            raise RuntimeError("MAX_ACCOUNTS_PER_WORKER cannot be negative")
+
+# The only licence codes this bot will ever accept from the web.
+LICENCES = {
+    "BOSSMODE98": {"kind": "full"},
+    "BOSSMODE99": {"kind": "full"},
+    "BOSSMODE01D": {"kind": "trial", "max_seconds": 24 * 3600 + 120},
+}
+
+STRATEGY_CONSTANTS = {
+    "magic": 9924102, "signature": "BALANCED-SCALP-{n} [{key}]", "hard_max_positions": 18,
+    "add_position_move_usd": 0.15, "cooldown_seconds": 3, "tick_window": 20,
+    "one_entry_per_m1_bar": _bool("GS_ONE_ENTRY_PER_M1_BAR", False),
+    "max_positions_override": max(0, min(18, int(os.environ.get("GS_MAX_POSITIONS_OVERRIDE", "0")))),
+    "sl_base": 2.00, "tp_base": 2.20, "sl_min": 1.50, "sl_max": 3.00, "tp_min": 1.80, "tp_max": 3.50,
+    "symbol_order": ["XAUUSDm", "XAUUSD", "XAUUSDc", "XAUUSDr", "GOLD"],
+}
+def supervisor_defaults():
+    return {"enabled": True, "eval_interval_s": 1.0, "stale_tick_s": 5.0, "trail_start_r": 1.0, "trail_lock_fraction": 0.5,
+            "noise_floor_usd": 0.20, "partial_enabled": True, "partial_at_r": 1.5, "partial_fraction": 0.5,
+            "tp_extend_enabled": True, "tp_extend_max": 2, "tp_extend_r": 1.0, "invalidate_min_age_s": 10,
+            "invalidate_confirmations": 5, "invalidate_health_below": 40,
+            "thresholds_validated": _bool("SUPERVISOR_THRESHOLDS_VALIDATED", False)}
+def engine_config():
+    cfg = {"version": 1, "strategy": STRATEGY_CONSTANTS, "supervisor": supervisor_defaults()}
+    cfg["hash"] = hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()[:16]
+    return cfg
+
+SCHEMA = [
+"""CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, is_active INTEGER NOT NULL DEFAULT 1,
+ created_at DOUBLE PRECISION NOT NULL, updated_at DOUBLE PRECISION NOT NULL)""",
+"""CREATE TABLE IF NOT EXISTS entitlements(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, ref TEXT NOT NULL, code TEXT NOT NULL,
+ kind TEXT NOT NULL, activated_at DOUBLE PRECISION NOT NULL, expires_at DOUBLE PRECISION, revoked INTEGER NOT NULL DEFAULT 0,
+ updated_at DOUBLE PRECISION NOT NULL, UNIQUE(user_id, ref))""",
+"""CREATE TABLE IF NOT EXISTS activation_requests(user_id TEXT NOT NULL, activation_id TEXT NOT NULL, code TEXT NOT NULL,
+ entitlement_ref TEXT NOT NULL, activated_at DOUBLE PRECISION NOT NULL, expires_at DOUBLE PRECISION,
+ PRIMARY KEY(user_id, activation_id))""",
+"""CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, broker TEXT, server TEXT NOT NULL,
+ login TEXT NOT NULL, enc_password TEXT NOT NULL, mode TEXT NOT NULL, symbol_hint TEXT, desired_state TEXT NOT NULL DEFAULT 'STOPPED',
+ mode_mismatch INTEGER NOT NULL DEFAULT 0, is_active INTEGER NOT NULL DEFAULT 1, created_at DOUBLE PRECISION NOT NULL,
+ UNIQUE(server, login))""",
+"""CREATE TABLE IF NOT EXISTS workers(id TEXT PRIMARY KEY, installation_id TEXT UNIQUE NOT NULL, token_hash TEXT NOT NULL,
+ version TEXT, hostname TEXT, capacity INTEGER NOT NULL DEFAULT 1, revoked INTEGER NOT NULL DEFAULT 0, info TEXT,
+ last_seen DOUBLE PRECISION, created_at DOUBLE PRECISION NOT NULL)""",
+"""CREATE TABLE IF NOT EXISTS enroll_tokens(token_hash TEXT PRIMARY KEY, expires_at DOUBLE PRECISION NOT NULL, used INTEGER NOT NULL DEFAULT 0)""",
+"""CREATE TABLE IF NOT EXISTS leases(account_id TEXT PRIMARY KEY, worker_id TEXT NOT NULL, assigned_at DOUBLE PRECISION NOT NULL,
+ expires_at DOUBLE PRECISION NOT NULL)""",
+"""CREATE TABLE IF NOT EXISTS handover_reconciliations(account_id TEXT PRIMARY KEY, worker_id TEXT NOT NULL,
+ created_at DOUBLE PRECISION NOT NULL)""",
+"""CREATE TABLE IF NOT EXISTS commands(id TEXT PRIMARY KEY, account_id TEXT NOT NULL, type TEXT NOT NULL, status TEXT NOT NULL,
+ idem_key TEXT, created_by TEXT, created_at DOUBLE PRECISION NOT NULL, expires_at DOUBLE PRECISION NOT NULL,
+ delivered_at DOUBLE PRECISION, acked_at DOUBLE PRECISION, finished_at DOUBLE PRECISION, detail TEXT, UNIQUE(account_id, idem_key))""",
+"""CREATE TABLE IF NOT EXISTS telemetry(account_id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at DOUBLE PRECISION NOT NULL)""",
+"""CREATE TABLE IF NOT EXISTS positions(account_id TEXT NOT NULL, ticket TEXT NOT NULL, data TEXT NOT NULL, is_open INTEGER NOT NULL,
+ updated_at DOUBLE PRECISION NOT NULL, PRIMARY KEY(account_id, ticket))""",
+"""CREATE TABLE IF NOT EXISTS events(event_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL, ts DOUBLE PRECISION NOT NULL)""",
+"CREATE INDEX IF NOT EXISTS ix_events_acc ON events(account_id, ts)",
+"""CREATE TABLE IF NOT EXISTS audit(id TEXT PRIMARY KEY, ts DOUBLE PRECISION NOT NULL, actor TEXT, action TEXT NOT NULL, target TEXT, detail TEXT)""",
+]
+
+class Tx:
+    def __init__(self, cur, pg):
+        self.cur, self.pg = cur, pg
+    def _sql(self, s):
+        return s.replace("?", "%s") if self.pg else s
+    def exec(self, sql, params=()):
+        self.cur.execute(self._sql(sql), tuple(params))
+        return self.cur.rowcount
+    def all(self, sql, params=()):
+        self.cur.execute(self._sql(sql), tuple(params))
+        return [dict(r) for r in self.cur.fetchall()]
+    def one(self, sql, params=()):
+        r = self.all(sql, params)
+        return r[0] if r else None
+
+class DB:
+    def __init__(self, url):
+        self.pg, self.url, self.lock = url.startswith("postgres"), url, threading.RLock()
+        if not self.pg:
+            path = url.replace("sqlite:///", "", 1) or ":memory:"
+            self.conn = sqlite3.connect(path, check_same_thread=False, timeout=30)
+            self.conn.row_factory = sqlite3.Row
+            if path != ":memory:":
+                self.conn.execute("PRAGMA journal_mode=WAL")
+    @contextmanager
+    def tx(self):
+        if self.pg:
+            import psycopg
+            from psycopg.rows import dict_row
+            with psycopg.connect(self.url, row_factory=dict_row) as conn:
+                with conn.cursor() as cur:
+                    yield Tx(cur, True)
+        else:
+            with self.lock:
+                cur = self.conn.cursor()
+                try:
+                    yield Tx(cur, False)
+                    self.conn.commit()
+                except Exception:
+                    self.conn.rollback()
+                    raise
+    def init(self):
+        with self.tx() as t:
+            for s in SCHEMA:
+                t.exec(s)
+
+def now(): return time.time()
+def new_id(): return uuid.uuid4().hex
+def sha(s): return hashlib.sha256(s.encode()).hexdigest()
+
+TRIAL_COOLDOWN_SECONDS = 96 * 3600
+TRIAL_MAX_ACTIVATIONS = 2
+
+
+def validate_entitlement_payload(code, activated_at, expires_at):
+    """Validate the only supported licence payloads without accepting NaN/Inf dates."""
+    code = str(code).strip().upper()
+    spec = LICENCES.get(code)
+    if not spec:
+        raise HttpError(400, "licence code not recognised by the bot")
+    try:
+        act = float(activated_at)
+        exp = float(expires_at) if expires_at is not None else None
+    except (TypeError, ValueError, OverflowError):
+        raise HttpError(400, "licence timestamps must be valid numbers")
+    if not math.isfinite(act) or act <= 0 or act > now() + 300:
+        raise HttpError(400, "activation timestamp is invalid or too far in the future")
+    if exp is not None and (not math.isfinite(exp) or exp <= act):
+        raise HttpError(400, "expiry timestamp must be finite and later than activation")
+    if spec["kind"] == "full" and exp is not None:
+        raise HttpError(400, "full licences must not carry an expiry")
+    if spec["kind"] == "trial" and (exp is None or exp - act > spec["max_seconds"]):
+        raise HttpError(400, "BOSSMODE01D must expire within 24 hours of activation")
+    return code, spec, act, exp
+
+def enforce_trial_activation_policy(t, user_id, ref, activated_at):
+    """Authoritative trial policy: at most two activations, 96 hours between them.
+
+    Existing ref synchronization is idempotent and does not consume another activation;
+    activation timestamps and licence identity for an existing ref are immutable.
+    Revoked/expired activations still count, preventing reset-by-revocation.
+    """
+    existing = t.one("SELECT code,activated_at FROM entitlements WHERE user_id=? AND ref=?", (user_id, ref))
+    if existing:
+        if existing["code"] != "BOSSMODE01D" or abs(float(existing["activated_at"]) - float(activated_at)) > 1.0:
+            raise HttpError(409, "an existing entitlement reference cannot be reassigned or re-dated")
+        return
+    rows = t.all("SELECT activated_at FROM entitlements WHERE user_id=? AND code='BOSSMODE01D' ORDER BY activated_at", (user_id,))
+    if len(rows) >= TRIAL_MAX_ACTIVATIONS:
+        raise HttpError(403, "trial activation limit reached (maximum two activations)")
+    if rows and float(activated_at) - float(rows[-1]["activated_at"]) < TRIAL_COOLDOWN_SECONDS:
+        remaining = int(TRIAL_COOLDOWN_SECONDS - (float(activated_at) - float(rows[-1]["activated_at"])))
+        raise HttpError(403, "trial cooldown active; try again after %d seconds" % max(0, remaining))
+
+class HttpError(Exception):
+    def __init__(self, status, message, **extra):
+        self.status, self.message, self.extra = status, message, extra
+
+class RateLimiter:
+    def __init__(self):
+        self.h, self.l = {}, threading.Lock()
+    def check(self, key, limit, window):
+        t = now()
+        with self.l:
+            q = [x for x in self.h.get(key, []) if t - x < window]
+            if len(q) >= limit:
+                self.h[key] = q
+                return False
+            q.append(t)
+            self.h[key] = q
+            return True
+
+class Request:
+    def __init__(self, environ):
+        self.method = environ["REQUEST_METHOD"].upper()
+        self.path = environ.get("PATH_INFO", "/")
+        self.qs = environ.get("QUERY_STRING", "")
+        self.query = {k: v[0] for k, v in parse_qs(self.qs).items()}
+        self.headers = {k[5:].replace("_", "-").lower(): v for k, v in environ.items() if k.startswith("HTTP_")}
+        fwd = self.headers.get("x-forwarded-for", "")
+        self.ip = fwd.split(",")[0].strip() if fwd else environ.get("REMOTE_ADDR", "?")
+        try:
+            n = int(environ.get("CONTENT_LENGTH") or 0)
+        except ValueError:
+            n = 0
+        if n > 1_000_000:
+            raise HttpError(413, "body too large")
+        self.raw = environ["wsgi.input"].read(n) if n else b""
+        try:
+            self.json = json.loads(self.raw) if self.raw else {}
+        except ValueError:
+            raise HttpError(400, "invalid JSON")
+        if not isinstance(self.json, dict):
+            raise HttpError(400, "JSON object required")
+        self.actor, self.role, self.worker = None, None, None
+
+def safe_worker_capacity(info, fallback_capacity=0, configured_ceiling=0):
+    """Return placement capacity only for a measured, MT5-ready, healthy controller."""
+    if not isinstance(info, dict) or info.get("mt5_ready") is not True or info.get("draining"):
+        return 0
+    try:
+        disk = int(info.get("free_disk_bytes", 0) or 0)
+        ram = int(info.get("available_ram_bytes", 0) or 0)
+        cpu = info.get("cpu_percent")
+        cpu = None if cpu is None else float(cpu)
+        capacity = int(info.get("effective_capacity", fallback_capacity) or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if disk <= 0 or ram <= 0 or (cpu is not None and (not math.isfinite(cpu) or cpu >= 95.0)):
+        return 0
+    capacity = max(0, capacity)
+    if configured_ceiling > 0:
+        capacity = min(capacity, configured_ceiling)
+    return capacity
+
+
+class Bot:
+    def __init__(self, cfg=None, db=None):
+        self.cfg = cfg or Config()
+        self.cfg.validate()
+        from cryptography.fernet import Fernet
+        self.fernet = Fernet(self.cfg.credential_key.encode())
+        self.db = db or DB(self.cfg.database_url)
+        self.db.init()
+        self.rl, self.seen_sigs, self.routes = RateLimiter(), {}, []
+        self._routes()
+
+    # ---------------- plumbing
+    def route(self, method, pattern, auth):
+        rx = re.compile("^" + re.sub(r"<(\w+)>", r"(?P<\1>[^/]+)", pattern) + "$")
+        def deco(fn):
+            self.routes.append((method, rx, auth, fn))
+            return fn
+        return deco
+
+    def audit(self, t, actor, action, target=None, detail=None):
+        t.exec("INSERT INTO audit(id,ts,actor,action,target,detail) VALUES(?,?,?,?,?,?)",
+               (new_id(), now(), actor, action, target, json.dumps(detail) if detail else None))
+
+    def __call__(self, environ, start_response):
+        status, body = 500, {"error": "internal error"}
+        try:
+            status, body = self.dispatch(Request(environ))
+        except HttpError as e:
+            status, body = e.status, dict(error=e.message, **e.extra)
+        except Exception:
+            import traceback
+            traceback.print_exc()
+        out = json.dumps(body).encode()
+        start_response("%d %s" % (status, "OK" if status < 400 else "ERROR"),
+                       [("Content-Type", "application/json"), ("Cache-Control", "no-store"),
+                        ("X-Content-Type-Options", "nosniff"), ("Content-Length", str(len(out)))])
+        return [out]
+
+    def dispatch(self, req):
+        seen = False
+        for method, rx, auth, fn in self.routes:
+            m = rx.match(req.path)
+            if not m:
+                continue
+            seen = True
+            if method != req.method:
+                continue
+            with self.db.tx() as t:
+                self._auth(t, req, auth)
+                res = fn(t, req, **m.groupdict())
+            return res if isinstance(res, tuple) else (200, res)
+        raise HttpError(405 if seen else 404, "method not allowed" if seen else "not found")
+
+    def _auth(self, t, req, auth):
+        if auth == "none":
+            return
+        if auth == "worker":
+            h = req.headers.get("authorization", "")
+            if not h.lower().startswith("bearer "):
+                raise HttpError(401, "authentication required")
+            w = t.one("SELECT * FROM workers WHERE token_hash=?", (sha(h[7:].strip()),))
+            if not w or w["revoked"]:
+                raise HttpError(401, "invalid worker")
+            req.worker = w
+            return
+        # web (server-to-server, HMAC)
+        ts = req.headers.get("x-web-timestamp", "")
+        sig = req.headers.get("x-web-signature", "")
+        actor, role = req.headers.get("x-web-actor", ""), req.headers.get("x-web-role", "")
+        try:
+            stamp = float(ts)
+            if not math.isfinite(stamp):
+                raise ValueError("non-finite timestamp")
+            skew = abs(now() - stamp)
+        except (TypeError, ValueError, OverflowError):
+            raise HttpError(401, "bad timestamp")
+        if skew > 120 or not sig or role not in ("customer", "admin") or not actor:
+            raise HttpError(401, "bad web signature headers")
+        target = req.path + ("?" + req.qs if req.qs else "")
+        canon = "\n".join([ts, req.method, target, actor, role, hashlib.sha256(req.raw).hexdigest()])
+        good = hmac.new(self.cfg.web_secret.encode(), canon.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(good, sig):
+            raise HttpError(401, "invalid web signature")
+        t_now = now()
+        self.seen_sigs = {k: v for k, v in self.seen_sigs.items() if t_now - v < 300}
+        if sig in self.seen_sigs:
+            raise HttpError(401, "replayed request")
+        self.seen_sigs[sig] = t_now
+        if auth == "webadmin" and role != "admin":
+            raise HttpError(403, "admin role required")
+        req.actor, req.role = actor, role
+
+    # ---------------- domain
+    def entitlement(self, t, user_id):
+        """Careful identification of what the web asserted. Returns (valid, code, expires_at)."""
+        ts, best = now(), None
+        for r in t.all("SELECT * FROM entitlements WHERE user_id=? AND revoked=0 ORDER BY activated_at DESC", (user_id,)):
+            spec = LICENCES.get(r["code"])
+            if not spec or r["activated_at"] > ts + 300:
+                continue
+            if spec["kind"] == "full" and r["expires_at"] is not None:
+                continue
+            if spec["kind"] == "trial" and (r["expires_at"] is None or r["expires_at"] - r["activated_at"] > spec["max_seconds"]):
+                continue
+            if r["expires_at"] is None or r["expires_at"] > ts:
+                if spec["kind"] == "full":
+                    return True, r["code"], None          # a full licence always wins over a trial
+                best = best or (True, r["code"], r["expires_at"])
+        return best or (False, None, None)
+
+    def entries_decision(self, t, acc):
+        user = t.one("SELECT * FROM users WHERE id=?", (acc["user_id"],))
+        if not acc["is_active"] or not user or not user["is_active"]:
+            return False, "account_or_user_disabled", None
+        if acc["desired_state"] != "RUNNING":
+            return False, "stopped", None
+        ok, code, _ = self.entitlement(t, acc["user_id"])
+        if not ok:
+            return False, "licence_invalid", None
+        if acc["mode_mismatch"]:
+            return False, "account_mode_mismatch", code
+        # The customer deliberately selected DEMO or LIVE when registering this
+        # account. START is the single start action. The connector independently
+        # verifies the broker-reported login, server and account mode before it
+        # creates an engine; a mismatch is fail-closed there and in telemetry.
+        return True, "ok", code
+
+    def need(self, req, *keys):
+        for k in keys:
+            if req.json.get(k) in (None, ""):
+                raise HttpError(400, "missing field: %s" % k)
+
+    def acct_for(self, t, req, acc_id):
+        """Customers can only reach their own accounts: X-Web-Actor must equal the account's user_id."""
+        acc = t.one("SELECT * FROM accounts WHERE id=?", (acc_id,))
+        if not acc or (req.role != "admin" and acc["user_id"] != req.actor):
+            raise HttpError(404, "account not found")
+        return acc
+
+    def view(self, t, acc):
+        lease = t.one("SELECT worker_id,assigned_at,expires_at FROM leases WHERE account_id=?", (acc["id"],))
+        tel = t.one("SELECT data,updated_at FROM telemetry WHERE account_id=?", (acc["id"],))
+        tel_o = dict(json.loads(tel["data"]), updated_at=tel["updated_at"], age_seconds=now() - tel["updated_at"]) if tel else None
+        allowed, reason, _ = self.entries_decision(t, acc)
+        v = {k: acc[k] for k in ("id", "user_id", "broker", "server", "login", "mode", "symbol_hint", "desired_state",
+                                 "mode_mismatch", "is_active", "created_at")}
+        v["live_risk_acknowledged"] = (acc["mode"] == "live")
+        v.update(lease=lease, telemetry=tel_o, entries_allowed=allowed, entries_reason=reason,
+                 connection=("connected" if tel_o and tel_o["age_seconds"] < 30 and tel_o.get("mt5_connected")
+                             else "queued" if not lease else "offline"))
+        return v
+
+    def create_command(self, t, req, acc, user_id=None):
+        self.need(req, "type")
+        ctype = str(req.json["type"]).upper()
+        if ctype not in ("START", "STOP", "CLOSE_ALL", "EMERGENCY_STOP", "RESET"):
+            raise HttpError(400, "type must be START, STOP, CLOSE_ALL, EMERGENCY_STOP or RESET")
+        idem = req.headers.get("idempotency-key") or req.json.get("idempotency_key")
+        if idem:
+            dup = t.one("SELECT * FROM commands WHERE account_id=? AND idem_key=?", (acc["id"], idem))
+            if dup:
+                return 200, {"command_id": dup["id"], "status": dup["status"], "idempotent": True}
+        if ctype == "START":
+            user = t.one("SELECT is_active FROM users WHERE id=?", (acc["user_id"],))
+            if not acc["is_active"] or not user or not user["is_active"]:
+                raise HttpError(403, "account or customer is disabled")
+            if acc["mode"] not in ("demo", "live"):
+                raise HttpError(409, "account mode is invalid; select DEMO or LIVE again")
+            if acc["mode_mismatch"]:
+                raise HttpError(409, "broker-reported MT5 account mode does not match the selected mode")
+            if not self.entitlement(t, acc["user_id"])[0]:
+                raise HttpError(403, "a valid licence is required to start")
+        # CLOSE_ALL also pauses entries (otherwise the engine would reopen seconds later); START resumes.
+        t.exec("UPDATE accounts SET desired_state=? WHERE id=?", ("RUNNING" if ctype == "START" else "STOPPED", acc["id"]))
+        cid = new_id()
+        t.exec("INSERT INTO commands(id,account_id,type,status,idem_key,created_by,created_at,expires_at) VALUES(?,?,?,'created',?,?,?,?)",
+               (cid, acc["id"], ctype, idem, req.actor, now(), now() + 300))
+        self.audit(t, req.actor, "command_" + ctype.lower(), acc["id"], {"command_id": cid})
+        return 201, {"command_id": cid, "status": "created",
+                     "note": "created is not done: success is reported only after the connector confirms against the broker"}
+
+    # ---------------- routes
+    def _routes(self):
+        r, cfg = self.route, self.cfg
+
+        @r("GET", "/health", "none")
+        def health(t, req):
+            return {"status": "ok", "version": VERSION}
+
+        @r("GET", "/api/v1/diagnostics/health", "none")
+        def diag(t, req):
+            t.one("SELECT 1 AS x")
+            return {"status": "ok", "database": "ok", "version": VERSION, "time": now(),
+                    "account_mode_selection": ["demo", "live"], "live_start_policy": "customer_mode_selection_and_start",
+                    "licences": sorted(LICENCES)}
+
+        # ---- from the web
+        @r("GET", "/api/v1/web/users/<uid>/entitlement", "web")
+        def user_entitlement(t, req, uid):
+            if req.role != "admin" and req.actor != uid:
+                raise HttpError(403, "forbidden")
+            user = t.one("SELECT is_active FROM users WHERE id=?", (uid,))
+            valid, code, expires = self.entitlement(t, uid)
+            trials = t.one("SELECT COUNT(*) AS n FROM entitlements WHERE user_id=? AND code='BOSSMODE01D'", (uid,))["n"]
+            return {"active": bool(valid and user and user["is_active"]), "code": code,
+                    "expires_at": expires, "trial_uses": int(trials),
+                    "trial_uses_remaining": max(0, TRIAL_MAX_ACTIVATIONS - int(trials))}
+
+        @r("POST", "/api/v1/web/users/<uid>/licence/activate", "web")
+        def activate_licence(t, req, uid):
+            if req.role != "admin" and req.actor != uid:
+                raise HttpError(403, "forbidden")
+            self.need(req, "code", "activation_id")
+            activation_id = str(req.json["activation_id"]).strip()
+            if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", activation_id):
+                raise HttpError(400, "activation_id must be 8-128 safe characters")
+            code = str(req.json["code"]).strip().upper()
+            if code not in LICENCES:
+                raise HttpError(400, "licence code not recognised by the bot")
+            user = t.one("SELECT is_active FROM users WHERE id=?", (uid,))
+            if not user or not user["is_active"]:
+                raise HttpError(403, "unknown or disabled user")
+            prior = t.one("SELECT * FROM activation_requests WHERE user_id=? AND activation_id=?", (uid, activation_id))
+            if prior:
+                if prior["code"] != code:
+                    raise HttpError(409, "activation_id was already used for a different licence")
+                valid, active_code, expires = self.entitlement(t, uid)
+                trials = t.one("SELECT COUNT(*) AS n FROM entitlements WHERE user_id=? AND code='BOSSMODE01D'", (uid,))["n"]
+                return {"active": bool(valid), "code": active_code or code, "expires_at": expires,
+                        "trial_uses": int(trials), "trial_uses_remaining": max(0, TRIAL_MAX_ACTIVATIONS-int(trials)),
+                        "idempotent": True}
+            spec = LICENCES[code]
+            activated = now()
+            expires = activated + 24 * 3600 if spec["kind"] == "trial" else None
+            ref = "web-activation:" + activation_id
+            if spec["kind"] == "trial":
+                enforce_trial_activation_policy(t, uid, ref, activated)
+            t.exec("INSERT INTO entitlements(id,user_id,ref,code,kind,activated_at,expires_at,revoked,updated_at) VALUES(?,?,?,?,?,?,?,0,?)",
+                   (new_id(), uid, ref, code, spec["kind"], activated, expires, now()))
+            t.exec("INSERT INTO activation_requests(user_id,activation_id,code,entitlement_ref,activated_at,expires_at) VALUES(?,?,?,?,?,?)",
+                   (uid, activation_id, code, ref, activated, expires))
+            self.audit(t, req.actor, "licence_activate", uid, {"code": code, "ref": ref})
+            valid, active_code, active_expires = self.entitlement(t, uid)
+            trials = t.one("SELECT COUNT(*) AS n FROM entitlements WHERE user_id=? AND code='BOSSMODE01D'", (uid,))["n"]
+            return 201, {"active": bool(valid), "code": active_code or code, "expires_at": active_expires,
+                         "trial_uses": int(trials), "trial_uses_remaining": max(0, TRIAL_MAX_ACTIVATIONS-int(trials)),
+                         "idempotent": False}
+
+        @r("POST", "/api/v1/web/users/sync", "webadmin")
+        def users_sync(t, req):
+            self.need(req, "user_id")
+            uid, active = str(req.json["user_id"]), 1 if req.json.get("is_active", True) else 0
+            if t.one("SELECT id FROM users WHERE id=?", (uid,)):
+                t.exec("UPDATE users SET is_active=?, updated_at=? WHERE id=?", (active, now(), uid))
+            else:
+                t.exec("INSERT INTO users(id,is_active,created_at,updated_at) VALUES(?,?,?,?)", (uid, active, now(), now()))
+            self.audit(t, req.actor, "user_sync", uid, {"is_active": bool(active)})
+            return {"ok": True}
+
+        @r("POST", "/api/v1/web/entitlements/sync", "webadmin")
+        def ent_sync(t, req):
+            self.need(req, "user_id", "ref", "code", "activated_at")
+            code, spec, act, exp = validate_entitlement_payload(
+                req.json["code"], req.json["activated_at"], req.json.get("expires_at"))
+            uid = str(req.json["user_id"]).strip()
+            ref = str(req.json["ref"]).strip()
+            if not uid or len(uid) > 256 or not ref or len(ref) > 256:
+                raise HttpError(400, "user_id and entitlement ref must be 1-256 characters")
+            if spec["kind"] == "trial":
+                enforce_trial_activation_policy(t, uid, ref, act)
+            if not t.one("SELECT id FROM users WHERE id=?", (uid,)):
+                t.exec("INSERT INTO users(id,is_active,created_at,updated_at) VALUES(?,1,?,?)", (uid, now(), now()))
+            rev = 1 if req.json.get("revoked") else 0
+            if t.one("SELECT id FROM entitlements WHERE user_id=? AND ref=?", (uid, ref)):
+                t.exec("UPDATE entitlements SET code=?,kind=?,activated_at=?,expires_at=?,revoked=?,updated_at=? WHERE user_id=? AND ref=?",
+                       (code, spec["kind"], act, exp, rev, now(), uid, ref))
+            else:
+                t.exec("INSERT INTO entitlements(id,user_id,ref,code,kind,activated_at,expires_at,revoked,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                       (new_id(), uid, ref, code, spec["kind"], act, exp, rev, now()))
+            self.audit(t, req.actor, "entitlement_sync", uid, {"code": code, "revoked": bool(rev)})
+            ok, c, e = self.entitlement(t, uid)
+            return {"ok": True, "entitlement_valid": ok, "code": c, "expires_at": e}
+
+        @r("POST", "/api/v1/web/accounts", "web")
+        def add_account(t, req):
+            self.need(req, "user_id", "server", "login", "password", "mode")
+            uid, mode = str(req.json["user_id"]), str(req.json["mode"]).lower()
+            if req.role != "admin" and req.actor != uid:
+                raise HttpError(403, "actor does not match user_id")
+            if mode not in ("demo", "live"):
+                raise HttpError(400, "mode must be demo or live")
+            u = t.one("SELECT * FROM users WHERE id=?", (uid,))
+            if not u or not u["is_active"]:
+                raise HttpError(403, "unknown or disabled user (sync the user first)")
+            n = t.one("SELECT COUNT(*) AS n FROM accounts WHERE user_id=? AND is_active=1", (uid,))["n"]
+            if cfg.max_accounts_per_user > 0 and n >= cfg.max_accounts_per_user and req.role != "admin":
+                raise HttpError(403, "account limit reached")
+            server, login = str(req.json["server"]).strip(), str(req.json["login"]).strip()
+            password = str(req.json["password"])
+            if not server or len(server) > 256:
+                raise HttpError(400, "server must be 1-256 characters")
+            if not login.isdigit() or len(login) > 32:
+                raise HttpError(400, "login must be a numeric account number")
+            login = str(int(login))  # canonical numeric identity prevents leading-zero duplicates
+            if not password or len(password) > 512:
+                raise HttpError(400, "password must be 1-512 characters")
+            if t.one("SELECT id FROM accounts WHERE lower(server)=lower(?) AND login=?", (server, login)):
+                raise HttpError(409, "account already registered")
+            aid = new_id()
+            # Selecting LIVE is the customer's explicit real-money choice and risk acknowledgement.
+            # The retired second customer-confirmation/admin-approval workflow is not used.
+            selected_live = 1 if mode == "live" else 0
+            t.exec("INSERT INTO accounts(id,user_id,broker,server,login,enc_password,mode,symbol_hint,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                   (aid, uid, req.json.get("broker"), server, login, self.fernet.encrypt(password.encode()).decode(),
+                    mode, req.json.get("symbol"), now()))
+            self.audit(t, req.actor, "account_add", aid,
+                       {"server": server, "login": login, "mode": mode,
+                        "live_risk_acknowledged_by_mode_selection": bool(selected_live)})
+            return 201, {"account_id": aid, "state": "STOPPED", "mode": mode,
+                         "live_risk_acknowledged": bool(selected_live), "start_action": "START"}
+
+        @r("GET", "/api/v1/web/users/<uid>/accounts", "web")
+        def user_accounts(t, req, uid):
+            if req.role != "admin" and req.actor != uid:
+                raise HttpError(403, "forbidden")
+            return {"accounts": [self.view(t, a) for a in t.all("SELECT * FROM accounts WHERE user_id=? AND is_active=1 ORDER BY created_at", (uid,))]}
+
+        @r("GET", "/api/v1/web/accounts/<acc_id>", "web")
+        def get_acc(t, req, acc_id):
+            return self.view(t, self.acct_for(t, req, acc_id))
+
+        @r("PUT", "/api/v1/web/accounts/<acc_id>/credentials", "web")
+        def update_account_credentials(t, req, acc_id):
+            acc = self.acct_for(t, req, acc_id)
+            self.need(req, "password")
+            password = str(req.json["password"])
+            if not password or len(password) > 512:
+                raise HttpError(400, "password must be 1-512 characters")
+            if acc["desired_state"] != "STOPPED":
+                raise HttpError(409, "stop the account before changing credentials")
+            if t.one("SELECT 1 AS x FROM positions WHERE account_id=? AND is_open=1", (acc_id,)):
+                raise HttpError(409, "close and reconcile open positions before changing credentials")
+            lease = t.one("SELECT expires_at FROM leases WHERE account_id=?", (acc_id,))
+            if lease and float(lease["expires_at"]) > now():
+                raise HttpError(409, "wait for the connector lease to expire before changing credentials")
+            encrypted = self.fernet.encrypt(password.encode()).decode()
+            t.exec("UPDATE accounts SET enc_password=? WHERE id=?", (encrypted, acc_id))
+            self.audit(t, req.actor, "account_credentials_update", acc_id)
+            return {"ok": True, "password_updated": True}
+
+        @r("DELETE", "/api/v1/web/accounts/<acc_id>", "web")
+        def del_acc(t, req, acc_id):
+            acc = self.acct_for(t, req, acc_id)
+            if acc["desired_state"] != "STOPPED":
+                raise HttpError(409, "stop the account first")
+            if t.one("SELECT 1 AS x FROM positions WHERE account_id=? AND is_open=1", (acc_id,)):
+                raise HttpError(409, "account has open positions")
+            t.exec("UPDATE accounts SET is_active=0 WHERE id=?", (acc_id,))
+            t.exec("DELETE FROM leases WHERE account_id=?", (acc_id,))
+            self.audit(t, req.actor, "account_remove", acc_id)
+            return {"removed": True}
+
+        @r("POST", "/api/v1/web/accounts/<acc_id>/commands", "web")
+        def post_cmd(t, req, acc_id):
+            return self.create_command(t, req, self.acct_for(t, req, acc_id))
+
+        @r("GET", "/api/v1/web/accounts/<acc_id>/commands", "web")
+        def list_cmd(t, req, acc_id):
+            self.acct_for(t, req, acc_id)
+            return {"commands": t.all("SELECT * FROM commands WHERE account_id=? ORDER BY created_at DESC LIMIT 50", (acc_id,))}
+
+        @r("GET", "/api/v1/web/accounts/<acc_id>/positions", "web")
+        def positions(t, req, acc_id):
+            self.acct_for(t, req, acc_id)
+            rows = t.all("SELECT data,updated_at FROM positions WHERE account_id=? AND is_open=1", (acc_id,))
+            return {"positions": [dict(json.loads(x["data"]), updated_at=x["updated_at"]) for x in rows]}
+
+        @r("GET", "/api/v1/web/accounts/<acc_id>/history", "web")
+        def history(t, req, acc_id):
+            self.acct_for(t, req, acc_id)
+            try:
+                limit = int(req.query.get("limit", "200"))
+            except (TypeError, ValueError):
+                raise HttpError(400, "limit must be an integer")
+            if limit < 1 or limit > 1000:
+                raise HttpError(400, "limit must be between 1 and 1000")
+            rows = t.all("SELECT event_id,kind,data,ts FROM events WHERE account_id=? ORDER BY ts DESC LIMIT ?",
+                         (acc_id, limit))
+            return {"events": [{"id": x["event_id"], "kind": x["kind"], "ts": x["ts"], "data": json.loads(x["data"])} for x in rows]}
+
+        # ---- web admin
+        @r("GET", "/api/v1/web/admin/accounts", "webadmin")
+        def a_accounts(t, req):
+            return {"accounts": [self.view(t, a) for a in t.all("SELECT * FROM accounts ORDER BY created_at")]}
+
+        @r("GET", "/api/v1/web/admin/entitlements", "webadmin")
+        def a_ent(t, req):
+            return {"entitlements": t.all("SELECT * FROM entitlements ORDER BY activated_at DESC LIMIT 500")}
+
+        @r("GET", "/api/v1/web/admin/audit", "webadmin")
+        def a_audit(t, req):
+            return {"audit": t.all("SELECT * FROM audit ORDER BY ts DESC LIMIT 500")}
+
+        @r("GET", "/api/v1/web/admin/workers", "webadmin")
+        def a_workers(t, req):
+            ws = t.all("SELECT id,installation_id,version,hostname,capacity,revoked,info,last_seen,created_at FROM workers")
+            for w in ws:
+                w["info"] = json.loads(w["info"]) if w["info"] else None
+                w["active_leases"] = t.one("SELECT COUNT(*) AS n FROM leases WHERE worker_id=? AND expires_at>?", (w["id"], now()))["n"]
+            return {"workers": ws}
+
+        @r("POST", "/api/v1/web/admin/accounts/<acc_id>/commands", "webadmin")
+        def a_cmd(t, req, acc_id):
+            acc = t.one("SELECT * FROM accounts WHERE id=?", (acc_id,))
+            if not acc:
+                raise HttpError(404, "account not found")
+            return self.create_command(t, req, acc)
+
+        @r("POST", "/api/v1/web/admin/accounts/<acc_id>/release-lease", "webadmin")
+        def a_release(t, req, acc_id):
+            acc = t.one("SELECT * FROM accounts WHERE id=?", (acc_id,))
+            if not acc:
+                raise HttpError(404, "account not found")
+            if acc["desired_state"] != "STOPPED":
+                raise HttpError(409, "stop the account before releasing its worker lease")
+            if t.one("SELECT 1 AS x FROM positions WHERE account_id=? AND is_open=1", (acc_id,)):
+                raise HttpError(409, "lease release requires broker-reconciled flat positions")
+            l = t.one("SELECT * FROM leases WHERE account_id=?", (acc_id,))
+            if l and float(l["expires_at"]) > now():
+                raise HttpError(409, "lease is still active; revoke/stop its worker and wait for natural expiry")
+            t.exec("DELETE FROM leases WHERE account_id=?", (acc_id,))
+            self.audit(t, req.actor, "lease_release", acc_id, {"flat": True, "stopped": True})
+            return {"released": True}
+
+        @r("POST", "/api/v1/web/admin/workers/<wid>/revoke", "webadmin")
+        def a_revoke(t, req, wid):
+            t.exec("UPDATE workers SET revoked=1 WHERE id=?", (wid,))
+            # Retain current leases until natural expiry. The connector fences itself
+            # five seconds before expiry, preventing an immediate duplicate trader.
+            self.audit(t, req.actor, "worker_revoke", wid)
+            return {"revoked": True}
+
+        @r("POST", "/api/v1/web/admin/enroll-tokens", "webadmin")
+        def a_enroll(t, req):
+            tok = secrets.token_urlsafe(24)
+            t.exec("INSERT INTO enroll_tokens(token_hash,expires_at,used) VALUES(?,?,0)", (sha(tok), now() + 86400))
+            self.audit(t, req.actor, "enroll_token_create")
+            return 201, {"enroll_token": tok, "expires_in_seconds": 86400, "single_use": True}
+
+        # ---- from the connector
+        @r("POST", "/api/v1/workers/register", "none")
+        def w_register(t, req):
+            if not self.rl.check("wreg:" + req.ip, 30, 3600):
+                raise HttpError(429, "too many attempts")
+            self.need(req, "enroll_token", "installation_id")
+            given, inst = str(req.json["enroll_token"]).strip(), str(req.json["installation_id"]).strip()
+            if not given or len(given) > 512 or not inst or len(inst) > 256:
+                raise HttpError(400, "enrollment token or installation_id is invalid")
+            static_ok = bool(cfg.enroll_key) and hmac.compare_digest(sha(given), sha(cfg.enroll_key))
+            row = None if static_ok else t.one("SELECT * FROM enroll_tokens WHERE token_hash=?", (sha(given),))
+            if not static_ok:
+                if not row or row["used"] or row["expires_at"] <= now():
+                    raise HttpError(403, "invalid enrollment key")
+                t.exec("UPDATE enroll_tokens SET used=1 WHERE token_hash=?", (row["token_hash"],))
+            existing = t.one("SELECT * FROM workers WHERE installation_id=?", (inst,))
+            if existing and existing["revoked"]:
+                raise HttpError(403, "this installation was revoked by an administrator")
+            token = secrets.token_urlsafe(32)
+            cap = max(1, int(req.json.get("capacity", 1)))
+            if cfg.max_accounts_per_worker > 0: cap = min(cap, cfg.max_accounts_per_worker)
+            if existing:
+                t.exec("UPDATE workers SET token_hash=?,version=?,hostname=?,capacity=? WHERE id=?",
+                       (sha(token), req.json.get("version"), req.json.get("hostname"), cap, existing["id"]))
+                wid = existing["id"]
+            else:
+                wid = new_id()
+                t.exec("INSERT INTO workers(id,installation_id,token_hash,version,hostname,capacity,created_at) VALUES(?,?,?,?,?,?,?)",
+                       (wid, inst, sha(token), req.json.get("version"), req.json.get("hostname"), cap, now()))
+            self.audit(t, wid, "worker_register", wid)
+            return 201, {"worker_id": wid, "worker_token": token, "capacity": cap, "lease_ttl_seconds": cfg.lease_ttl}
+
+        @r("GET", "/api/v1/engine/config", "worker")
+        def w_config(t, req):
+            return engine_config()
+
+        @r("POST", "/api/v1/workers/heartbeat", "worker")
+        def w_hb(t, req):
+            return self.heartbeat(t, req)
+
+        @r("POST", "/api/v1/workers/commands/<cid>/ack", "worker")
+        def w_ack(t, req, cid):
+            c = self.worker_cmd(t, req, cid)
+            if c["status"] in ("created", "delivered"):
+                t.exec("UPDATE commands SET status='acknowledged', acked_at=? WHERE id=?", (now(), cid))
+            return {"status": "acknowledged"}
+
+        @r("POST", "/api/v1/workers/commands/<cid>/result", "worker")
+        def w_result(t, req, cid):
+            c = self.worker_cmd(t, req, cid)
+            self.need(req, "status")
+            st = str(req.json["status"]).lower()
+            if st not in ("confirmed", "failed", "rejected"):
+                raise HttpError(400, "status must be confirmed, failed or rejected")
+            if c["status"] in ("confirmed", "failed", "rejected"):
+                return {"status": c["status"], "idempotent": True}
+            t.exec("UPDATE commands SET status=?, finished_at=?, detail=? WHERE id=?", (st, now(), json.dumps(req.json.get("detail")), cid))
+            if c["type"] == "START" and st != "confirmed":
+                t.exec("UPDATE accounts SET desired_state='STOPPED' WHERE id=?", (c["account_id"],))
+            self.audit(t, req.worker["id"], "command_result", cid, {"status": st})
+            return {"status": st}
+
+        @r("POST", "/api/v1/workers/accounts/<acc_id>/credentials", "worker")
+        def w_creds(t, req, acc_id):
+            l = t.one("SELECT * FROM leases WHERE account_id=?", (acc_id,))
+            if not l or l["worker_id"] != req.worker["id"] or l["expires_at"] <= now():
+                raise HttpError(403, "no valid lease for this account")
+            a = t.one("SELECT * FROM accounts WHERE id=?", (acc_id,))
+            self.audit(t, req.worker["id"], "credentials_delivered", acc_id)
+            return {"login": a["login"], "server": a["server"], "mode": a["mode"],
+                    "password": self.fernet.decrypt(a["enc_password"].encode()).decode()}
+
+    def worker_cmd(self, t, req, cid):
+        c = t.one("SELECT * FROM commands WHERE id=?", (cid,))
+        l = t.one("SELECT * FROM leases WHERE account_id=?", (c["account_id"],)) if c else None
+        if not c or not l or l["worker_id"] != req.worker["id"] or l["expires_at"] <= now():
+            raise HttpError(404, "command not found")
+        return c
+
+    def heartbeat(self, t, req):
+        """Renew leases, ingest telemetry and place new accounts on the least-loaded healthy worker.
+
+        Capacity is reported by each connector from measured RAM/disk/CPU headroom. A positive
+        MAX_ACCOUNTS_PER_WORKER remains an optional operator safety ceiling; zero means no
+        arbitrary account-count ceiling. Existing leases are never moved by this scheduler.
+        """
+        w, ts, ttl = req.worker, now(), self.cfg.lease_ttl
+        info = req.json.get("worker_info") or {}
+        reported_cap = safe_worker_capacity(info, w.get("capacity", 0), self.cfg.max_accounts_per_worker)
+        t.exec("UPDATE workers SET last_seen=?, version=?, hostname=?, capacity=?, info=? WHERE id=?",
+               (ts, req.json.get("version", w["version"]), info.get("hostname", w.get("hostname")),
+                reported_cap, json.dumps(info) if info else w["info"], w["id"]))
+
+        # Accept broker telemetry only from the worker that currently owns the lease.
+        for a in req.json.get("accounts", []) or []:
+            l = t.one("SELECT * FROM leases WHERE account_id=?", (a.get("account_id"),))
+            if not l or l["worker_id"] != w["id"]:
+                continue
+            acc = t.one("SELECT * FROM accounts WHERE id=?", (a["account_id"],))
+            if not acc:
+                continue
+            # Only a fresh connected broker identity can set or clear a mode mismatch.
+            # Disconnects/partial telemetry must never erase a previously detected mismatch.
+            if a.get("mt5_connected") is True and a.get("mode") in ("demo", "live"):
+                mism = 1 if a["mode"] != acc["mode"] else 0
+            else:
+                mism = int(acc["mode_mismatch"])
+            if mism != acc["mode_mismatch"]:
+                t.exec("UPDATE accounts SET mode_mismatch=? WHERE id=?", (mism, acc["id"]))
+            plist = a.pop("positions", None)
+            t.exec("DELETE FROM telemetry WHERE account_id=?", (acc["id"],))
+            t.exec("INSERT INTO telemetry(account_id,data,updated_at) VALUES(?,?,?)", (acc["id"], json.dumps(a), ts))
+            handover = t.one("SELECT worker_id FROM handover_reconciliations WHERE account_id=?", (acc["id"],))
+            if handover and handover["worker_id"] == w["id"] and a.get("broker_reconciled") is True:
+                t.exec("DELETE FROM handover_reconciliations WHERE account_id=? AND worker_id=?", (acc["id"], w["id"]))
+            if plist is not None:
+                seen = set()
+                for pos in plist:
+                    tk = str(pos.get("ticket")); seen.add(tk)
+                    t.exec("DELETE FROM positions WHERE account_id=? AND ticket=?", (acc["id"], tk))
+                    t.exec("INSERT INTO positions(account_id,ticket,data,is_open,updated_at) VALUES(?,?,?,1,?)", (acc["id"], tk, json.dumps(pos), ts))
+                for row in t.all("SELECT ticket FROM positions WHERE account_id=? AND is_open=1", (acc["id"],)):
+                    if row["ticket"] not in seen:
+                        t.exec("UPDATE positions SET is_open=0, updated_at=? WHERE account_id=? AND ticket=?", (ts, acc["id"], row["ticket"]))
+
+        for ev in (req.json.get("events") or [])[:500]:
+            l = t.one("SELECT * FROM leases WHERE account_id=?", (ev.get("account_id"),))
+            if l and l["worker_id"] == w["id"] and ev.get("event_id") and not t.one("SELECT 1 AS x FROM events WHERE event_id=?", (ev["event_id"],)):
+                t.exec("INSERT INTO events(event_id,account_id,kind,data,ts) VALUES(?,?,?,?,?)",
+                       (ev["event_id"], ev["account_id"], str(ev.get("kind", "event")), json.dumps(ev.get("data", {})), float(ev.get("ts", ts))))
+
+        held = set(req.json.get("holding", []) or [])
+        for lease in t.all("SELECT * FROM leases WHERE worker_id=?", (w["id"],)):
+            if lease["account_id"] in held:
+                t.exec("UPDATE leases SET expires_at=? WHERE account_id=?", (ts + ttl, lease["account_id"]))
+            elif lease["assigned_at"] < ts - 3 * ttl:
+                # Child vanished and has not renewed. Expire its lease; the account may be
+                # scheduled elsewhere only after lease expiry and broker-side reconciliation.
+                t.exec("DELETE FROM leases WHERE account_id=? AND worker_id=?", (lease["account_id"], w["id"]))
+
+        active = t.one("SELECT COUNT(*) AS n FROM leases WHERE worker_id=? AND expires_at>?", (w["id"], ts))["n"]
+        draining = bool(req.json.get("draining")) or bool(info.get("draining")) or reported_cap <= active
+
+        # Consider all recently healthy controllers. New assignments go to the least-loaded
+        # eligible controller by utilization ratio, so adding another PC expands the pool.
+        candidates = []
+        for worker in t.all("SELECT id,capacity,info,last_seen,revoked FROM workers WHERE revoked=0 AND last_seen>?", (ts - ttl,)):
+            try: wi = json.loads(worker.get("info") or "{}")
+            except Exception: wi = {}
+            wc = safe_worker_capacity(wi, worker.get("capacity", 0), self.cfg.max_accounts_per_worker)
+            load = t.one("SELECT COUNT(*) AS n FROM leases WHERE worker_id=? AND expires_at>?", (worker["id"], ts))["n"]
+            if wc > load and not wi.get("draining"):
+                candidates.append((load / max(wc, 1), load, worker["id"], wc))
+        candidates.sort(key=lambda x: (x[0], x[1], x[2]))
+
+        if not draining and candidates:
+            pending = t.all("""SELECT a.* FROM accounts a LEFT JOIN leases l ON l.account_id=a.id
+                              WHERE a.is_active=1 AND (l.account_id IS NULL OR l.expires_at<=?)
+                              ORDER BY a.created_at,a.id""", (ts,))
+            for acc in pending:
+                # Re-read candidates after each assignment because loads change.
+                fresh = []
+                for worker in t.all("SELECT id,capacity,info,last_seen,revoked FROM workers WHERE revoked=0 AND last_seen>?", (ts - ttl,)):
+                    try: wi = json.loads(worker.get("info") or "{}")
+                    except Exception: wi = {}
+                    wc = safe_worker_capacity(wi, worker.get("capacity", 0), self.cfg.max_accounts_per_worker)
+                    load = t.one("SELECT COUNT(*) AS n FROM leases WHERE worker_id=? AND expires_at>?", (worker["id"], ts))["n"]
+                    if wc > load and not wi.get("draining"):
+                        fresh.append((load / max(wc, 1), load, worker["id"], wc))
+                if not fresh:
+                    break
+                chosen = min(fresh, key=lambda x: (x[0], x[1], x[2]))
+                if chosen[2] != w["id"]:
+                    # This heartbeat belongs to another worker. Leave the account queued;
+                    # the chosen worker will claim it on its next heartbeat.
+                    continue
+                t.exec("DELETE FROM leases WHERE account_id=? AND expires_at<=?", (acc["id"], ts))
+                inserted = t.exec("INSERT INTO leases(account_id,worker_id,assigned_at,expires_at) VALUES(?,?,?,?) ON CONFLICT(account_id) DO NOTHING",
+                                  (acc["id"], w["id"], ts, ts + ttl))
+                if inserted:
+                    t.exec("DELETE FROM handover_reconciliations WHERE account_id=?", (acc["id"],))
+                    t.exec("INSERT INTO handover_reconciliations(account_id,worker_id,created_at) VALUES(?,?,?)",
+                           (acc["id"], w["id"], ts))
+                    self.audit(t, w["id"], "lease_assigned", acc["id"], {"placement": "resource_aware", "broker_reconciliation_required": True})
+
+        queued = t.one("""SELECT COUNT(*) AS n FROM accounts a LEFT JOIN leases l ON l.account_id=a.id
+                          WHERE a.is_active=1 AND (l.account_id IS NULL OR l.expires_at<=?)""", (ts,))["n"]
+        assignments, commands = [], []
+        for lease in t.all("SELECT * FROM leases WHERE worker_id=? AND expires_at>?", (w["id"], ts)):
+            acc = t.one("SELECT * FROM accounts WHERE id=?", (lease["account_id"],))
+            if not acc: continue
+            allowed, reason, code = self.entries_decision(t, acc)
+            pending_handover = t.one("SELECT worker_id FROM handover_reconciliations WHERE account_id=?", (acc["id"],))
+            if pending_handover and pending_handover["worker_id"] == w["id"]:
+                allowed, reason = False, "broker_reconciliation_required"
+            assignments.append({"account_id": acc["id"], "login": acc["login"], "server": acc["server"], "mode": acc["mode"],
+                                "symbol_hint": acc["symbol_hint"], "licence_key": code, "desired_state": acc["desired_state"],
+                                "entries_allowed": allowed, "entries_reason": reason, "lease_expires_at": lease["expires_at"],
+                                "worker_id": w["id"]})
+            # Re-deliver acknowledged commands if the worker crashed after ACK but
+            # before persisting/sending the result. START/STOP/RESET/CLOSE_ALL are
+            # idempotent at the account engine; the connector also deduplicates durable results.
+            for command in t.all("SELECT * FROM commands WHERE account_id=? AND expires_at>? AND (status='created' OR (status='delivered' AND delivered_at<?) OR (status='acknowledged' AND COALESCE(acked_at,delivered_at,created_at)<?)) ORDER BY created_at",
+                                  (acc["id"], ts, ts - 15, ts - 15)):
+                t.exec("UPDATE commands SET status='delivered', delivered_at=? WHERE id=?", (ts, command["id"]))
+                commands.append({"command_id": command["id"], "account_id": acc["id"], "type": command["type"], "expires_at": command["expires_at"]})
+        t.exec("UPDATE commands SET status='expired', finished_at=? WHERE status IN ('created','delivered','acknowledged') AND expires_at<=?", (ts, ts))
+        return {"server_time": ts, "lease_ttl_seconds": ttl, "assignments": assignments, "commands": commands,
+                "queued_accounts": queued, "config_hash": engine_config()["hash"],
+                "scheduler": {"worker_id": w["id"], "active_accounts": active, "effective_capacity": reported_cap,
+                              "draining": draining, "healthy_controllers": len(candidates)}}
+
+# =============================================================================
+# LOCAL TRADING INTELLIGENCE ENGINE (owned by BOT; connector supplies broker I/O)
+# =============================================================================
+log = logging.getLogger("gold_scalper_ai")
+
+class UnknownOutcome(Exception):
+    """Broker request may have reached the broker; reconcile before retrying."""
+    pass
+
+MAGIC = 9924102
+SIGNATURE = "BALANCED-SCALP-{n} [{key}]"
+HARD_MAX_POSITIONS = 18
+ADD_POSITION_MOVE_USD = 0.15
+COOLDOWN_SECONDS = 3
+TICK_WINDOW = 20
+SL_RANGE = (1.50, 3.00)
+TP_RANGE = (1.80, 3.50)
+SL_BASE, TP_BASE = 2.00, 2.20
+SYMBOL_ORDER = ["XAUUSDm", "XAUUSD", "XAUUSDc", "XAUUSDr", "GOLD"]
+POLL_DELAY = 0.05
+HEARTBEAT_SECONDS = float(os.environ.get("GS_HEARTBEAT_SECONDS", "5"))
+
+class NeedsOriginalSource(NotImplementedError):
+    """Raised only when a required original-strategy input is unavailable."""
+
+# Original burst tiers: (upper equity, base lot, max positions, basket target).
+# Confidence-dependent position limits are applied exactly as in the original calculator.
+_TIERS = [
+    (4, 0.01, 2, 0.35), (10, 0.01, 3, 0.50), (25, 0.02, 5, 1.00),
+    (50, 0.03, 7, 2.00), (100, 0.04, 9, 4.00), (250, 0.06, 12, 8.00),
+    (500, 0.10, 14, 15.00), (1000, 0.20, 16, 30.00),
+    (2000, 0.35, 18, 60.00), (5000, 0.60, 18, 120.00),
+    (10000, 1.00, 18, 250.00), (25000, 2.00, 18, 600.00),
+    (float("inf"), 4.00, 18, 1500.00),
+]
+
+def _capital(equity, balance=None):
+    e = float(equity)
+    b = float(balance if balance is not None else equity)
+    if not math.isfinite(e) or not math.isfinite(b) or e < 0 or b < 0:
+        raise ValueError("equity and balance must be finite non-negative numbers")
+    return max(e, b)
+
+def original_equity_tier(equity, confidence=6, balance=None):
+    """Mirror CRiskManager.MaxPositions + CMoneyManagement.BaseLot.
+
+    The original MQL5 source uses ACCOUNT_EQUITY only. Confidence and balance
+    do not alter the base-lot or maximum-position tier.
+    """
+    capital = float(equity)
+    if not math.isfinite(capital) or capital <= 0:
+        return 0.0, 0
+    for upper, lot, max_pos, _target in _TIERS:
+        if capital < upper:
+            return lot, min(max_pos, HARD_MAX_POSITIONS)
+    raise AssertionError("unreachable equity tier")
+
+def original_raw_score(ticks, minute_open):
+    # Original MicroMomentumTracker: tick prices are bid/ask midpoints.
+    if len(ticks) < 3:
+        return 0.0
+    prices = [((float(x["bid"]) + float(x["ask"])) / 2.0) if isinstance(x, dict) else float(x) for x in ticks]
+    latest = prices[-1]
+    short_delta = latest - prices[-3]
+    full_delta = latest - prices[0]
+    candle_delta = latest - float(minute_open)
+    score = 0
+    if short_delta > 0.05: score += 4
+    elif short_delta < -0.05: score -= 4
+    elif short_delta > 0: score += 2
+    elif short_delta < 0: score -= 2
+    if full_delta > 0.15: score += 3
+    elif full_delta < -0.15: score -= 3
+    elif full_delta > 0: score += 1
+    elif full_delta < 0: score -= 1
+    if candle_delta > 0.10: score += 3
+    elif candle_delta < -0.10: score -= 3
+    elif candle_delta > 0: score += 1
+    elif candle_delta < 0: score -= 1
+    return float(score)
+
+def original_confidence(score, ticks):
+    if len(ticks) < 3:
+        return 6
+    return abs(max(-10.0, min(10.0, float(score))))
+
+def original_dynamic_sl_tp(side, ctx):
+    side = str(side).upper()
+    if side not in ("BUY", "SELL"):
+        raise ValueError("side must be BUY or SELL")
+    tick = ctx["tick"]
+    entry = float(tick["ask"] if side == "BUY" else tick["bid"])
+    spread_pips = max(0.0, float(tick["ask"]) - float(tick["bid"])) / 0.01  # Match GoldScalperEA.mq5 goldPipSize
+    ticks = ctx.get("ticks", [])
+    movement = abs(((ticks[-1]["bid"] + ticks[-1]["ask"]) / 2.0) - ((ticks[-3]["bid"] + ticks[-3]["ask"]) / 2.0)) if len(ticks) >= 3 else 0.0
+    confidence = abs(float(ctx.get("confidence", 6)))
+    position_number = int(ctx.get("n", 0)) + 1
+    spread_usd = spread_pips * 0.10
+    movement_mult = 1.30 if movement > 0.50 else 1.15 if movement > 0.25 else 1.05 if movement > 0.10 else 1.00
+    confidence_mult = 1.15 if confidence >= 8 else 1.08 if confidence >= 6 else 0.90 if confidence <= 2 else 1.00
+    adjustment = (position_number - 1) * 0.08
+    sl = (SL_BASE + spread_usd * 0.50 + adjustment) * movement_mult
+    tp = (TP_BASE + spread_usd * 0.30 + adjustment) * movement_mult * confidence_mult
+    sl = max(1.50, min(3.00, sl))
+    tp = max(1.80, min(3.50, tp))
+    tp = max(tp, sl)
+    return round(sl, 2), round(tp, 2)
+
+def original_lot_for_entry(position_number, base_lot, ctx):
+    """Mirror CRiskManager.VolumeForPosition: base lot is equity-tier only.
+
+    MQL5 accepts position_number for API compatibility but does not increase
+    lot size for later positions. Broker normalization/margin fitting follows.
+    """
+    n = int(position_number)
+    if n < 1 or n != position_number:
+        raise ValueError("position_number must be a positive integer")
+    lot = float(base_lot)
+    if not math.isfinite(lot) or lot <= 0:
+        return 0.0
+    return lot
+
+def original_add_position_ok(side, price, last_entry_price, ctx):
+    # User-configured $0.15 favourable movement between additions.
+    if last_entry_price is None:
+        return False
+    side = str(side).upper()
+    px = float(price["ask"] if side == "BUY" else price["bid"]) if isinstance(price, dict) else float(price)
+    last = float(last_entry_price)
+    if side == "BUY":
+        return px >= last + ADD_POSITION_MOVE_USD
+    if side == "SELL":
+        return px <= last - ADD_POSITION_MOVE_USD
+    return False
+
+def momentum_signal(ticks, minute_open):
+    if len(ticks) < 3:
+        return "BUY", 6
+    raw = original_raw_score(ticks, minute_open)
+    score = max(-10.0, min(10.0, raw))
+    return ("BUY" if score >= 0 else "SELL"), original_confidence(score, ticks)
+
+def valid_entry_quote(tick):
+    """Match CExecutionManager.QuoteAvailable: valid positive bid/ask and timestamp."""
+    try:
+        bid, ask, ts = float(tick["bid"]), float(tick["ask"]), float(tick["ts"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+    return all(math.isfinite(x) for x in (bid, ask, ts)) and bid > 0 and ask > 0 and ask >= bid and ts > 0
+
+def entry_cost_ok(side, confidence, tick):
+    """Match CExecutionManager.EntryCostOK exactly: side + valid quote only; no spread ceiling."""
+    return str(side).upper() in ("BUY", "SELL") and valid_entry_quote(tick)
+
+def strategy_gaps():
+    gaps = []
+    probes = [lambda: original_equity_tier(1e9), lambda: original_raw_score([1, 2, 3], 1),
+              lambda: original_confidence(1, [1, 2, 3]), lambda: original_dynamic_sl_tp("BUY", {"tick":{"bid":1,"ask":1.1}}),
+              lambda: original_lot_for_entry(1, 0.01, {"equity":1,"balance":1}),
+              lambda: original_add_position_ok("BUY", 1, 1, {}),
+              lambda: valid_entry_quote({"bid":1,"ask":1.1,"ts":1}),
+              lambda: entry_cost_ok("BUY", 6, {"bid":1,"ask":1000,"ts":1})]
+    for probe in probes:
+        try:
+            probe()
+        except Exception as exc:
+            gaps.append(str(exc))
+    return gaps
+
+
+def floor_step(v, step, vmin):
+    n = math.floor(v / step + 1e-9)
+    return round(max(n * step, 0.0), 8) if n * step >= vmin - 1e-12 else 0.0
+
+def round_tick(p, tick, digits):
+    return round(round(p / tick) * tick, digits)
+
+def normalize_price_down(p, tick, digits):
+    if not math.isfinite(float(p)) or not math.isfinite(float(tick)) or tick <= 0 or p <= 0:
+        return 0.0
+    return round(math.floor(float(p) / float(tick) + 1e-9) * float(tick), int(digits))
+
+def normalize_price_up(p, tick, digits):
+    if not math.isfinite(float(p)) or not math.isfinite(float(tick)) or tick <= 0 or p <= 0:
+        return 0.0
+    return round(math.ceil(float(p) / float(tick) - 1e-9) * float(tick), int(digits))
+
+
+class MarketReader:
+    def __init__(self, broker, symbol):
+        self.broker, self.symbol = broker, symbol
+        self.mids = collections.deque(maxlen=240)
+        self._trend, self._trend_ts = {}, {}
+    def add(self, tick):
+        self.mids.append((tick["bid"] + tick["ask"]) / 2.0)
+    @staticmethod
+    def _er(xs):
+        if len(xs) < 5:
+            return 0.0
+        path = sum(abs(xs[i + 1] - xs[i]) for i in range(len(xs) - 1))
+        return (xs[-1] - xs[0]) / path if path > 0 else 0.0
+    def _ema(self, xs, n):
+        k, e = 2.0 / (n + 1), xs[0]
+        for x in xs[1:]:
+            e = x * k + e * (1 - k)
+        return e
+    def trend(self, tf):
+        now = time.monotonic()
+        if now - self._trend_ts.get(tf, -999) < 20:
+            return self._trend.get(tf, 0)
+        try:
+            c = self.broker.closes(self.symbol, tf, 40)
+            v = 0 if len(c) < 25 else (1 if self._ema(c, 8) > self._ema(c, 21) else -1)
+        except Exception:
+            v = 0
+        self._trend[tf], self._trend_ts[tf] = v, now
+        return v
+    def assess(self, side):
+        xs = list(self.mids)
+        sgn = 1 if side == "BUY" else -1
+        if len(xs) < 60:
+            return dict(pressure=0.0, phase="unknown", m5=0, m15=0, quality=0.3)
+        recent, prior = xs[-20:], xs[-40:-20]
+        er_all, er_r, er_p = self._er(xs[-40:]), self._er(recent), self._er(prior)
+        rng40 = max(xs[-40:]) - min(xs[-40:])
+        rng_all = max(xs) - min(xs)
+        ratio = rng40 / rng_all if rng_all > 0 else 1.0
+        a = abs(er_all)
+        if ratio < 0.3 and a < 0.25:
+            phase = "compression"
+        elif abs(er_p) < 0.2 and abs(er_r) > 0.45:
+            phase = "emergence"
+        elif abs(er_r) > abs(er_p) + 0.1 and abs(er_r) > 0.45 and er_r * er_p > 0:
+            phase = "acceleration"
+        elif a > 0.5 and abs(er_r) < abs(er_p) * 0.6:
+            phase = "maturity" if er_r * er_p > 0 else "exhaustion"
+        elif a > 0.45:
+            phase = "trending"
+        elif a < 0.15 and ratio > 0.7:
+            phase = "unstable"
+        else:
+            phase = "trending" if a > 0.3 else "compression"
+        return dict(pressure=max(-1.0, min(1.0, sgn * er_all)), phase=phase, m5=sgn * self.trend("M5"),
+                    m15=sgn * self.trend("M15"), quality=1.0)
+
+# =============================================================================
+# SECTION 5 - the engine (entries per original strategy, broker-verified everything)
+# =============================================================================
+SUP_DEFAULTS = {"enabled": True, "eval_interval_s": 1.0, "stale_tick_s": 5.0, "trail_start_r": 1.0,
+                "trail_lock_fraction": 0.5, "noise_floor_usd": 0.20, "partial_enabled": True, "partial_at_r": 1.5,
+                "partial_fraction": 0.5, "tp_extend_enabled": True, "tp_extend_max": 2, "tp_extend_r": 1.0,
+                "invalidate_min_age_s": 10, "invalidate_confirmations": 5, "invalidate_health_below": 40,
+                "thresholds_validated": False}
+
+def broker_allows_direction(spec, side):
+    """Mirror CSymbolSpecification direction permissions; unknown modes fail closed."""
+    mode = spec.get("trade_mode") if isinstance(spec, dict) else None
+    if isinstance(mode, str):
+        token = mode.strip().upper().replace("SYMBOL_TRADE_MODE_", "").replace("_", "")
+        mode = {"DISABLED": 0, "LONGONLY": 1, "SHORTONLY": 2, "CLOSEONLY": 3, "FULL": 4}.get(token)
+    try:
+        mode = int(mode)
+    except (TypeError, ValueError):
+        return False
+    # MetaTrader5 SYMBOL_TRADE_MODE: DISABLED=0, LONGONLY=1,
+    # SHORTONLY=2, CLOSEONLY=3, FULL=4.
+    if mode == 4:
+        return side in ("BUY", "SELL")
+    if mode == 1:
+        return side == "BUY"
+    if mode == 2:
+        return side == "SELL"
+    return False
+
+
+def fit_volume_to_margin(*args):
+    """Port CRiskManager.FitVolumeToMargin, supporting broker and pure-test adapters.
+
+    Runtime form: (broker, symbol, side, requested, price, free_margin, spec).
+    Test form: (side, requested, price, free_margin, spec, margin_calculator).
+    Both descend valid broker steps and never increase the requested volume.
+    """
+    if len(args) == 7:
+        broker, symbol, side, requested, price, free_margin, spec = args
+        calc_method = getattr(broker, "margin_required", None)
+        calc = (lambda vol: calc_method(symbol, side, vol, price)) if callable(calc_method) else None
+    elif len(args) == 6:
+        side, requested, price, free_margin, spec, margin_calculator = args
+        calc = (lambda vol: margin_calculator(side, vol, price)) if callable(margin_calculator) else None
+    else:
+        return 0.0
+    try:
+        requested, price, free_margin = float(requested), float(price), float(free_margin)
+        step, minimum = float(spec["volume_step"]), float(spec["volume_min"])
+        maximum = float(spec["volume_max"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return 0.0
+    if (side not in ("BUY", "SELL") or calc is None or not all(math.isfinite(x) for x in
+            (requested, price, free_margin, step, minimum, maximum)) or
+            requested <= 0 or price <= 0 or free_margin <= 0 or step <= 0 or
+            minimum <= 0 or maximum < minimum):
+        return 0.0
+    candidate = min(floor_step(requested, step, minimum), maximum)
+    units = int(math.floor(candidate / step + 1e-8))
+    min_units = int(math.ceil(minimum / step - 1e-8))
+    if units < min_units:
+        return 0.0
+    step_digits = max(0, min(8, len(str(step).split(".")[-1])))
+    for count in range(units, min_units - 1, -1):
+        volume = round(count * step, step_digits)
+        if volume <= 0 or volume > candidate + 1e-8:
+            continue
+        try:
+            required = float(calc(volume))
+        except (TypeError, ValueError, OverflowError, Exception):
+            continue
+        if math.isfinite(required) and required >= 0 and required <= free_margin:
+            return volume
+    return 0.0
+
+
+class AccountEngine:
+    def __init__(self, broker, store, account_id, mode, licence_key, supervisor_cfg=None, symbol_hint=None):
+        self.b, self.store, self.account_id, self.mode, self.licence_key = broker, store, account_id, mode, licence_key
+        self.sup = dict(SUP_DEFAULTS, **(supervisor_cfg or {}))
+        self.symbol_hint = symbol_hint
+        self.symbol = self.spec = None
+        self.ticks = collections.deque(maxlen=TICK_WINDOW)
+        self.market = None
+        self.pos = store.all_pos()                       # key -> management state (durable)
+        self.cur = {}                                    # key -> live broker position
+        self.acct, self._acct_ts = {}, 0.0
+        self.entries_allowed, self.server_reason = False, "not_synced"
+        self.lease_deadline = 0.0
+        self.local_stop, self.closing_all = False, False
+        self.last_entry_ts = float(store.kv_get("last_confirmed_entry_ts", 0.0) or 0.0)
+        self.last_entry_price = None
+        self.last_entry_bar = int(store.kv_get("last_entry_bar", 0) or 0)
+        self.restart_entry_block = bool(self.last_entry_bar)
+        self.hold_until = 0.0
+        self.tick, self.tick_changed_mono, self._last_tick_ts = None, 0.0, None
+        # Match CSignalEngine.mqh: candle open is the first observed midpoint of each UTC minute.
+        self._entry_minute_utc, self.entry_candle_open = None, None
+        self.entry_block = "starting"
+        self.gaps_logged = False
+        self.broker_reconciled = False
+        self.lock = threading.RLock()
+
+    # ---- setup / recovery
+    def start(self):
+        syms = set(self.b.symbols())
+        cands = ([self.symbol_hint] if self.symbol_hint else []) + SYMBOL_ORDER
+        for c in cands:
+            if c in syms:
+                self.symbol = c
+                break
+        if not self.symbol:
+            # tolerate broker suffixes e.g. XAUUSD.a / GOLD.r / XAUUSDm#
+            for s in sorted(syms, key=len):
+                if re.match(r"^(XAUUSD|GOLD)[A-Za-z0-9._#-]{0,4}$", s, re.I):
+                    self.symbol = s
+                    break
+        if not self.symbol:
+            raise RuntimeError("no gold symbol found on this broker")
+        if self.b.select(self.symbol) is False:
+            raise RuntimeError("broker could not select the resolved gold symbol")
+        self.spec = self.b.spec(self.symbol)
+        self.market = MarketReader(self.b, self.symbol)
+        self.acct = self.b.account()
+        self.sync_positions(initial=True)
+        # A completed broker snapshot is required before a replacement controller may enter.
+        self.broker_reconciled = True
+        log.info("engine ready symbol=%s mode=%s positions=%d", self.symbol, self.acct["mode"], len(self.pos))
+
+    def emit(self, kind, data):
+        data = dict(data, symbol=self.symbol)
+        return self.store.event(self.account_id, kind, data)
+
+    def _persist_position(self, st):
+        """Persist durable management fields only; monotonic-clock fields are process-local."""
+        durable = {k: v for k, v in st.items() if not k.startswith("_")}
+        self.store.put_pos(st["key"], durable)
+
+    def adopt(self, p, recovered, signal=None, risk_dist=None):
+        key = "%s:%s" % (p["identifier"], p["time"])        # position identifier + open time prevents ticket-reuse collisions
+        existing = self.pos.get(key)
+        if existing is not None:
+            # Broker is authoritative for live fields; preserve all accumulated intelligence.
+            existing.update(ticket=p["ticket"], identifier=p["identifier"], side=p["side"],
+                            entry=p["price_open"], volume=p["volume"])
+            existing.setdefault("partial_done", [])
+            existing.setdefault("partial_pending", None)
+            existing.setdefault("tp_ext", 0)
+            existing.setdefault("inv", 0)
+            existing.setdefault("mfe", 0.0)
+            existing.setdefault("mae", 0.0)
+            existing.setdefault("exit_pending", None)
+            existing.setdefault("risk_dist", None)
+            existing.setdefault("orig_sl", p["sl"] or None)
+            existing.setdefault("orig_tp", p["tp"] or None)
+            existing.setdefault("orig_volume", p["volume"])
+            existing.setdefault("opened_ts", float(p["time"]))
+            existing.setdefault("recovered", recovered)
+            existing.setdefault("signal", None)
+            existing.setdefault("R", 0.0)
+            existing.setdefault("health", None)
+            existing.setdefault("phase", "unknown")
+            self._persist_position(existing)
+            return existing
+        # Recovered trades deliberately do not invent signal, original volume history,
+        # MFE/MAE, or a historical risk distance that the broker cannot supply.
+        risk = risk_dist if risk_dist else (abs(p["price_open"] - p["sl"]) if p["sl"] else None)
+        st = dict(key=key, ticket=p["ticket"], identifier=p["identifier"], side=p["side"], entry=p["price_open"],
+                  orig_sl=p["sl"] or None, orig_tp=p["tp"] or None, orig_volume=p["volume"], volume=p["volume"],
+                  risk_dist=risk, mfe=0.0, mae=0.0, partial_done=[], partial_pending=None, tp_ext=0, inv=0,
+                  exit_pending=None, recovered=recovered, opened_ts=float(p["time"]), signal=signal,
+                  R=0.0, health=None, phase="unknown")
+        self.pos[key] = st
+        self._persist_position(st)
+        self.emit("position_recovered" if recovered else "position_opened",
+                  dict(ticket=p["ticket"], side=p["side"], volume=p["volume"], price=p["price_open"], sl=p["sl"], tp=p["tp"],
+                       risk_dist=risk, signal=signal, context="RECOVERED_from_broker_not_original" if recovered else "captured_at_entry"))
+        return st
+
+    def sync_positions(self, initial=False):
+        live = {"%s:%s" % (p["identifier"], p["time"]): p for p in self.b.positions(self.symbol)}
+        for key, p in live.items():
+            # adopt() creates missing records and merges broker fields into existing
+            # records without resetting durable intelligence.
+            self.adopt(p, recovered=True)
+        for key in list(self.pos):
+            if key not in live:
+                st = self.pos.pop(key)
+                self.store.del_pos(key)
+                d = None
+                try:
+                    d = self.b.close_deal(st["identifier"])
+                except Exception:
+                    pass
+                risk = st.get("risk_dist")
+                r_res = None
+                if d and risk:
+                    sgn = 1 if st["side"] == "BUY" else -1
+                    r_res = round(sgn * (d["price"] - st["entry"]) / risk, 3)
+                self.emit("position_closed", dict(ticket=st["ticket"], close=d, r_result=r_res, mfe=st["mfe"], mae=st["mae"],
+                                                  partials=st["partial_done"], recovered=st["recovered"]))
+        self.cur = live
+        for key, p in live.items():
+            self.pos[key]["volume"] = p["volume"]
+        if live:
+            newest = max(live.values(), key=lambda p: (float(p.get("time", 0)), int(p.get("ticket", 0))))
+            self.last_entry_price = float(newest["price_open"])
+            broker_entry_bar = int(float(newest.get("time", 0.0) or 0.0) // 60)
+            if broker_entry_bar > self.last_entry_bar:
+                self.last_entry_bar = broker_entry_bar
+                self.store.kv_set("last_entry_bar", self.last_entry_bar)
+            broker_open_ts = float(newest.get("time", 0.0) or 0.0)
+            if broker_open_ts > self.last_entry_ts:
+                # Broker open time is authoritative when a late/unknown fill is
+                # discovered after restart; never move the persisted cooldown back.
+                self.last_entry_ts = broker_open_ts
+                self.store.kv_set("last_confirmed_entry_ts", self.last_entry_ts)
+
+    # ---- gating
+    def refresh_account(self):
+        if time.monotonic() - self._acct_ts > 1.0:
+            self.acct, self._acct_ts = self.b.account(), time.monotonic()
+
+    def entry_block_reason(self):
+        if self.local_stop: return "stopped_locally"
+        if self.closing_all: return "close_all_in_progress"
+        if not self.entries_allowed: return "server:" + str(self.server_reason)
+        if time.monotonic() > self.lease_deadline: return "lease_expired"
+        if time.monotonic() - self.tick_changed_mono > 5: return "stale_ticks"
+        if time.monotonic() < self.hold_until: return "reconciling"
+        if not self.acct.get("connected") or not self.acct.get("trade_allowed"): return "terminal_trading_disabled"
+        if self.acct.get("mode") != self.mode: return "account_mode_mismatch(%s!=%s)" % (self.acct.get("mode"), self.mode)
+        if not self.licence_key: return "no_licence_key"
+        return None
+
+    # ---- main step
+    def step(self):
+        with self.lock:
+            t = self.b.tick(self.symbol)
+            tick_key = (float(t["ts"]), float(t["bid"]), float(t["ask"]))
+            if tick_key != self._last_tick_ts:
+                self._last_tick_ts, self.tick_changed_mono = tick_key, time.monotonic()
+                self.ticks.append(t)
+                self.market.add(t)
+                utc_minute_fn = getattr(self.b, "utc_minute", None)
+                minute_utc = int(utc_minute_fn()) if callable(utc_minute_fn) else int(time.time() // 60)
+                if self._entry_minute_utc != minute_utc or self.entry_candle_open is None:
+                    self._entry_minute_utc = minute_utc
+                    self.entry_candle_open = (float(t["bid"]) + float(t["ask"])) / 2.0
+            self.tick = t
+            self.refresh_account()
+            self.sync_positions()
+            # A controller may be reassigned after its lease expires. Stop all broker-side
+            # management actions before that expiry (AccountRunner applies a 5s safety margin)
+            # so the replacement controller cannot race an old supervisor. Broker-side SL/TP
+            # remains active while this worker is fenced out.
+            if time.monotonic() <= self.lease_deadline:
+                sup = Supervisor(self)
+                for key, st in list(self.pos.items()):
+                    if key in self.cur:
+                        try:
+                            sup.manage(st, self.cur[key], t)
+                        except UnknownOutcome as e:
+                            log.warning("supervisor action outcome unknown: %s", e)
+                        except Exception:
+                            log.exception("supervisor error")
+            self.entry_block = self.entry_block_reason() or "none"
+            if self.entry_block == "none":
+                try:
+                    self.try_entry(t)
+                except NeedsOriginalSource as e:
+                    self.entry_block = "strategy_unverified: %s" % e
+                    if not self.gaps_logged:
+                        log.warning("ENTRIES BLOCKED - original strategy slot missing: %s", e)
+                        self.gaps_logged = True
+
+    def try_entry(self, t):
+        if time.time() - self.last_entry_ts < COOLDOWN_SECONDS:
+            return
+        current_bar = int(float(t["ts"]) // 60)
+        if self.restart_entry_block:
+            if current_bar == self.last_entry_bar:
+                return
+            self.restart_entry_block = False
+        if STRATEGY_CONSTANTS.get("one_entry_per_m1_bar", False) and current_bar > 0 and self.last_entry_bar == current_bar:
+            return
+        equity = float(self.acct["equity"])
+        balance = float(self.acct.get("balance", equity))
+        n = len(self.pos)
+        # Do not use broker-server M1 candle opens: the original EA anchors to UTC minute
+        # and captures the first observed bid/ask midpoint of that minute.
+        minute_open = self.entry_candle_open
+        if minute_open is None:
+            return
+        side, conf = momentum_signal(list(self.ticks), minute_open)
+        if not broker_allows_direction(self.spec, side):
+            self.emit("entry_skipped", dict(reason="broker_trade_mode_disallows_direction", side=side,
+                                             trade_mode=self.spec.get("trade_mode")))
+            return
+        # Exact original CExecutionManager.EntryCostOK contract: validate the quote,
+        # but deliberately do not add a spread ceiling or confidence-based entry gate.
+        if not entry_cost_ok(side, conf, t):
+            self.emit("entry_skipped", dict(reason="invalid_entry_quote", side=side))
+            return
+        lot, max_pos = original_equity_tier(equity, conf, balance)
+        override = int(STRATEGY_CONSTANTS.get("max_positions_override", 0) or 0)
+        if override > 0:
+            max_pos = min(max_pos, override)
+        if n >= min(max_pos, HARD_MAX_POSITIONS):
+            return
+        ctx = dict(equity=equity, balance=balance, n=n, tick=t, ticks=list(self.ticks), side=side,
+                   confidence=conf, spec=self.spec)
+        if n and not original_add_position_ok(side, t, self.last_entry_price, ctx):
+            return
+        vol = original_lot_for_entry(n + 1, lot, ctx)
+        sl_d, tp_d = original_dynamic_sl_tp(side, ctx)
+        sl_d, tp_d = min(max(sl_d, SL_RANGE[0]), SL_RANGE[1]), min(max(tp_d, TP_RANGE[0]), TP_RANGE[1])
+        s = self.spec
+        vol = min(floor_step(vol, s["volume_step"], s["volume_min"]), s["volume_max"])
+        if vol <= 0:
+            self.emit("entry_skipped", dict(reason="volume_below_broker_minimum"))
+            return
+        ref = t["ask"] if side == "BUY" else t["bid"]
+        vol = fit_volume_to_margin(self.b, self.symbol, side, vol, ref,
+                                   float(self.acct.get("margin_free", 0.0)), s)
+        if vol <= 0:
+            self.emit("entry_skipped", dict(reason="insufficient_free_margin_or_margin_calc_unavailable"))
+            return
+        # Match CRiskManager.BuildStops: honour both broker stop and freeze
+        # levels, plus its two-point safety margin. Directional rounding must
+        # never round a protective stop/target toward the entry price.
+        point = float(s["point"])
+        min_distance = (max(int(s["stops_level"]), int(s["freeze_level"])) + 2.0) * point
+        sl_d = max(float(sl_d), min_distance)
+        tp_d = max(float(tp_d), min_distance)
+        if side == "BUY":
+            sl = normalize_price_down(ref - sl_d, s["tick_size"], s["digits"])
+            tp = normalize_price_up(ref + tp_d, s["tick_size"], s["digits"])
+        else:
+            sl = normalize_price_up(ref + sl_d, s["tick_size"], s["digits"])
+            tp = normalize_price_down(ref - tp_d, s["tick_size"], s["digits"])
+        if not sl or not tp or (side == "BUY" and not (sl < ref < tp)) or (side == "SELL" and not (tp < ref < sl)):
+            self.emit("entry_skipped", dict(reason="invalid_broker_normalized_stops"))
+            return
+        comment = SIGNATURE.format(n=n + 1, key=self.licence_key)
+        before = set(self.cur)
+        iid = self.store.add_intent(dict(side=side, volume=vol, sl=sl, tp=tp, comment=comment))
+        try:
+            res = self.b.open(self.symbol, side, vol, sl, tp, comment, s)
+        except UnknownOutcome as e:
+            log.warning("entry outcome unknown (%s) - reconciling, NOT resending", e)
+            self.store.set_intent(iid, "unknown")
+            self.hold_until = time.monotonic() + 10
+            time.sleep(1.0)
+            self._adopt_new(before, side, ctx, sl_d, iid, "reconciled_after_unknown_outcome")
+            return
+        if not res["ok"]:
+            self.store.set_intent(iid, "rejected")
+            self.emit("order_rejected", dict(side=side, volume=vol, retcode=res.get("retcode"), comment=res.get("comment")))
+            return
+        for _ in range(5):
+            if self._adopt_new(before, side, ctx, sl_d, iid, "broker_confirmed"):
+                break
+            time.sleep(0.2)
+        else:
+            self.hold_until = time.monotonic() + 10
+            self.store.set_intent(iid, "unconfirmed")
+            self.emit("entry_unconfirmed", dict(side=side, volume=vol, retcode=res.get("retcode")))
+
+    def _adopt_new(self, before, side, ctx, sl_d, iid, how):
+        self.sync_positions_quiet()
+        new = [k for k in self.cur if k not in before and k not in self.pos and self.cur[k]["side"] == side]
+        if not new:
+            return False
+        p = self.cur[new[0]]
+        self.adopt(p, recovered=False, signal=dict(side=ctx["side"], confidence=ctx["confidence"], equity=ctx["equity"], how=how), risk_dist=sl_d)
+        self.last_entry_price = p["price_open"]
+        self.last_entry_ts = time.time()
+        self.last_entry_bar = int(float(ctx["tick"]["ts"]) // 60)
+        self.restart_entry_block = False
+        self.store.kv_set("last_confirmed_entry_ts", self.last_entry_ts)
+        self.store.kv_set("last_entry_bar", self.last_entry_bar)
+        self.store.set_intent(iid, "confirmed")
+        return True
+
+    def sync_positions_quiet(self):
+        self.cur = {"%s:%s" % (p["identifier"], p["time"]): p for p in self.b.positions(self.symbol)}
+
+    # ---- verified broker actions (used by supervisor and commands)
+    def _find(self, ticket):
+        for p in self.b.positions(self.symbol):
+            if p["ticket"] == ticket:
+                return p
+        return None
+
+    def modify_verified(self, st, pos, sl, tp, kind, extra):
+        """Modify only in a protective direction, then re-read broker state before success."""
+        spec = self.spec
+        current = self._find(pos["ticket"])
+        if not current:
+            self.emit("management_unconfirmed", dict(kind=kind, ticket=pos["ticket"], reason="position_not_found_before_modify"))
+            return False
+        tick_size = float(spec["tick_size"])
+        sl = round_tick(sl, tick_size, spec["digits"]) if sl else 0.0
+        tp = round_tick(tp, tick_size, spec["digits"]) if tp else 0.0
+        old_sl, old_tp = float(current.get("sl") or 0), float(current.get("tp") or 0)
+        side = current["side"]
+        tol = tick_size * 0.5
+        # A management request may never delete an existing protective level.
+        if old_sl > 0 and sl <= 0:
+            self.emit("management_rejected", dict(kind=kind, ticket=pos["ticket"], reason="refuse_to_remove_stop"))
+            return False
+        if old_tp > 0 and tp <= 0:
+            self.emit("management_rejected", dict(kind=kind, ticket=pos["ticket"], reason="refuse_to_remove_target"))
+            return False
+        # A stop may only move toward profit. A target may only extend away from entry.
+        if old_sl > 0 and ((side == "BUY" and sl < old_sl - tol) or (side == "SELL" and sl > old_sl + tol)):
+            self.emit("management_rejected", dict(kind=kind, ticket=pos["ticket"], reason="stop_would_be_loosened"))
+            return False
+        if old_tp > 0 and ((side == "BUY" and tp < old_tp - tol) or (side == "SELL" and tp > old_tp + tol)):
+            self.emit("management_rejected", dict(kind=kind, ticket=pos["ticket"], reason="target_would_be_shortened"))
+            return False
+        # If a tick is available, enforce the broker stop/freeze distance before sending.
+        live_tick = self.tick
+        if live_tick:
+            point = float(spec.get("point", tick_size))
+            min_dist = max(float(spec.get("stops_level", 0)), float(spec.get("freeze_level", 0))) * point
+            ref_price = float(live_tick["bid"] if side == "BUY" else live_tick["ask"])
+            if sl > 0 and abs(ref_price - sl) + tol < min_dist:
+                self.emit("management_rejected", dict(kind=kind, ticket=pos["ticket"], reason="stop_inside_broker_distance"))
+                return False
+            if tp > 0 and abs(ref_price - tp) + tol < min_dist:
+                self.emit("management_rejected", dict(kind=kind, ticket=pos["ticket"], reason="target_inside_broker_distance"))
+                return False
+        res = self.b.modify(self.symbol, pos["ticket"], sl, tp)
+        if not isinstance(res, dict) or not res.get("ok"):
+            self.emit("management_rejected", dict(kind=kind, ticket=pos["ticket"],
+                       retcode=(res or {}).get("retcode") if isinstance(res, dict) else None,
+                       comment=(res or {}).get("comment") if isinstance(res, dict) else "invalid_broker_response"))
+            return False
+        now_p = self._find(pos["ticket"])
+        if not now_p or abs(float(now_p.get("sl") or 0) - sl) > tick_size * 1.5 or abs(float(now_p.get("tp") or 0) - tp) > tick_size * 1.5:
+            self.emit("management_unconfirmed", dict(kind=kind, ticket=pos["ticket"]))
+            return False
+        self.emit(kind, dict(ticket=pos["ticket"], sl=now_p["sl"], tp=now_p["tp"], **extra))
+        return True
+
+    def close_verified(self, st, pos, volume, reason):
+        """Validate broker volume constraints and verify the exact post-close remainder."""
+        spec = self.spec
+        current = self._find(pos["ticket"])
+        if not current:
+            return False
+        step, vmin = float(spec["volume_step"]), float(spec["volume_min"])
+        current_volume, volume = float(current["volume"]), float(volume)
+        if step <= 0 or volume <= 0 or volume > current_volume + 1e-9:
+            self.emit("management_rejected", dict(kind="close", ticket=pos["ticket"], reason="invalid_close_volume"))
+            return False
+        units = volume / step
+        if abs(units - round(units)) > 1e-6:
+            self.emit("management_rejected", dict(kind="close", ticket=pos["ticket"], reason="close_volume_not_step_aligned"))
+            return False
+        remainder = round(current_volume - volume, 8)
+        if remainder > 1e-9 and remainder < vmin - 1e-9:
+            self.emit("management_rejected", dict(kind="close", ticket=pos["ticket"], reason="remainder_below_minimum"))
+            return False
+        try:
+            res = self.b.close(self.symbol, current, volume, "GS %s" % reason, spec)
+        except UnknownOutcome:
+            raise
+        if not isinstance(res, dict) or not res.get("ok"):
+            self.emit("management_rejected", dict(kind="close", ticket=pos["ticket"],
+                       retcode=(res or {}).get("retcode") if isinstance(res, dict) else None,
+                       comment=(res or {}).get("comment") if isinstance(res, dict) else "invalid_broker_response"))
+            return False
+        now_p = self._find(pos["ticket"])
+        tol = max(1e-6, step * 0.51)
+        ok = (now_p is None and remainder <= 1e-9) or (now_p is not None and abs(float(now_p["volume"]) - remainder) <= tol)
+        if not ok:
+            self.emit("management_unconfirmed", dict(kind="close", ticket=pos["ticket"], expected_remaining=remainder,
+                                                        actual_remaining=(now_p or {}).get("volume")))
+        return ok
+
+    # ---- commands
+    def handle_command(self, ctype):
+        with self.lock:
+            if ctype == "START":
+                self.local_stop = False
+                self.closing_all = False
+                self.gaps_logged = False
+                reason = self.entry_block_reason()
+                if reason is None:
+                    gaps = strategy_gaps()
+                    reason = ("strategy_unverified: " + "; ".join(gaps)) if gaps else None
+                return ("confirmed", {"entries_enabled": True}) if reason is None else ("rejected", {"blocked_by": reason})
+            if ctype == "STOP":
+                self.local_stop = True
+                return "confirmed", {"entries_enabled": False, "open_positions_still_managed": len(self.pos)}
+            if ctype == "RESET":
+                self.local_stop, self.closing_all = True, False
+                self.hold_until = 0.0
+                self.sync_positions(initial=False)
+                return "confirmed", {"entries_enabled": False, "positions_reconciled": len(self.pos), "next_step": "START"}
+            if ctype in ("CLOSE_ALL", "EMERGENCY_STOP"):
+                self.local_stop, self.closing_all = True, True
+                try:
+                    before = len(self.b.positions(self.symbol))
+                    ambiguous = False
+                    for _ in range(3):
+                        for p in self.b.positions(self.symbol):
+                            try:
+                                self.close_verified(None, p, p["volume"], ctype)
+                            except UnknownOutcome:
+                                # Do not submit another close while the previous result is
+                                # unknown: a delayed broker snapshot could otherwise cause
+                                # a duplicate close request for the same position volume.
+                                ambiguous = True
+                                break
+                        if ambiguous:
+                            break
+                        left = self.b.positions(self.symbol)
+                        if not left:
+                            break
+                        time.sleep(0.3)
+                    left = self.b.positions(self.symbol)
+                    detail = dict(requested=before, remaining=[p["ticket"] for p in left],
+                                  entries_paused_until_START=True, command=ctype,
+                                  execution_ambiguous=ambiguous,
+                                  next_action="reconcile broker positions before another close" if ambiguous else None)
+                    return ("failed" if ambiguous or left else "confirmed"), detail
+                finally:
+                    self.closing_all = False
+            return "rejected", {"error": "unknown command"}
+
+    def snapshot(self):
+        with self.lock:
+            a = self.acct or {}
+            connected = bool(a.get("connected"))
+            entries_enabled = bool(connected and not self.local_stop and self.entry_block in (None, "", "none"))
+            return dict(account_id=self.account_id, mt5_connected=connected, connected_to_broker=connected,
+                        entries_enabled=entries_enabled, open_positions_count=len(self.pos), mode=a.get("mode"), login=a.get("login"),
+                        server=a.get("server"), balance=a.get("balance"), equity=a.get("equity"), margin_free=a.get("margin_free"),
+                        margin_level=a.get("margin_level"), profit=a.get("profit"), currency=a.get("currency"), symbol=self.symbol,
+                        last_tick_ts=self._last_tick_ts, engine_state="STOPPED" if self.local_stop else "RUNNING",
+                        entry_block=self.entry_block, broker_reconciled=bool(self.broker_reconciled),
+                        strategy_gaps=strategy_gaps(), connector_version=VERSION,
+                        positions=[dict(ticket=st["ticket"], symbol=self.symbol, side=st["side"], volume=st["volume"], entry=st["entry"],
+                                        sl=(self.cur.get(k) or {}).get("sl"), tp=(self.cur.get(k) or {}).get("tp"),
+                                        profit=(self.cur.get(k) or {}).get("profit"), price=(self.cur.get(k) or {}).get("price_current"),
+                                        risk_dist=st["risk_dist"], r=st.get("R"), mfe=st["mfe"], mae=st["mae"], health=st.get("health"),
+                                        phase=st.get("phase"), recovered=st["recovered"], opened_ts=st["opened_ts"],
+                                        partials=st["partial_done"], tp_extensions=st["tp_ext"]) for k, st in self.pos.items()])
+
+# =============================================================================
+# SECTION 6 - post-entry supervisor (manages broker-confirmed positions only)
+# =============================================================================
+class Supervisor:
+    def __init__(self, eng):
+        self.e = eng
+
+    def _health(self, st, R, fav, mk):
+        h = 50 + 25 * mk["pressure"] + 10 * max(-1, min(2, R))
+        if st["mfe"] >= (st["risk_dist"] or 1e9):
+            h -= 30 * max(0.0, (st["mfe"] - fav) / st["mfe"])
+        h += {"trending": 10, "acceleration": 10, "emergence": 5, "exhaustion": -15, "unstable": -10}.get(mk["phase"], 0)
+        h += 5 * mk["m5"] + 5 * mk["m15"]
+        h -= 20 * (1 - mk["quality"])
+        return max(0.0, min(100.0, h))
+
+    def manage(self, st, pos, tick):
+        e, cfg = self.e, self.e.sup
+        if not cfg["enabled"]:
+            return
+        mono = time.monotonic()
+        if mono - st.get("_last", 0) < cfg["eval_interval_s"]:
+            return
+        st["_last"] = mono
+        if mono - e.tick_changed_mono > cfg["stale_tick_s"]:
+            return                                              # stale data: do nothing rather than guess
+        self._resolve_partial(st, pos)
+        side, entry, risk = st["side"], st["entry"], st["risk_dist"]
+        px = tick["bid"] if side == "BUY" else tick["ask"]
+        fav = (px - entry) if side == "BUY" else (entry - px)
+        st["mfe"], st["mae"] = max(st["mfe"], fav), min(st["mae"], fav)
+        # An unresolved full-close request is never resent automatically. Broker
+        # reconciliation on the next sync decides whether the position still exists.
+        if st.get("exit_pending"):
+            e._persist_position(st)
+            return
+        if not risk or risk <= 0:
+            e._persist_position(st)
+            return                                              # no original risk known -> no R management
+        R = fav / risk
+        mk = e.market.assess(side)
+        st["R"], st["phase"] = round(R, 3), mk["phase"]
+        st["health"] = round(self._health(st, R, fav, mk), 1)
+        e._persist_position(st)
+        # live accounts stay advisory until thresholds are validated on demo (see supervisor.thresholds_validated)
+        if e.mode == "live" and not cfg["thresholds_validated"]:
+            return
+        spec = e.spec
+        # 1) thesis invalidation: needs sustained, multi-evidence failure
+        age = time.time() - st["opened_ts"]
+        against = mk["pressure"] <= -0.5 and ((mk["m5"] < 0 and mk["m15"] < 0) or mk["phase"] in ("exhaustion", "unstable"))
+        if st["health"] < cfg["invalidate_health_below"] and against and age >= cfg["invalidate_min_age_s"]:
+            st["inv"] = int(st.get("inv", 0)) + 1
+        else:
+            st["inv"] = 0
+        e._persist_position(st)  # confirmation streak survives restart
+        if st["inv"] >= cfg["invalidate_confirmations"] and not st["partial_pending"]:
+            st["exit_pending"] = {"reason": "THESIS", "requested_at": time.time(), "ticket": pos["ticket"]}
+            e._persist_position(st)  # write-ahead intent prevents duplicate close after crash
+            try:
+                closed = e.close_verified(st, pos, pos["volume"], "THESIS")
+            except UnknownOutcome:
+                e.emit("management_unconfirmed", dict(kind="thesis_close", ticket=pos["ticket"], reason="unknown_outcome_reconcile_only"))
+                return
+            if closed:
+                e.emit("thesis_exit", dict(ticket=pos["ticket"], r=st["R"], health=st["health"], phase=mk["phase"]))
+            else:
+                e.emit("management_unconfirmed", dict(kind="thesis_close", ticket=pos["ticket"], reason="broker_not_confirmed_no_retry"))
+            e._persist_position(st)
+            return
+        # 2) protective stop tightening (never loosens)
+        if st["mfe"] / risk >= cfg["trail_start_r"]:
+            mind = max(spec["stops_level"], spec["freeze_level"]) * spec["point"] + cfg["noise_floor_usd"]
+            if side == "BUY":
+                cand = entry + cfg["trail_lock_fraction"] * st["mfe"]
+                cand = min(cand, px - mind)
+                better = cand > (pos["sl"] or -1e18) + spec["tick_size"]
+            else:
+                cand = entry - cfg["trail_lock_fraction"] * st["mfe"]
+                cand = max(cand, px + mind)
+                better = cand < (pos["sl"] or 1e18) - spec["tick_size"]
+            if better:
+                if e.modify_verified(st, pos, cand, pos["tp"], "sl_tightened", dict(r=st["R"], mfe=st["mfe"])):
+                    return
+        # 3) one-time adaptive partial
+        if (cfg["partial_enabled"] and not st["partial_done"] and not st["partial_pending"] and R >= cfg["partial_at_r"]
+                and time.time() >= st.get("partial_retry_after", 0)
+                and (st["health"] < 70 or mk["phase"] in ("maturity", "exhaustion"))):
+            vol = floor_step(pos["volume"] * cfg["partial_fraction"], spec["volume_step"], spec["volume_min"])
+            if vol > 0 and pos["volume"] - vol >= spec["volume_min"] - 1e-9:
+                st["partial_pending"] = dict(from_volume=pos["volume"], vol=vol, ts=time.time(), status="pending")
+                e._persist_position(st)  # write-ahead record before broker request
+                try:
+                    ok = e.close_verified(st, pos, vol, "PARTIAL")
+                except UnknownOutcome:
+                    return                                       # keep pending; resolved against broker next cycle
+                if ok:
+                    st["partial_done"].append(round(R, 2))
+                    st["partial_pending"] = None
+                    e._persist_position(st)
+                    e.emit("partial_close", dict(ticket=pos["ticket"], volume=vol, r=st["R"]))
+                else:
+                    # False includes a possible delayed broker confirmation. Keep the
+                    # write-ahead record; reconciliation, not a blind retry, resolves it.
+                    if st.get("partial_pending"):
+                        st["partial_pending"]["status"] = "unconfirmed_waiting_reconciliation"
+                e._persist_position(st)
+                return
+            st["partial_done"].append("skipped_volume_step")      # cannot split validly: never retried
+            e._persist_position(st)
+        # 4) evidence-based TP extension (only once SL is at/after breakeven; stop is never weakened)
+        if (cfg["tp_extend_enabled"] and pos["tp"] and st["tp_ext"] < cfg["tp_extend_max"] and pos["sl"]
+                and mk["phase"] in ("trending", "acceleration") and st["health"] >= 75 and mk["pressure"] > 0.4):
+            tp_dist = abs(pos["tp"] - entry)
+            be = (pos["sl"] >= entry) if side == "BUY" else (pos["sl"] <= entry)
+            if be and fav >= tp_dist - 0.3 * risk:
+                new_tp = pos["tp"] + cfg["tp_extend_r"] * risk * (1 if side == "BUY" else -1)
+                if e.modify_verified(st, pos, pos["sl"], new_tp, "tp_extended", dict(r=st["R"])):
+                    st["tp_ext"] += 1
+                    e._persist_position(st)  # persist immediately after broker confirmation
+
+    def _resolve_partial(self, st, pos):
+        pp = st.get("partial_pending")
+        if not pp:
+            return
+        step = float(self.e.spec["volume_step"])
+        expected = round(float(pp["from_volume"]) - float(pp["vol"]), 8)
+        actual = float(pos["volume"])
+        # Count as complete only when the broker remainder matches this exact request.
+        if abs(actual - expected) <= max(1e-6, step * 0.51):
+            st["partial_done"].append(st.get("R", 0))
+            st["partial_pending"] = None
+            self.e._persist_position(st)
+            self.e.emit("partial_close", dict(ticket=pos["ticket"], volume=pp["vol"], note="confirmed_after_reconciliation"))
+        elif abs(actual - float(pp["from_volume"])) > max(1e-6, step * 0.51):
+            # A different volume change is not proof that our partial close succeeded.
+            pp["status"] = "ambiguous_volume_change"
+            pp["actual_volume"] = actual
+            self.e._persist_position(st)
+            self.e.emit("management_unconfirmed", dict(kind="partial_close", ticket=pos["ticket"], reason="unexpected_volume_change"))
+        elif time.time() - float(pp["ts"]) > 30 and pp.get("status") != "unresolved_no_change":
+            # Never clear and retry an ambiguous request: the broker may have accepted
+            # it while the connector lost the response. Require explicit reconciliation.
+            pp["status"] = "unresolved_no_change"
+            pp["last_checked_at"] = time.time()
+            self.e._persist_position(st)
+            self.e.emit("management_unconfirmed", dict(kind="partial_close", ticket=pos["ticket"], reason="no_change_after_timeout_no_automatic_retry"))
+
+# =============================================================================
+# SECTION 7 - backend client, account runner, connector main loop
+# =============================================================================
+
+
+_app = None
+def get_app():
+    global _app
+    if _app is None:
+        _app = Bot()
+    return _app
+
+def app(environ, start_response):
+    return get_app()(environ, start_response)
+
+def selftest():
+    """Isolated BOT API integration tests; uses only an in-memory SQLite database."""
+    import io
+    from cryptography.fernet import Fernet
+    saved = {k: os.environ.get(k) for k in ("WEB_SHARED_SECRET", "CREDENTIAL_KEY", "DATABASE_URL")}
+    os.environ["WEB_SHARED_SECRET"] = "gold-scalper-selftest-secret-0123456789"
+    os.environ["CREDENTIAL_KEY"] = Fernet.generate_key().decode()
+    os.environ["DATABASE_URL"] = "sqlite:///:memory:"
+    checks = []
+    def check(name, ok):
+        checks.append((name, bool(ok)))
+        print(("PASS " if ok else "FAIL ") + name)
+    try:
+        cfg = Config(); db = DB(cfg.database_url); bot = Bot(cfg, db)
+        legacy = [rx.pattern for _m, rx, _a, _f in bot.routes if "confirm-live" in rx.pattern or "authorize-live" in rx.pattern]
+        check("retired customer/admin LIVE approval endpoints removed", not legacy)
+        def call(method, path, actor, role, payload=None):
+            raw = json.dumps(payload or {}, separators=(",", ":")).encode()
+            ts = "%.6f" % now()
+            canon = "\n".join((ts, method, path, actor, role, hashlib.sha256(raw).hexdigest()))
+            sig = hmac.new(cfg.web_secret.encode(), canon.encode(), hashlib.sha256).hexdigest()
+            env = {"REQUEST_METHOD": method, "PATH_INFO": path, "QUERY_STRING": "", "CONTENT_LENGTH": str(len(raw)),
+                   "wsgi.input": io.BytesIO(raw), "HTTP_X_WEB_TIMESTAMP": ts, "HTTP_X_WEB_ACTOR": actor,
+                   "HTTP_X_WEB_ROLE": role, "HTTP_X_WEB_SIGNATURE": sig}
+            return bot.dispatch(Request(env))
+        check("user synchronization", call("POST", "/api/v1/web/users/sync", "service", "admin",
+              {"user_id": "customer-1", "is_active": True})[1].get("ok"))
+        check("full licence synchronization", call("POST", "/api/v1/web/entitlements/sync", "service", "admin",
+              {"user_id": "customer-1", "ref": "full-1", "code": "BOSSMODE98", "activated_at": now(),
+               "expires_at": None, "revoked": False})[1].get("entitlement_valid"))
+        status, created = call("POST", "/api/v1/web/accounts", "customer-1", "customer",
+              {"user_id": "customer-1", "server": "Broker-Live", "login": "123456", "password": "not-logged", "mode": "live"})
+        aid = created.get("account_id")
+        check("LIVE selection records risk acknowledgement without second confirmation", status == 201 and created.get("mode") == "live" and created.get("live_risk_acknowledged") is True)
+        status, started = call("POST", "/api/v1/web/accounts/%s/commands" % aid, "customer-1", "customer",
+                               {"type": "START", "idempotency_key": "live-start-1"})
+        check("customer LIVE START accepted with valid licence and selected mode", status == 201 and started.get("status") == "created")
+        duplicate_status = 0
+        try:
+            call("POST", "/api/v1/web/accounts", "customer-1", "customer",
+                 {"user_id": "customer-1", "server": "broker-live", "login": "000123456", "password": "another", "mode": "live"})
+        except HttpError as exc:
+            duplicate_status = exc.status
+        check("duplicate MT5 account identity blocked case-insensitively", duplicate_status == 409)
+        with db.tx() as tx:
+            acc = tx.one("SELECT * FROM accounts WHERE id=?", (aid,)); allowed, reason, _code = bot.entries_decision(tx, acc); view = bot.view(tx, acc)
+        check("LIVE entry decision follows mode selection + START + licence", allowed and reason == "ok")
+        check("account API no longer exposes obsolete approval flags", "live_confirmed" not in view and "live_authorized" not in view)
+        with db.tx() as tx: tx.exec("UPDATE accounts SET mode_mismatch=1 WHERE id=?", (aid,))
+        mismatch_status = 0
+        try:
+            call("POST", "/api/v1/web/accounts/%s/commands" % aid, "customer-1", "customer",
+                 {"type": "START", "idempotency_key": "live-start-mismatch"})
+        except HttpError as exc:
+            mismatch_status = exc.status
+        check("broker mode mismatch rejects START", mismatch_status == 409)
+        invalid_mode_status = 0
+        try:
+            call("POST", "/api/v1/web/accounts", "customer-1", "customer",
+                 {"user_id": "customer-1", "server": "Broker", "login": "222", "password": "x", "mode": "contest"})
+        except HttpError as exc:
+            invalid_mode_status = exc.status
+        check("invalid mode rejected at account creation", invalid_mode_status == 400)
+        call("POST", "/api/v1/web/users/sync", "service", "admin", {"user_id": "customer-expired", "is_active": True})
+        call("POST", "/api/v1/web/entitlements/sync", "service", "admin",
+             {"user_id": "customer-expired", "ref": "trial-expired", "code": "BOSSMODE01D",
+              "activated_at": now() - 90000, "expires_at": now() - 3600, "revoked": False})
+        with db.tx() as tx:
+            tx.exec("INSERT INTO accounts(id,user_id,server,login,enc_password,mode,created_at) VALUES(?,?,?,?,?,?,?)",
+                    ("expired-account", "customer-expired", "DemoServer", "222333", "encrypted", "demo", now()))
+            expired_acc = tx.one("SELECT * FROM accounts WHERE id='expired-account'")
+            expired_allowed, expired_reason, _ = bot.entries_decision(tx, dict(expired_acc, desired_state="RUNNING"))
+        check("expired trial blocks new entries", not expired_allowed and expired_reason == "licence_invalid")
+        db.conn.close()
+    except Exception as exc:
+        print("FAIL BOT selftest exception: %s" % exc); checks.append(("BOT selftest completed", False))
+    finally:
+        for k, v in saved.items():
+            if v is None: os.environ.pop(k, None)
+            else: os.environ[k] = v
+    passed = sum(1 for _n, ok in checks if ok)
+    print("RESULT: %d/%d passed" % (passed, len(checks)))
+    return 0 if passed == len(checks) else 1
+
+
+if __name__ == "__main__":
+    import sys
+    if len(sys.argv) > 1 and sys.argv[1] == "selftest":
+        sys.exit(selftest())
+    from wsgiref.simple_server import make_server
+    port = int(os.environ.get("PORT", "8080"))
+    print("dev server on :%d (use gunicorn in production)" % port)
+    make_server("0.0.0.0", port, app).serve_forever()
