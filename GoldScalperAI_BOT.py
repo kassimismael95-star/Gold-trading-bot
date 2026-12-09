@@ -94,11 +94,15 @@ STRATEGY_CONSTANTS = {
     "symbol_order": ["XAUUSDm", "XAUUSD", "XAUUSDc", "XAUUSDr", "GOLD"],
 }
 def supervisor_defaults():
-    return {"enabled": True, "eval_interval_s": 1.0, "stale_tick_s": 5.0, "trail_start_r": 1.0, "trail_lock_fraction": 0.5,
-            "noise_floor_usd": 0.20, "partial_enabled": True, "partial_at_r": 1.5, "partial_fraction": 0.5,
-            "tp_extend_enabled": True, "tp_extend_max": 2, "tp_extend_r": 1.0, "invalidate_min_age_s": 10,
-            "invalidate_confirmations": 5, "invalidate_health_below": 40,
-            # Basket reduction is a post-entry protection action, never an entry gate.
+    # Tick-driven post-entry intelligence.  No setting here is an entry prerequisite.
+    return {"enabled": True, "eval_interval_s": 0.0, "stale_tick_s": 5.0, "trail_start_r": 0.50,
+            "trail_lock_fraction": 0.55, "noise_floor_usd": 0.12, "partial_enabled": True,
+            "partial_at_r": 1.50, "partial_fraction": 0.35, "tp_extend_enabled": True,
+            "tp_extend_r": 1.0, "invalidate_min_age_s": 0.0, "invalidate_confirmations": 3,
+            "invalidate_health_below": 40, "tick_window": 20, "tick_reversal_ratio": 0.80,
+            "tick_reversal_min_move": 0.06, "profit_hunt_pressure": 0.35,
+            "profit_hunt_tp_buffer_r": 0.20,
+            # Basket reduction is post-entry account protection, never an entry gate.
             "basket_enabled": True, "basket_loss_pct": 0.05, "basket_margin_level_floor": 200.0,
             "basket_health_below": 35.0, "basket_confirmations": 3,
             "thresholds_validated": _bool("SUPERVISOR_THRESHOLDS_VALIDATED", False)}
@@ -1228,11 +1232,15 @@ class MarketReader:
 # =============================================================================
 # SECTION 5 - the engine (entries per original strategy, broker-verified everything)
 # =============================================================================
-SUP_DEFAULTS = {"enabled": True, "eval_interval_s": 1.0, "stale_tick_s": 5.0, "trail_start_r": 1.0,
-                "trail_lock_fraction": 0.5, "noise_floor_usd": 0.20, "partial_enabled": True, "partial_at_r": 1.5,
-                "partial_fraction": 0.5, "tp_extend_enabled": True, "tp_extend_max": 2, "tp_extend_r": 1.0,
-                "invalidate_min_age_s": 10, "invalidate_confirmations": 5, "invalidate_health_below": 40,
-                "thresholds_validated": False}
+SUP_DEFAULTS = {"enabled": True, "eval_interval_s": 0.0, "stale_tick_s": 5.0, "trail_start_r": 0.50,
+                "trail_lock_fraction": 0.55, "noise_floor_usd": 0.12, "partial_enabled": True,
+                "partial_at_r": 1.50, "partial_fraction": 0.35, "tp_extend_enabled": True,
+                "tp_extend_r": 1.0, "invalidate_min_age_s": 0.0, "invalidate_confirmations": 3,
+                "invalidate_health_below": 40, "tick_window": 20, "tick_reversal_ratio": 0.80,
+                "tick_reversal_min_move": 0.06, "profit_hunt_pressure": 0.35,
+                "profit_hunt_tp_buffer_r": 0.20, "basket_enabled": True, "basket_loss_pct": 0.05,
+                "basket_margin_level_floor": 200.0, "basket_health_below": 35.0,
+                "basket_confirmations": 3, "thresholds_validated": False}
 
 def broker_allows_direction(spec, side):
     """Mirror CSymbolSpecification direction permissions; unknown modes fail closed."""
@@ -1825,110 +1833,195 @@ class Supervisor:
         h -= 20 * (1 - mk["quality"])
         return max(0.0, min(100.0, h))
 
+    def _tick_profile(self, st, tick, risk):
+        """Position-relative live tick momentum; M5/M15 never veto this evidence."""
+        side = st["side"]
+        sign = 1.0 if side == "BUY" else -1.0
+        opened = float(st.get("opened_ts", 0.0) or 0.0)
+        rows = []
+        for item in list(self.e.ticks)[-int(self.e.sup.get("tick_window", 20)):]:
+            try:
+                ts = float(item.get("ts", 0.0))
+                px = float(item["bid"] if side == "BUY" else item["ask"])
+                if ts >= opened and math.isfinite(px) and px > 0:
+                    rows.append((ts, px))
+            except (TypeError, ValueError, KeyError):
+                continue
+        if len(rows) < 2:
+            return {"samples": len(rows), "pressure": 0.0, "net": 0.0, "recent_net": 0.0,
+                    "acceleration": 0.0, "favourable_ratio": 0.5, "adverse_ratio": 0.5,
+                    "adverse_run": 0, "reversal": False, "continuation": False}
+        deltas = [sign * (rows[i][1] - rows[i-1][1]) for i in range(1, len(rows))]
+        recent = deltas[-min(5, len(deltas)):]
+        prior = deltas[-10:-5] if len(deltas) > 5 else deltas[:-len(recent)]
+        net = sum(deltas)
+        recent_net = sum(recent)
+        prior_net = sum(prior) if prior else 0.0
+        total_abs = sum(abs(x) for x in recent)
+        favourable = sum(1 for x in recent if x > 0)
+        adverse = sum(1 for x in recent if x < 0)
+        denom = max(1, len(recent))
+        adverse_run = 0
+        for value in reversed(recent):
+            if value < 0:
+                adverse_run += 1
+            else:
+                break
+        risk_scale = max(0.0, float(risk or 0.0))
+        reversal_floor = max(float(self.e.sup.get("tick_reversal_min_move", 0.06)), risk_scale * 0.06)
+        adverse_ratio = adverse / denom
+        favourable_ratio = favourable / denom
+        reversal = (len(recent) >= 3 and adverse_ratio >= float(self.e.sup.get("tick_reversal_ratio", 0.80))
+                    and recent_net <= -reversal_floor and adverse_run >= 3)
+        continuation = (len(recent) >= 3 and recent_net > 0 and favourable_ratio >= 0.60
+                        and recent_net >= max(0.025, risk_scale * 0.025))
+        pressure = (sum(recent) / max(total_abs, 1e-9)) if recent else 0.0
+        return {"samples": len(rows), "pressure": max(-1.0, min(1.0, pressure)), "net": net,
+                "recent_net": recent_net, "acceleration": recent_net - prior_net,
+                "favourable_ratio": favourable_ratio, "adverse_ratio": adverse_ratio,
+                "adverse_run": adverse_run, "reversal": reversal, "continuation": continuation}
+
+    def _close_position(self, st, pos, reason, details):
+        e = self.e
+        st["exit_pending"] = {"reason": reason, "requested_at": time.time(), "ticket": pos["ticket"]}
+        e._persist_position(st)  # durable write-ahead intent prevents duplicate close requests
+        try:
+            closed = e.close_verified(st, pos, float(pos["volume"]), reason)
+        except UnknownOutcome:
+            e.emit("management_unconfirmed", dict(kind="position_close", ticket=pos["ticket"],
+                                                     reason="unknown_outcome_reconcile_only", trigger=details))
+            return False
+        if closed:
+            e.emit("position_exit", dict(ticket=pos["ticket"], reason=reason, trigger=details,
+                                          r=st.get("R"), mfe=st.get("mfe"), health=st.get("health"),
+                                          phase=st.get("phase")))
+        else:
+            e.emit("management_unconfirmed", dict(kind="position_close", ticket=pos["ticket"],
+                                                     reason="broker_not_confirmed_no_automatic_resend", trigger=details))
+        e._persist_position(st)
+        return closed
+
     def manage(self, st, pos, tick):
+        """Hybrid tick-momentum manager: protect each position and hunt its own profit."""
         e, cfg = self.e, self.e.sup
-        if not cfg["enabled"]:
+        if not cfg.get("enabled", True):
             return
         mono = time.monotonic()
-        if mono - st.get("_last", 0) < cfg["eval_interval_s"]:
+        if mono - st.get("_last", 0.0) < float(cfg.get("eval_interval_s", 0.0)):
             return
         st["_last"] = mono
-        if mono - e.tick_changed_mono > cfg["stale_tick_s"]:
-            return                                              # stale data: do nothing rather than guess
+        if mono - e.tick_changed_mono > float(cfg.get("stale_tick_s", 5.0)):
+            return  # no fresh quote: do not invent momentum or send market actions
         self._resolve_partial(st, pos)
-        side, entry, risk = st["side"], st["entry"], st["risk_dist"]
-        px = tick["bid"] if side == "BUY" else tick["ask"]
-        fav = (px - entry) if side == "BUY" else (entry - px)
-        st["mfe"], st["mae"] = max(st["mfe"], fav), min(st["mae"], fav)
-        # An unresolved full-close request is never resent automatically. Broker
-        # reconciliation on the next sync decides whether the position still exists.
         if st.get("exit_pending"):
             e._persist_position(st)
-            return
-        if not risk or risk <= 0:
-            e._persist_position(st)
-            return                                              # no original risk known -> no R management
-        R = fav / risk
-        mk = e.market.assess(side)
-        st["R"], st["phase"] = round(R, 3), mk["phase"]
-        st["health"] = round(self._health(st, R, fav, mk), 1)
+            return  # broker reconciliation resolves uncertain closes; never blindly duplicate
+
+        side, entry = st["side"], float(st["entry"])
+        risk = float(st.get("risk_dist") or 0.0)
+        px = float(tick["bid"] if side == "BUY" else tick["ask"])
+        fav = (px - entry) if side == "BUY" else (entry - px)
+        st["mfe"] = max(float(st.get("mfe", 0.0)), fav)
+        st["mae"] = min(float(st.get("mae", 0.0)), fav)
+        R = fav / risk if risk > 0 else 0.0
+        profile = self._tick_profile(st, tick, risk)
+        mk = e.market.assess(side) if e.market else {"pressure": 0.0, "phase": "unknown", "m5": 0.0, "m15": 0.0, "quality": 0.0}
+        # Tick pressure is primary. Higher timeframes are descriptive context only.
+        combined_pressure = 0.80 * profile["pressure"] + 0.20 * float(mk.get("pressure", 0.0))
+        health = 50 + 28 * profile["pressure"] + 12 * max(-1.0, min(2.0, R))
+        health += {"trending": 5, "acceleration": 8, "emergence": 3, "exhaustion": -8, "unstable": -5}.get(mk.get("phase"), 0)
+        health = max(0.0, min(100.0, health))
+        st["R"], st["phase"], st["health"] = round(R, 3), mk.get("phase", "unknown"), round(health, 1)
+        st["tick_momentum"] = {k: v for k, v in profile.items()}
         e._persist_position(st)
-        # live accounts stay advisory until thresholds are validated on demo (see supervisor.thresholds_validated)
-        if e.mode == "live" and not cfg["thresholds_validated"]:
+
+        # 1) Fast individual reversal response. This is tick-based and does not wait for a candle.
+        # A confirmed run of adverse ticks exits even if M5/M15 still show the old direction.
+        age = max(0.0, time.time() - float(st.get("opened_ts", time.time())))
+        min_adverse_move = max(float(cfg.get("tick_reversal_min_move", 0.06)), risk * 0.06)
+        immediate_adverse = (fav < 0 and profile["samples"] >= 4 and profile["adverse_run"] >= 3
+                             and profile["adverse_ratio"] >= 0.80
+                             and profile["recent_net"] <= -min_adverse_move)
+        profitable_reversal = (fav > 0 and profile["reversal"] and
+                               (st.get("mfe", 0.0) > max(0.03, risk * 0.05)))
+        strong_reversal = (profile["reversal"] and profile["samples"] >= 4 and
+                           (profile["adverse_run"] >= 4 or profile["recent_net"] <= -max(min_adverse_move, risk * 0.10)))
+        if immediate_adverse or profitable_reversal or strong_reversal:
+            why = "IMMEDIATE_ADVERSE_TICK_MOMENTUM" if immediate_adverse else (
+                  "PROFIT_PROTECTION_CONFIRMED_TICK_REVERSAL" if profitable_reversal else "CONFIRMED_TICK_MOMENTUM_REVERSAL")
+            self._close_position(st, pos, why, {"tick_profile": profile, "favourable_move": fav,
+                                                "age_seconds": round(age, 3), "market_phase_context": mk.get("phase")})
             return
+
+        # 2) Adaptive protective stop. It only tightens; it never removes or loosens the broker SL.
         spec = e.spec
-        # 1) thesis invalidation: needs sustained, multi-evidence failure
-        age = time.time() - st["opened_ts"]
-        against = mk["pressure"] <= -0.5 and ((mk["m5"] < 0 and mk["m15"] < 0) or mk["phase"] in ("exhaustion", "unstable"))
-        if st["health"] < cfg["invalidate_health_below"] and against and age >= cfg["invalidate_min_age_s"]:
-            st["inv"] = int(st.get("inv", 0)) + 1
-        else:
-            st["inv"] = 0
-        e._persist_position(st)  # confirmation streak survives restart
-        if st["inv"] >= cfg["invalidate_confirmations"] and not st["partial_pending"]:
-            st["exit_pending"] = {"reason": "THESIS", "requested_at": time.time(), "ticket": pos["ticket"]}
-            e._persist_position(st)  # write-ahead intent prevents duplicate close after crash
-            try:
-                closed = e.close_verified(st, pos, pos["volume"], "THESIS")
-            except UnknownOutcome:
-                e.emit("management_unconfirmed", dict(kind="thesis_close", ticket=pos["ticket"], reason="unknown_outcome_reconcile_only"))
-                return
-            if closed:
-                e.emit("thesis_exit", dict(ticket=pos["ticket"], r=st["R"], health=st["health"], phase=mk["phase"]))
-            else:
-                e.emit("management_unconfirmed", dict(kind="thesis_close", ticket=pos["ticket"], reason="broker_not_confirmed_no_retry"))
-            e._persist_position(st)
-            return
-        # 2) protective stop tightening (never loosens)
-        if st["mfe"] / risk >= cfg["trail_start_r"]:
-            mind = max(spec["stops_level"], spec["freeze_level"]) * spec["point"] + cfg["noise_floor_usd"]
+        if risk > 0 and st["mfe"] >= max(risk * float(cfg.get("trail_start_r", 0.50)), 0.03):
+            min_dist = max(float(spec.get("stops_level", 0)), float(spec.get("freeze_level", 0))) * float(spec.get("point", spec["tick_size"]))
+            noise = max(float(cfg.get("noise_floor_usd", 0.12)), min_dist)
+            # Lock more when momentum fades; leave more room while strong continuation persists.
+            lock_fraction = 0.72 if profile["pressure"] < 0.10 else 0.58 if profile["pressure"] < 0.40 else 0.48
             if side == "BUY":
-                cand = entry + cfg["trail_lock_fraction"] * st["mfe"]
-                cand = min(cand, px - mind)
-                better = cand > (pos["sl"] or -1e18) + spec["tick_size"]
+                candidate = entry + lock_fraction * st["mfe"]
+                candidate = min(candidate, px - noise)
+                better = candidate > float(pos.get("sl") or 0.0) + float(spec["tick_size"])
             else:
-                cand = entry - cfg["trail_lock_fraction"] * st["mfe"]
-                cand = max(cand, px + mind)
-                better = cand < (pos["sl"] or 1e18) - spec["tick_size"]
-            if better:
-                if e.modify_verified(st, pos, cand, pos["tp"], "sl_tightened", dict(r=st["R"], mfe=st["mfe"])):
+                candidate = entry - lock_fraction * st["mfe"]
+                candidate = max(candidate, px + noise)
+                old_sl = float(pos.get("sl") or 0.0)
+                better = old_sl <= 0 or candidate < old_sl - float(spec["tick_size"])
+            if better and candidate > 0:
+                if e.modify_verified(st, pos, candidate, float(pos.get("tp") or 0.0),
+                                     "tick_adaptive_sl_tightened", {"r": st["R"], "tick_profile": profile}):
                     return
-        # 3) one-time adaptive partial
-        if (cfg["partial_enabled"] and not st["partial_done"] and not st["partial_pending"] and R >= cfg["partial_at_r"]
-                and time.time() >= st.get("partial_retry_after", 0)
-                and (st["health"] < 70 or mk["phase"] in ("maturity", "exhaustion"))):
-            vol = floor_step(pos["volume"] * cfg["partial_fraction"], spec["volume_step"], spec["volume_min"])
-            if vol > 0 and pos["volume"] - vol >= spec["volume_min"] - 1e-9:
-                st["partial_pending"] = dict(from_volume=pos["volume"], vol=vol, ts=time.time(), status="pending")
-                e._persist_position(st)  # write-ahead record before broker request
-                try:
-                    ok = e.close_verified(st, pos, vol, "PARTIAL")
-                except UnknownOutcome:
-                    return                                       # keep pending; resolved against broker next cycle
-                if ok:
-                    st["partial_done"].append(round(R, 2))
-                    st["partial_pending"] = None
+
+        # 3) Individual profit hunting: keep the runner alive while favourable tick momentum persists.
+        # No adaptive TP ceiling/count. The original entry TP is retained until price approaches it;
+        # then the target is extended by a risk-scaled step when live continuation is still healthy.
+        current_tp = float(pos.get("tp") or 0.0)
+        if (cfg.get("tp_extend_enabled", True) and current_tp > 0 and profile["continuation"]
+                and profile["pressure"] >= float(cfg.get("profit_hunt_pressure", 0.35))
+                and combined_pressure > 0.20 and health >= 52):
+            remaining = (current_tp - px) if side == "BUY" else (px - current_tp)
+            tp_buffer = max(0.10, risk * float(cfg.get("profit_hunt_tp_buffer_r", 0.20)))
+            if remaining <= tp_buffer:
+                extension = max(risk * float(cfg.get("tp_extend_r", 1.0)), 0.25)
+                new_tp = current_tp + extension if side == "BUY" else current_tp - extension
+                if new_tp > 0 and e.modify_verified(st, pos, float(pos.get("sl") or 0.0), new_tp,
+                                                    "individual_profit_hunt_tp_extended",
+                                                    {"r": st["R"], "extension": extension,
+                                                     "tick_profile": profile}):
+                    st["tp_ext"] = int(st.get("tp_ext", 0)) + 1
                     e._persist_position(st)
-                    e.emit("partial_close", dict(ticket=pos["ticket"], volume=vol, r=st["R"]))
-                else:
-                    # False includes a possible delayed broker confirmation. Keep the
-                    # write-ahead record; reconciliation, not a blind retry, resolves it.
-                    if st.get("partial_pending"):
-                        st["partial_pending"]["status"] = "unconfirmed_waiting_reconciliation"
+                    return
+
+        # 4) Harvest a portion only when meaningful profit exists and continuation has faded.
+        # A healthy runner remains open; partial close is volume-step and broker verified.
+        if (cfg.get("partial_enabled", True) and not st.get("partial_done") and not st.get("partial_pending")
+                and risk > 0 and R >= float(cfg.get("partial_at_r", 1.5))
+                and (profile["pressure"] < 0.15 or mk.get("phase") in ("maturity", "exhaustion"))):
+            volume_step, volume_min = float(spec["volume_step"]), float(spec["volume_min"])
+            volume = floor_step(float(pos["volume"]) * float(cfg.get("partial_fraction", 0.35)), volume_step, volume_min)
+            if volume > 0 and float(pos["volume"]) - volume >= volume_min - 1e-9:
+                st["partial_pending"] = {"from_volume": float(pos["volume"]), "vol": volume,
+                                          "ts": time.time(), "status": "pending"}
+                e._persist_position(st)
+                try:
+                    done = e.close_verified(st, pos, volume, "INDIVIDUAL_PROFIT_HARVEST")
+                except UnknownOutcome:
+                    return
+                if done:
+                    st.setdefault("partial_done", []).append(round(R, 2))
+                    st["partial_pending"] = None
+                    e.emit("individual_profit_harvest", dict(ticket=pos["ticket"], volume=volume,
+                                                               r=st["R"], tick_profile=profile))
+                elif st.get("partial_pending"):
+                    st["partial_pending"]["status"] = "unconfirmed_waiting_reconciliation"
                 e._persist_position(st)
                 return
-            st["partial_done"].append("skipped_volume_step")      # cannot split validly: never retried
-            e._persist_position(st)
-        # 4) evidence-based TP extension (only once SL is at/after breakeven; stop is never weakened)
-        if (cfg["tp_extend_enabled"] and pos["tp"] and st["tp_ext"] < cfg["tp_extend_max"] and pos["sl"]
-                and mk["phase"] in ("trending", "acceleration") and st["health"] >= 75 and mk["pressure"] > 0.4):
-            tp_dist = abs(pos["tp"] - entry)
-            be = (pos["sl"] >= entry) if side == "BUY" else (pos["sl"] <= entry)
-            if be and fav >= tp_dist - 0.3 * risk:
-                new_tp = pos["tp"] + cfg["tp_extend_r"] * risk * (1 if side == "BUY" else -1)
-                if e.modify_verified(st, pos, pos["sl"], new_tp, "tp_extended", dict(r=st["R"])):
-                    st["tp_ext"] += 1
-                    e._persist_position(st)  # persist immediately after broker confirmation
+
+        # Keep a compact event trail for diagnostics; telemetry errors never change execution.
+        st["last_management_reason"] = "PROFIT_CONTINUATION" if profile["continuation"] else "PROTECT_AND_MONITOR"
+        e._persist_position(st)
 
     def manage_basket(self, tick):
         """Reduce existing exposure only when basket stress and position weakness agree.
