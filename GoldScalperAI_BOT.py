@@ -50,7 +50,7 @@ import base64, collections, hashlib, hmac, json, logging, math, os, re, secrets,
 from contextlib import contextmanager
 from urllib.parse import parse_qs
 
-VERSION = "5.7.0"
+VERSION = "5.7.2"
 
 def _bool(name, default):
     v = os.environ.get(name)
@@ -761,12 +761,23 @@ class Bot:
             inst = str(req.json["installation_id"]).strip()
             if not inst or len(inst) > 256 or not re.fullmatch(r"[A-Za-z0-9_-]{24,128}", inst):
                 raise HttpError(400, "installation_id is invalid")
+            supplied_token = str(req.json.get("worker_token", "")).strip()
+            if supplied_token and (len(supplied_token) < 40 or len(supplied_token) > 256
+                                   or not re.fullmatch(r"[A-Za-z0-9_-]+", supplied_token)):
+                raise HttpError(400, "worker_token is invalid")
             existing = t.one("SELECT * FROM workers WHERE installation_id=?", (inst,))
             if existing:
                 if existing["revoked"]:
                     raise HttpError(403, "this installation was revoked by an administrator")
-                raise HttpError(409, "this installation is already registered; restore its saved worker credentials")
-            token = secrets.token_urlsafe(32)
+                # Idempotent retry: the connector created and persisted this token
+                # before sending the first registration request. A lost HTTP response
+                # therefore cannot strand an orphan worker record.
+                if not supplied_token or not hmac.compare_digest(existing["token_hash"], sha(supplied_token)):
+                    raise HttpError(409, "installation already registered with different credentials")
+                return {"worker_id": existing["id"], "worker_token": supplied_token,
+                        "capacity": existing["capacity"], "lease_ttl_seconds": cfg.lease_ttl,
+                        "idempotent": True}
+            token = supplied_token or secrets.token_urlsafe(32)
             try:
                 cap = max(1, min(32, int(req.json.get("capacity", 1))))
             except (TypeError, ValueError):
@@ -1934,6 +1945,14 @@ class Supervisor:
         st["R"], st["phase"], st["health"] = round(R, 3), mk.get("phase", "unknown"), round(health, 1)
         st["tick_momentum"] = {k: v for k, v in profile.items()}
         e._persist_position(st)
+
+        # On LIVE accounts, keep the supervisor observational until its thresholds have
+        # been explicitly validated. Initial broker SL/TP remains active; no automated
+        # close, partial close, trailing-stop or TP-extension action is sent meanwhile.
+        if e.mode == "live" and not cfg.get("thresholds_validated", False):
+            st["last_management_reason"] = "LIVE_SUPERVISOR_AWAITING_VALIDATION"
+            e._persist_position(st)
+            return
 
         # 1) Fast individual reversal response. This is tick-based and does not wait for a candle.
         # A confirmed run of adverse ticks exits even if M5/M15 still show the old direction.
