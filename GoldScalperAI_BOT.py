@@ -2,7 +2,7 @@
 """
 GOLD SCALPER AI - BOT (Render control plane), single file, pure Python (no compiling).
 
-Run on Render:   gunicorn GoldScalperAI_BOT:app --bind 0.0.0.0:$PORT --workers 1 --threads 8
+Run on Render:   gunicorn bot:app --bind 0.0.0.0:$PORT --workers 1 --threads 8
 requirements.txt:  cryptography  gunicorn  psycopg[binary]
 
 WHO OWNS WHAT
