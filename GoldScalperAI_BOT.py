@@ -24,7 +24,7 @@ ENVIRONMENT (set in Render, never in GitHub)
   WEB_SHARED_SECRET   >=32 random chars; the same value is configured in the web backend
   CREDENTIAL_KEY      Fernet key: python -c "from cryptography.fernet import Fernet;print(Fernet.generate_key().decode())"
   DATABASE_URL        Render PostgreSQL URL (sqlite:///file.db works for development)
-  WORKER_ENROLL_KEY   long random string typed once into the connector so it can self-register
+  Worker registration is open but rate-limited; each installation receives a unique worker token.
   LIVE mode is selected per account in the WEB dashboard; START is the customer's trading command.
   SUPERVISOR_THRESHOLDS_VALIDATED (default false)  MAX_ACCOUNTS_PER_USER (0 = unlimited)  MAX_ACCOUNTS_PER_WORKER (0 = resource-managed)
   LEASE_TTL_SECONDS (90)
@@ -44,7 +44,6 @@ WEB API  (every request signed; headers X-Web-Timestamp, X-Web-Actor, X-Web-Role
                       POST /api/v1/web/admin/accounts/<id>/commands {type}
                       POST /api/v1/web/admin/accounts/<id>/release-lease {force_after_worker_stopped}
                       POST /api/v1/web/admin/workers/<id>/revoke
-                      POST /api/v1/web/admin/enroll-tokens
 CONNECTOR API (worker token): register, heartbeat, command ack/result, credentials, engine config.
 """
 import base64, collections, hashlib, hmac, json, logging, math, os, re, secrets, sqlite3, threading, time, uuid
@@ -63,7 +62,6 @@ class Config:
         self.web_secret = e.get("WEB_SHARED_SECRET", "")
         self.credential_key = e.get("CREDENTIAL_KEY", "")
         self.database_url = e.get("DATABASE_URL", "sqlite:///gold_scalper.db")
-        self.enroll_key = e.get("WORKER_ENROLL_KEY", "")
         # LIVE permission is account-scoped: customer-selected mode + START.
         self.max_accounts_per_user = int(e.get("MAX_ACCOUNTS_PER_USER", "0"))  # 0 = no arbitrary per-user count cap
         self.max_accounts_per_worker = int(e.get("MAX_ACCOUNTS_PER_WORKER", "0"))  # 0 = resource-managed, no fixed account count
@@ -122,7 +120,6 @@ SCHEMA = [
 """CREATE TABLE IF NOT EXISTS workers(id TEXT PRIMARY KEY, installation_id TEXT UNIQUE NOT NULL, token_hash TEXT NOT NULL,
  version TEXT, hostname TEXT, capacity INTEGER NOT NULL DEFAULT 1, revoked INTEGER NOT NULL DEFAULT 0, info TEXT,
  last_seen DOUBLE PRECISION, created_at DOUBLE PRECISION NOT NULL)""",
-"""CREATE TABLE IF NOT EXISTS enroll_tokens(token_hash TEXT PRIMARY KEY, expires_at DOUBLE PRECISION NOT NULL, used INTEGER NOT NULL DEFAULT 0)""",
 """CREATE TABLE IF NOT EXISTS leases(account_id TEXT PRIMARY KEY, worker_id TEXT NOT NULL, assigned_at DOUBLE PRECISION NOT NULL,
  expires_at DOUBLE PRECISION NOT NULL)""",
 """CREATE TABLE IF NOT EXISTS handover_reconciliations(account_id TEXT PRIMARY KEY, worker_id TEXT NOT NULL,
@@ -745,43 +742,34 @@ class Bot:
             self.audit(t, req.actor, "worker_revoke", wid)
             return {"revoked": True}
 
-        @r("POST", "/api/v1/web/admin/enroll-tokens", "webadmin")
-        def a_enroll(t, req):
-            tok = secrets.token_urlsafe(24)
-            t.exec("INSERT INTO enroll_tokens(token_hash,expires_at,used) VALUES(?,?,0)", (sha(tok), now() + 86400))
-            self.audit(t, req.actor, "enroll_token_create")
-            return 201, {"enroll_token": tok, "expires_in_seconds": 86400, "single_use": True}
-
         # ---- from the connector
         @r("POST", "/api/v1/workers/register", "none")
         def w_register(t, req):
-            if not self.rl.check("wreg:" + req.ip, 30, 3600):
-                raise HttpError(429, "too many attempts")
-            self.need(req, "enroll_token", "installation_id")
-            given, inst = str(req.json["enroll_token"]).strip(), str(req.json["installation_id"]).strip()
-            if not given or len(given) > 512 or not inst or len(inst) > 256:
-                raise HttpError(400, "enrollment token or installation_id is invalid")
-            static_ok = bool(cfg.enroll_key) and hmac.compare_digest(sha(given), sha(cfg.enroll_key))
-            row = None if static_ok else t.one("SELECT * FROM enroll_tokens WHERE token_hash=?", (sha(given),))
-            if not static_ok:
-                if not row or row["used"] or row["expires_at"] <= now():
-                    raise HttpError(403, "invalid enrollment key")
-                t.exec("UPDATE enroll_tokens SET used=1 WHERE token_hash=?", (row["token_hash"],))
+            # Keyless direct-to-Render registration. Public bootstrap is deliberately
+            # rate-limited and can only create a new installation; it cannot take over
+            # an existing worker or rotate its credential.
+            if not self.rl.check("wreg:" + req.ip, 8, 3600):
+                raise HttpError(429, "registration limit reached; try again later")
+            self.need(req, "installation_id")
+            inst = str(req.json["installation_id"]).strip()
+            if not inst or len(inst) > 256 or not re.fullmatch(r"[A-Za-z0-9_-]{24,128}", inst):
+                raise HttpError(400, "installation_id is invalid")
             existing = t.one("SELECT * FROM workers WHERE installation_id=?", (inst,))
-            if existing and existing["revoked"]:
-                raise HttpError(403, "this installation was revoked by an administrator")
-            token = secrets.token_urlsafe(32)
-            cap = max(1, int(req.json.get("capacity", 1)))
-            if cfg.max_accounts_per_worker > 0: cap = min(cap, cfg.max_accounts_per_worker)
             if existing:
-                t.exec("UPDATE workers SET token_hash=?,version=?,hostname=?,capacity=? WHERE id=?",
-                       (sha(token), req.json.get("version"), req.json.get("hostname"), cap, existing["id"]))
-                wid = existing["id"]
-            else:
-                wid = new_id()
-                t.exec("INSERT INTO workers(id,installation_id,token_hash,version,hostname,capacity,created_at) VALUES(?,?,?,?,?,?,?)",
-                       (wid, inst, sha(token), req.json.get("version"), req.json.get("hostname"), cap, now()))
-            self.audit(t, wid, "worker_register", wid)
+                if existing["revoked"]:
+                    raise HttpError(403, "this installation was revoked by an administrator")
+                raise HttpError(409, "this installation is already registered; restore its saved worker credentials")
+            token = secrets.token_urlsafe(32)
+            try:
+                cap = max(1, min(32, int(req.json.get("capacity", 1))))
+            except (TypeError, ValueError):
+                cap = 1
+            if cfg.max_accounts_per_worker > 0:
+                cap = min(cap, cfg.max_accounts_per_worker)
+            wid = new_id()
+            t.exec("INSERT INTO workers(id,installation_id,token_hash,version,hostname,capacity,created_at) VALUES(?,?,?,?,?,?,?)",
+                   (wid, inst, sha(token), str(req.json.get("version", ""))[:32], str(req.json.get("hostname", ""))[:128], cap, now()))
+            self.audit(t, wid, "worker_register", wid, {"registration": "keyless"})
             return 201, {"worker_id": wid, "worker_token": token, "capacity": cap, "lease_ttl_seconds": cfg.lease_ttl}
 
         @r("GET", "/api/v1/engine/config", "worker")
