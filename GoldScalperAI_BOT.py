@@ -1769,16 +1769,38 @@ class AccountEngine:
             return "rejected", {"error": "unknown command"}
 
     def snapshot(self):
+        """Expose entry control separately from post-entry position supervision.
+
+        STOP is an entry pause, not a supervisor shutdown. The supervisor continues
+        in step() while the broker lease is valid, even when local_stop is True or
+        the server no longer authorizes new entries.
+        """
         with self.lock:
             a = self.acct or {}
             connected = bool(a.get("connected"))
-            entries_enabled = bool(connected and not self.local_stop and self.entry_block in (None, "", "none"))
+            lease_valid = time.monotonic() <= self.lease_deadline
+            open_count = len(self.cur)
+            entries_reason = self.entry_block_reason()
+            entries_enabled = bool(connected and entries_reason is None and not self.closing_all)
+            management_active = bool(open_count and connected and lease_valid and self.broker_reconciled
+                                     and self.sup.get("enabled", True) and not self.closing_all)
+            if entries_enabled:
+                engine_state = "RUNNING"
+            elif open_count and management_active:
+                engine_state = "ENTRY_STOPPED_MANAGING"
+            elif open_count:
+                engine_state = "ENTRY_STOPPED_MANAGEMENT_WAITING"
+            else:
+                engine_state = "STOPPED" if self.local_stop or not self.entries_allowed else "IDLE"
             return dict(account_id=self.account_id, mt5_connected=connected, connected_to_broker=connected,
-                        entries_enabled=entries_enabled, open_positions_count=len(self.pos), mode=a.get("mode"), login=a.get("login"),
+                        entries_enabled=entries_enabled, position_management_active=management_active,
+                        position_management_state=("ACTIVE" if management_active else
+                                                   "WAITING_FOR_BROKER_OR_LEASE" if open_count else "NO_OPEN_POSITIONS"),
+                        open_positions_count=open_count, mode=a.get("mode"), login=a.get("login"),
                         server=a.get("server"), balance=a.get("balance"), equity=a.get("equity"), margin_free=a.get("margin_free"),
                         margin_level=a.get("margin_level"), profit=a.get("profit"), currency=a.get("currency"), symbol=self.symbol,
-                        last_tick_ts=self._last_tick_ts, engine_state="STOPPED" if self.local_stop else "RUNNING",
-                        entry_block=self.entry_block, broker_reconciled=bool(self.broker_reconciled),
+                        last_tick_ts=self._last_tick_ts, engine_state=engine_state,
+                        entry_block=entries_reason or "none", broker_reconciled=bool(self.broker_reconciled),
                         strategy_gaps=strategy_gaps(), connector_version=VERSION,
                         positions=[dict(ticket=st["ticket"], symbol=self.symbol, side=st["side"], volume=st["volume"], entry=st["entry"],
                                         sl=(self.cur.get(k) or {}).get("sl"), tp=(self.cur.get(k) or {}).get("tp"),
