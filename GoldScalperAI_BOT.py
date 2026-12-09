@@ -513,9 +513,18 @@ class Bot:
             code = str(req.json["code"]).strip().upper()
             if code not in LICENCES:
                 raise HttpError(400, "licence code not recognised by the bot")
+            # The signed WEB backend is the identity authority. A first-time customer
+            # may reach licence activation before the separate users/sync call arrives.
+            # Create only a genuinely missing user here; never reactivate an existing
+            # disabled account as a side effect of licence activation.
             user = t.one("SELECT is_active FROM users WHERE id=?", (uid,))
-            if not user or not user["is_active"]:
-                raise HttpError(403, "unknown or disabled user")
+            if user is None:
+                t.exec("INSERT INTO users(id,is_active,created_at,updated_at) VALUES(?,1,?,?)",
+                       (uid, now(), now()))
+                self.audit(t, req.actor, "user_auto_created_for_licence", uid,
+                           {"source": "signed_web_licence_activation"})
+            elif not user["is_active"]:
+                raise HttpError(403, "user is disabled; administrator must re-enable the account")
             prior = t.one("SELECT * FROM activation_requests WHERE user_id=? AND activation_id=?", (uid, activation_id))
             if prior:
                 if prior["code"] != code:
@@ -1946,6 +1955,18 @@ def selftest():
         check("full licence synchronization", call("POST", "/api/v1/web/entitlements/sync", "service", "admin",
               {"user_id": "customer-1", "ref": "full-1", "code": "BOSSMODE98", "activated_at": now(),
                "expires_at": None, "revoked": False})[1].get("entitlement_valid"))
+        # Licence activation must also work when the WEB user-sync request arrives late.
+        status, auto_user = call("POST", "/api/v1/web/users/customer-first/licence/activate", "customer-first", "customer",
+                                 {"code": "BOSSMODE98", "activation_id": "activation-first-001"})
+        check("licence activation safely creates a missing signed customer", status == 201 and auto_user.get("active") is True)
+        call("POST", "/api/v1/web/users/sync", "service", "admin", {"user_id": "customer-disabled", "is_active": False})
+        disabled_status = 0
+        try:
+            call("POST", "/api/v1/web/users/customer-disabled/licence/activate", "customer-disabled", "customer",
+                 {"code": "BOSSMODE98", "activation_id": "activation-disabled-001"})
+        except HttpError as exc:
+            disabled_status = exc.status
+        check("licence activation never re-enables a disabled customer", disabled_status == 403)
         status, created = call("POST", "/api/v1/web/accounts", "customer-1", "customer",
               {"user_id": "customer-1", "server": "Broker-Live", "login": "123456", "password": "not-logged", "mode": "live"})
         aid = created.get("account_id")
