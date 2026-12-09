@@ -98,6 +98,9 @@ def supervisor_defaults():
             "noise_floor_usd": 0.20, "partial_enabled": True, "partial_at_r": 1.5, "partial_fraction": 0.5,
             "tp_extend_enabled": True, "tp_extend_max": 2, "tp_extend_r": 1.0, "invalidate_min_age_s": 10,
             "invalidate_confirmations": 5, "invalidate_health_below": 40,
+            # Basket reduction is a post-entry protection action, never an entry gate.
+            "basket_enabled": True, "basket_loss_pct": 0.05, "basket_margin_level_floor": 200.0,
+            "basket_health_below": 35.0, "basket_confirmations": 3,
             "thresholds_validated": _bool("SUPERVISOR_THRESHOLDS_VALIDATED", False)}
 def engine_config():
     cfg = {"version": 1, "strategy": STRATEGY_CONSTANTS, "supervisor": supervisor_defaults()}
@@ -965,7 +968,7 @@ MAGIC = 9924102
 SIGNATURE = "BALANCED-SCALP-{n} [{key}]"
 HARD_MAX_POSITIONS = 18
 ADD_POSITION_MOVE_USD = 0.15
-COOLDOWN_SECONDS = 3
+COOLDOWN_SECONDS = 3.0  # hard maximum; strong valid momentum may use a shorter interval
 TICK_WINDOW = 20
 SL_RANGE = (1.50, 3.00)
 TP_RANGE = (1.80, 3.50)
@@ -994,6 +997,31 @@ def _capital(equity, balance=None):
     if not math.isfinite(e) or not math.isfinite(b) or e < 0 or b < 0:
         raise ValueError("equity and balance must be finite non-negative numbers")
     return max(e, b)
+
+def confidence_position_limit(tier_limit, confidence):
+    """Reduce exposure at low confidence without turning confidence into an entry veto.
+
+    A zero-confidence signal still has one available slot when the equity tier permits it.
+    The original signal score and direction are not modified.
+    """
+    tier_limit = max(0, min(HARD_MAX_POSITIONS, int(tier_limit)))
+    if tier_limit <= 1:
+        return tier_limit
+    try:
+        c = max(0.0, min(10.0, abs(float(confidence))))
+    except (TypeError, ValueError, OverflowError):
+        c = 0.0
+    return max(1, min(tier_limit, int(math.ceil(tier_limit * (0.50 + 0.05 * c)))))
+
+
+def adaptive_entry_cooldown(confidence):
+    """Confidence adapts pacing only; it never approves/rejects an entry signal."""
+    try:
+        c = max(0.0, min(10.0, abs(float(confidence))))
+    except (TypeError, ValueError, OverflowError):
+        c = 0.0
+    return max(0.75, min(COOLDOWN_SECONDS, COOLDOWN_SECONDS - 0.225 * c))
+
 
 def original_equity_tier(equity, confidence=6, balance=None):
     """Mirror CRiskManager.MaxPositions + CMoneyManagement.BaseLot.
@@ -1463,6 +1491,12 @@ class AccountEngine:
                             log.warning("supervisor action outcome unknown: %s", e)
                         except Exception:
                             log.exception("supervisor error")
+                try:
+                    sup.manage_basket(t)
+                except UnknownOutcome as e:
+                    log.warning("basket supervisor action outcome unknown: %s", e)
+                except Exception:
+                    log.exception("basket supervisor error")
             self.entry_block = self.entry_block_reason() or "none"
             if self.entry_block == "none":
                 try:
@@ -1474,8 +1508,8 @@ class AccountEngine:
                         self.gaps_logged = True
 
     def try_entry(self, t):
-        if time.time() - self.last_entry_ts < COOLDOWN_SECONDS:
-            return
+        # The original momentum signal is evaluated first; its confidence only adapts
+        # entry pacing/exposure and is never used as a zero-confidence entry blocker.
         current_bar = int(float(t["ts"]) // 60)
         if self.restart_entry_block:
             if current_bar == self.last_entry_bar:
@@ -1501,7 +1535,10 @@ class AccountEngine:
         if not entry_cost_ok(side, conf, t):
             self.emit("entry_skipped", dict(reason="invalid_entry_quote", side=side))
             return
-        lot, max_pos = original_equity_tier(equity, conf, balance)
+        lot, tier_max_pos = original_equity_tier(equity, conf, balance)
+        max_pos = confidence_position_limit(tier_max_pos, conf)
+        if time.time() - self.last_entry_ts < adaptive_entry_cooldown(conf):
+            return
         override = int(STRATEGY_CONSTANTS.get("max_positions_override", 0) or 0)
         if override > 0:
             max_pos = min(max_pos, override)
@@ -1870,6 +1907,83 @@ class Supervisor:
                 if e.modify_verified(st, pos, pos["sl"], new_tp, "tp_extended", dict(r=st["R"])):
                     st["tp_ext"] += 1
                     e._persist_position(st)  # persist immediately after broker confirmation
+
+    def manage_basket(self, tick):
+        """Reduce existing exposure only when basket stress and position weakness agree.
+
+        This routine cannot open, block, approve, or alter entries. It closes at most one
+        broker-confirmed weak position per evaluation and never closes a healthy position
+        merely to make room for another entry.
+        """
+        e, cfg = self.e, self.e.sup
+        if not cfg.get("basket_enabled", True) or not cfg.get("enabled", True):
+            return
+        if e.mode == "live" and not cfg.get("thresholds_validated", False):
+            return
+        live = [p for p in e.cur.values() if p.get("symbol", e.symbol) == e.symbol]
+        if len(live) < 2:
+            return
+        try:
+            equity = float(e.acct.get("equity", 0.0))
+            balance = float(e.acct.get("balance", equity))
+            margin_level = float(e.acct.get("margin_level", 0.0) or 0.0)
+            floating = sum(float(p.get("profit", 0.0) or 0.0) for p in live)
+        except (TypeError, ValueError, OverflowError):
+            return
+        if not math.isfinite(equity) or equity <= 0 or not math.isfinite(balance):
+            return
+        loss_pct = max(0.0, -floating) / equity
+        drawdown_pct = max(0.0, balance - equity) / max(balance, 1e-9)
+        margin_floor = float(cfg.get("basket_margin_level_floor", 200.0))
+        loss_limit = float(cfg.get("basket_loss_pct", 0.05))
+        stressed = ((margin_level > 0 and margin_level < margin_floor) or
+                    loss_pct >= loss_limit or drawdown_pct >= loss_limit)
+        if not stressed:
+            for st in e.pos.values():
+                st["basket_inv"] = 0
+            return
+
+        candidates = []
+        for key, st in list(e.pos.items()):
+            pos = e.cur.get(key)
+            if not pos or st.get("exit_pending") or st.get("partial_pending"):
+                continue
+            try:
+                R = float(st.get("R", 0.0))
+                health = float(st.get("health", 50.0))
+                mk = e.market.assess(st["side"])
+            except Exception:
+                continue
+            adverse = (R < 0 and health < float(cfg.get("basket_health_below", 35.0)) and
+                       mk.get("pressure", 0.0) <= -0.45 and
+                       (mk.get("m5", 0.0) < 0 or mk.get("m15", 0.0) < 0 or
+                        mk.get("phase") in ("exhaustion", "unstable")))
+            st["basket_inv"] = int(st.get("basket_inv", 0)) + 1 if adverse else 0
+            e._persist_position(st)
+            if adverse and st["basket_inv"] >= int(cfg.get("basket_confirmations", 3)):
+                # Lowest health / worst R first; one full close maximum per pass.
+                candidates.append((health, R, key, st, pos, mk))
+        if not candidates:
+            return
+        _health, _r, key, st, pos, mk = sorted(candidates, key=lambda x: (x[0], x[1]))[0]
+        st["exit_pending"] = {"reason": "BASKET_RISK_REDUCTION", "requested_at": time.time(),
+                              "ticket": pos["ticket"]}
+        e._persist_position(st)  # write-ahead protection against duplicate close requests
+        try:
+            closed = e.close_verified(st, pos, float(pos["volume"]), "BASKET_RISK_REDUCTION")
+        except UnknownOutcome:
+            e.emit("management_unconfirmed", dict(kind="basket_close", ticket=pos["ticket"],
+                                                     reason="unknown_outcome_reconcile_only"))
+            return
+        if closed:
+            e.emit("basket_risk_reduction", dict(ticket=pos["ticket"], r=st.get("R"),
+                                                  health=st.get("health"), phase=mk.get("phase"),
+                                                  floating_before=floating, loss_pct=loss_pct,
+                                                  margin_level=margin_level))
+        else:
+            e.emit("management_unconfirmed", dict(kind="basket_close", ticket=pos["ticket"],
+                                                    reason="broker_not_confirmed_no_retry"))
+        e._persist_position(st)
 
     def _resolve_partial(self, st, pos):
         pp = st.get("partial_pending")
