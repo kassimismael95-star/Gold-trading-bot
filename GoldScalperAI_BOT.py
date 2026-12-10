@@ -50,7 +50,7 @@ import base64, collections, hashlib, hmac, json, logging, math, os, re, secrets,
 from contextlib import contextmanager
 from urllib.parse import parse_qs
 
-VERSION = "5.7.2"
+VERSION = "5.8.0"
 
 def _bool(name, default):
     v = os.environ.get(name)
@@ -122,13 +122,14 @@ SCHEMA = [
  PRIMARY KEY(user_id, activation_id))""",
 """CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, broker TEXT, server TEXT NOT NULL,
  login TEXT NOT NULL, enc_password TEXT NOT NULL, mode TEXT NOT NULL, symbol_hint TEXT, desired_state TEXT NOT NULL DEFAULT 'STOPPED',
- mode_mismatch INTEGER NOT NULL DEFAULT 0, is_active INTEGER NOT NULL DEFAULT 1, created_at DOUBLE PRECISION NOT NULL,
- UNIQUE(server, login))""",
+ mode_mismatch INTEGER NOT NULL DEFAULT 0, is_active INTEGER NOT NULL DEFAULT 1, created_at DOUBLE PRECISION NOT NULL)""",
 """CREATE TABLE IF NOT EXISTS workers(id TEXT PRIMARY KEY, installation_id TEXT UNIQUE NOT NULL, token_hash TEXT NOT NULL,
  version TEXT, hostname TEXT, capacity INTEGER NOT NULL DEFAULT 1, revoked INTEGER NOT NULL DEFAULT 0, info TEXT,
  last_seen DOUBLE PRECISION, created_at DOUBLE PRECISION NOT NULL)""",
 """CREATE TABLE IF NOT EXISTS leases(account_id TEXT PRIMARY KEY, worker_id TEXT NOT NULL, assigned_at DOUBLE PRECISION NOT NULL,
  expires_at DOUBLE PRECISION NOT NULL)""",
+"""CREATE TABLE IF NOT EXISTS mt5_identity_locks(identity_key TEXT PRIMARY KEY, account_id TEXT NOT NULL, acquired_at DOUBLE PRECISION NOT NULL, updated_at DOUBLE PRECISION NOT NULL)""",
+"CREATE INDEX IF NOT EXISTS ix_accounts_identity ON accounts(lower(server), login)",
 """CREATE TABLE IF NOT EXISTS handover_reconciliations(account_id TEXT PRIMARY KEY, worker_id TEXT NOT NULL,
  created_at DOUBLE PRECISION NOT NULL)""",
 """CREATE TABLE IF NOT EXISTS commands(id TEXT PRIMARY KEY, account_id TEXT NOT NULL, type TEXT NOT NULL, status TEXT NOT NULL,
@@ -185,12 +186,35 @@ class DB:
                     raise
     def init(self):
         with self.tx() as t:
-            for s in SCHEMA:
-                t.exec(s)
+            for statement in SCHEMA:
+                t.exec(statement)
+            # Upgrade older SQLite databases that enforced a global (server, login)
+            # uniqueness rule. The new rule permits multiple customer records while
+            # execution ownership is serialized by mt5_identity_locks.
+            if not self.pg:
+                row = t.one("SELECT sql FROM sqlite_master WHERE type='table' AND name='accounts'")
+                definition = (row or {}).get("sql", "") or ""
+                compact = re.sub(r"\s+", "", definition).lower()
+                if "unique(server,login)" in compact or "unique(server,login)" in compact.replace('"', ''):
+                    t.exec("ALTER TABLE accounts RENAME TO accounts_identity_legacy")
+                    t.exec("""CREATE TABLE accounts(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, broker TEXT, server TEXT NOT NULL,
+                           login TEXT NOT NULL, enc_password TEXT NOT NULL, mode TEXT NOT NULL, symbol_hint TEXT,
+                           desired_state TEXT NOT NULL DEFAULT 'STOPPED', mode_mismatch INTEGER NOT NULL DEFAULT 0,
+                           is_active INTEGER NOT NULL DEFAULT 1, created_at DOUBLE PRECISION NOT NULL)""")
+                    t.exec("INSERT INTO accounts SELECT id,user_id,broker,server,login,enc_password,mode,symbol_hint,desired_state,mode_mismatch,is_active,created_at FROM accounts_identity_legacy")
+                    t.exec("DROP TABLE accounts_identity_legacy")
+            else:
+                # PostgreSQL's default name for the old inline UNIQUE constraint.
+                t.exec("ALTER TABLE accounts DROP CONSTRAINT IF EXISTS accounts_server_login_key")
+            t.exec("CREATE INDEX IF NOT EXISTS ix_accounts_identity ON accounts(lower(server), login)")
 
 def now(): return time.time()
 def new_id(): return uuid.uuid4().hex
 def sha(s): return hashlib.sha256(s.encode()).hexdigest()
+
+def mt5_identity_key(server, login):
+    # Login IDs are already canonical numeric strings; server matching is case-insensitive.
+    return "%s|%s" % (str(server or "").strip().casefold(), str(login or "").strip())
 
 TRIAL_COOLDOWN_SECONDS = 96 * 3600
 TRIAL_MAX_ACTIVATIONS = 2
@@ -442,12 +466,25 @@ class Bot:
         tel = t.one("SELECT data,updated_at FROM telemetry WHERE account_id=?", (acc["id"],))
         tel_o = dict(json.loads(tel["data"]), updated_at=tel["updated_at"], age_seconds=now() - tel["updated_at"]) if tel else None
         allowed, reason, _ = self.entries_decision(t, acc)
+        fresh = bool(tel_o and 0 <= tel_o["age_seconds"] <= 20 and tel_o.get("mt5_connected") is True)
+        engine_state = str((tel_o or {}).get("engine_state") or "").upper()
+        open_count = int((tel_o or {}).get("open_positions_count") or 0)
+        if fresh and engine_state == "RUNNING" and allowed:
+            actual_state = "RUNNING"
+        elif fresh and open_count > 0 and (tel_o or {}).get("position_management_active"):
+            actual_state = "MANAGING"
+        elif fresh and open_count > 0:
+            actual_state = "MANAGEMENT_WAITING"
+        elif acc["desired_state"] == "RUNNING":
+            actual_state = "STARTING"
+        else:
+            actual_state = "STOPPED"
         v = {k: acc[k] for k in ("id", "user_id", "broker", "server", "login", "mode", "symbol_hint", "desired_state",
                                  "mode_mismatch", "is_active", "created_at")}
         v["live_risk_acknowledged"] = (acc["mode"] == "live")
         v.update(lease=lease, telemetry=tel_o, entries_allowed=allowed, entries_reason=reason,
-                 connection=("connected" if tel_o and tel_o["age_seconds"] < 30 and tel_o.get("mt5_connected")
-                             else "queued" if not lease else "offline"))
+                 actual_state=actual_state,
+                 connection=("connected" if fresh else "queued" if not lease else "offline"))
         return v
 
     def create_command(self, t, req, acc, user_id=None):
@@ -470,6 +507,14 @@ class Bot:
                 raise HttpError(409, "broker-reported MT5 account mode does not match the selected mode")
             if not self.entitlement(t, acc["user_id"])[0]:
                 raise HttpError(403, "a valid licence is required to start")
+            identity = mt5_identity_key(acc["server"], acc["login"])
+            ts = now()
+            t.exec("INSERT INTO mt5_identity_locks(identity_key,account_id,acquired_at,updated_at) VALUES(?,?,?,?) ON CONFLICT(identity_key) DO NOTHING",
+                   (identity, acc["id"], ts, ts))
+            owner = t.one("SELECT account_id FROM mt5_identity_locks WHERE identity_key=?", (identity,))
+            if not owner or owner["account_id"] != acc["id"]:
+                raise HttpError(409, "this MT5 login is currently owned by another active or unreconciled execution session; stop it and wait for broker-confirmed flat reconciliation before starting this account")
+            t.exec("UPDATE mt5_identity_locks SET updated_at=? WHERE identity_key=? AND account_id=?", (ts, identity, acc["id"]))
         # CLOSE_ALL also pauses entries (otherwise the engine would reopen seconds later); START resumes.
         t.exec("UPDATE accounts SET desired_state=? WHERE id=?", ("RUNNING" if ctype == "START" else "STOPPED", acc["id"]))
         cid = new_id()
@@ -613,8 +658,6 @@ class Bot:
             login = str(int(login))  # canonical numeric identity prevents leading-zero duplicates
             if not password or len(password) > 512:
                 raise HttpError(400, "password must be 1-512 characters")
-            if t.one("SELECT id FROM accounts WHERE lower(server)=lower(?) AND login=?", (server, login)):
-                raise HttpError(409, "account already registered")
             aid = new_id()
             # Selecting LIVE is the customer's explicit real-money choice and risk acknowledgement.
             # The retired second customer-confirmation/admin-approval workflow is not used.
@@ -652,6 +695,9 @@ class Bot:
             lease = t.one("SELECT expires_at FROM leases WHERE account_id=?", (acc_id,))
             if lease and float(lease["expires_at"]) > now():
                 raise HttpError(409, "wait for the connector lease to expire before changing credentials")
+            identity = mt5_identity_key(acc["server"], acc["login"])
+            if t.one("SELECT 1 AS x FROM mt5_identity_locks WHERE identity_key=? AND account_id=?", (identity, acc_id)):
+                raise HttpError(409, "this MT5 identity is still locked for broker reconciliation; wait for a fresh broker-confirmed flat snapshot before changing credentials")
             encrypted = self.fernet.encrypt(password.encode()).decode()
             t.exec("UPDATE accounts SET enc_password=? WHERE id=?", (encrypted, acc_id))
             self.audit(t, req.actor, "account_credentials_update", acc_id)
@@ -664,6 +710,24 @@ class Bot:
                 raise HttpError(409, "stop the account first")
             if t.one("SELECT 1 AS x FROM positions WHERE account_id=? AND is_open=1", (acc_id,)):
                 raise HttpError(409, "account has open positions")
+            active_lease = t.one("SELECT expires_at FROM leases WHERE account_id=?", (acc_id,))
+            if active_lease and float(active_lease["expires_at"]) > now():
+                raise HttpError(409, "wait for the connector to confirm STOP and release its lease before removing this account")
+            identity = mt5_identity_key(acc["server"], acc["login"])
+            identity_lock = t.one("SELECT account_id FROM mt5_identity_locks WHERE identity_key=?", (identity,))
+            if identity_lock and identity_lock["account_id"] == acc_id:
+                tel = t.one("SELECT data,updated_at FROM telemetry WHERE account_id=?", (acc_id,))
+                try:
+                    snapshot = json.loads(tel["data"]) if tel else {}
+                except Exception:
+                    snapshot = {}
+                fresh_flat = bool(tel and 0 <= now() - float(tel["updated_at"]) <= 20
+                                  and snapshot.get("mt5_connected") is True
+                                  and snapshot.get("broker_reconciled") is True
+                                  and int(snapshot.get("open_positions_count") or 0) == 0)
+                if not fresh_flat:
+                    raise HttpError(409, "account removal requires a fresh broker-connected, reconciled, flat snapshot")
+                t.exec("DELETE FROM mt5_identity_locks WHERE identity_key=? AND account_id=?", (identity, acc_id))
             t.exec("UPDATE accounts SET is_active=0 WHERE id=?", (acc_id,))
             t.exec("DELETE FROM leases WHERE account_id=?", (acc_id,))
             self.audit(t, req.actor, "account_remove", acc_id)
@@ -859,6 +923,18 @@ class Bot:
             acc = t.one("SELECT * FROM accounts WHERE id=?", (a["account_id"],))
             if not acc:
                 continue
+            identity = mt5_identity_key(acc["server"], acc["login"])
+            owner = t.one("SELECT account_id FROM mt5_identity_locks WHERE identity_key=?", (identity,))
+            if owner and owner["account_id"] != acc["id"]:
+                # A second customer record must never overwrite the telemetry of the
+                # account that currently owns this broker identity.
+                continue
+            if not owner and (acc["desired_state"] == "RUNNING" or int(a.get("open_positions_count") or 0) > 0):
+                t.exec("INSERT INTO mt5_identity_locks(identity_key,account_id,acquired_at,updated_at) VALUES(?,?,?,?) ON CONFLICT(identity_key) DO NOTHING",
+                       (identity, acc["id"], ts, ts))
+                owner = t.one("SELECT account_id FROM mt5_identity_locks WHERE identity_key=?", (identity,))
+                if not owner or owner["account_id"] != acc["id"]:
+                    continue
             # Only a fresh connected broker identity can set or clear a mode mismatch.
             # Disconnects/partial telemetry must never erase a previously detected mismatch.
             if a.get("mt5_connected") is True and a.get("mode") in ("demo", "live"):
@@ -882,6 +958,14 @@ class Bot:
                 for row in t.all("SELECT ticket FROM positions WHERE account_id=? AND is_open=1", (acc["id"],)):
                     if row["ticket"] not in seen:
                         t.exec("UPDATE positions SET is_open=0, updated_at=? WHERE account_id=? AND ticket=?", (ts, acc["id"], row["ticket"]))
+            # The identity lock is deliberately NOT tied to command completion or lease
+            # expiry. It is released only after a fresh connected broker snapshot proves
+            # flat positions and completed reconciliation while entries are stopped.
+            if (acc["desired_state"] == "STOPPED" and plist is not None and len(plist) == 0
+                    and a.get("mt5_connected") is True and a.get("broker_reconciled") is True
+                    and int(a.get("open_positions_count") or 0) == 0):
+                t.exec("DELETE FROM mt5_identity_locks WHERE identity_key=? AND account_id=?", (identity, acc["id"]))
+                t.exec("DELETE FROM leases WHERE account_id=? AND worker_id=?", (acc["id"], w["id"]))
 
         for ev in (req.json.get("events") or [])[:500]:
             l = t.one("SELECT * FROM leases WHERE account_id=?", (ev.get("account_id"),))
@@ -915,9 +999,24 @@ class Bot:
 
         if not draining and candidates:
             pending = t.all("""SELECT a.* FROM accounts a LEFT JOIN leases l ON l.account_id=a.id
-                              WHERE a.is_active=1 AND (l.account_id IS NULL OR l.expires_at<=?)
+                              WHERE a.is_active=1
+                                AND (a.desired_state='RUNNING'
+                                     OR EXISTS(SELECT 1 FROM positions p WHERE p.account_id=a.id AND p.is_open=1)
+                                     OR EXISTS(SELECT 1 FROM mt5_identity_locks il WHERE il.account_id=a.id)
+                                     OR EXISTS(SELECT 1 FROM handover_reconciliations h WHERE h.account_id=a.id))
+                                AND (l.account_id IS NULL OR l.expires_at<=?)
                               ORDER BY a.created_at,a.id""", (ts,))
             for acc in pending:
+                identity = mt5_identity_key(acc["server"], acc["login"])
+                owner = t.one("SELECT account_id FROM mt5_identity_locks WHERE identity_key=?", (identity,))
+                if owner and owner["account_id"] != acc["id"]:
+                    continue
+                if not owner:
+                    t.exec("INSERT INTO mt5_identity_locks(identity_key,account_id,acquired_at,updated_at) VALUES(?,?,?,?) ON CONFLICT(identity_key) DO NOTHING",
+                           (identity, acc["id"], ts, ts))
+                    owner = t.one("SELECT account_id FROM mt5_identity_locks WHERE identity_key=?", (identity,))
+                    if not owner or owner["account_id"] != acc["id"]:
+                        continue
                 # Re-read candidates after each assignment because loads change.
                 fresh = []
                 for worker in t.all("SELECT id,capacity,info,last_seen,revoked FROM workers WHERE revoked=0 AND last_seen>?", (ts - ttl,)):
@@ -944,11 +1043,26 @@ class Bot:
                     self.audit(t, w["id"], "lease_assigned", acc["id"], {"placement": "resource_aware", "broker_reconciliation_required": True})
 
         queued = t.one("""SELECT COUNT(*) AS n FROM accounts a LEFT JOIN leases l ON l.account_id=a.id
-                          WHERE a.is_active=1 AND (l.account_id IS NULL OR l.expires_at<=?)""", (ts,))["n"]
+                          WHERE a.is_active=1
+                            AND (a.desired_state='RUNNING'
+                                 OR EXISTS(SELECT 1 FROM positions p WHERE p.account_id=a.id AND p.is_open=1)
+                                 OR EXISTS(SELECT 1 FROM mt5_identity_locks il WHERE il.account_id=a.id)
+                                 OR EXISTS(SELECT 1 FROM handover_reconciliations h WHERE h.account_id=a.id))
+                            AND (l.account_id IS NULL OR l.expires_at<=?)""", (ts,))["n"]
         assignments, commands = [], []
         for lease in t.all("SELECT * FROM leases WHERE worker_id=? AND expires_at>?", (w["id"], ts)):
             acc = t.one("SELECT * FROM accounts WHERE id=?", (lease["account_id"],))
             if not acc: continue
+            identity = mt5_identity_key(acc["server"], acc["login"])
+            owner = t.one("SELECT account_id FROM mt5_identity_locks WHERE identity_key=?", (identity,))
+            if owner and owner["account_id"] != acc["id"]:
+                continue
+            if not owner and (acc["desired_state"] == "RUNNING" or (t.one("SELECT data FROM telemetry WHERE account_id=?", (acc["id"],)) or {}).get("data")):
+                t.exec("INSERT INTO mt5_identity_locks(identity_key,account_id,acquired_at,updated_at) VALUES(?,?,?,?) ON CONFLICT(identity_key) DO NOTHING",
+                       (identity, acc["id"], ts, ts))
+                owner = t.one("SELECT account_id FROM mt5_identity_locks WHERE identity_key=?", (identity,))
+                if not owner or owner["account_id"] != acc["id"]:
+                    continue
             allowed, reason, code = self.entries_decision(t, acc)
             pending_handover = t.one("SELECT worker_id FROM handover_reconciliations WHERE account_id=?", (acc["id"],))
             if pending_handover and pending_handover["worker_id"] == w["id"]:
@@ -1748,15 +1862,17 @@ class AccountEngine:
                     gaps = strategy_gaps()
                     reason = ("strategy_unverified: " + "; ".join(gaps)) if gaps else None
                 return ("confirmed", {"entries_enabled": True}) if reason is None else ("rejected", {"blocked_by": reason})
-            if ctype == "STOP":
+            if ctype in ("STOP", "EMERGENCY_STOP"):
                 self.local_stop = True
-                return "confirmed", {"entries_enabled": False, "open_positions_still_managed": len(self.pos)}
+                self.closing_all = False
+                return "confirmed", {"entries_enabled": False, "open_positions_still_managed": len(self.pos),
+                                      "command": ctype, "positions_closed": False}
             if ctype == "RESET":
                 self.local_stop, self.closing_all = True, False
                 self.hold_until = 0.0
                 self.sync_positions(initial=False)
                 return "confirmed", {"entries_enabled": False, "positions_reconciled": len(self.pos), "next_step": "START"}
-            if ctype in ("CLOSE_ALL", "EMERGENCY_STOP"):
+            if ctype == "CLOSE_ALL":
                 self.local_stop, self.closing_all = True, True
                 try:
                     before = len(self.b.positions(self.symbol))
@@ -2210,13 +2326,24 @@ def selftest():
         status, started = call("POST", "/api/v1/web/accounts/%s/commands" % aid, "customer-1", "customer",
                                {"type": "START", "idempotency_key": "live-start-1"})
         check("customer LIVE START accepted with valid licence and selected mode", status == 201 and started.get("status") == "created")
+        call("POST", "/api/v1/web/users/sync", "service", "admin", {"user_id": "customer-2", "is_active": True})
         duplicate_status = 0
         try:
-            call("POST", "/api/v1/web/accounts", "customer-1", "customer",
-                 {"user_id": "customer-1", "server": "broker-live", "login": "000123456", "password": "another", "mode": "live"})
+            duplicate_status, duplicate_account = call("POST", "/api/v1/web/accounts", "customer-2", "customer",
+                 {"user_id": "customer-2", "server": "broker-live", "login": "000123456", "password": "another", "mode": "live"})
         except HttpError as exc:
             duplicate_status = exc.status
-        check("duplicate MT5 account identity blocked case-insensitively", duplicate_status == 409)
+        check("same MT5 identity may be saved by another website user", duplicate_status == 201)
+        call("POST", "/api/v1/web/entitlements/sync", "service", "admin",
+             {"user_id": "customer-2", "ref": "full-2", "code": "BOSSMODE98", "activated_at": now(),
+              "expires_at": None, "revoked": False})
+        duplicate_start_status = 0
+        try:
+            call("POST", "/api/v1/web/accounts/%s/commands" % duplicate_account.get("account_id"), "customer-2", "customer",
+                 {"type": "START", "idempotency_key": "same-mt5-start"})
+        except HttpError as exc:
+            duplicate_start_status = exc.status
+        check("second customer cannot START an MT5 identity already owned by another session", duplicate_start_status == 409)
         with db.tx() as tx:
             acc = tx.one("SELECT * FROM accounts WHERE id=?", (aid,)); allowed, reason, _code = bot.entries_decision(tx, acc); view = bot.view(tx, acc)
         check("LIVE entry decision follows mode selection + START + licence", allowed and reason == "ok")
