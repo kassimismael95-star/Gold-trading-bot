@@ -50,7 +50,7 @@ import base64, collections, hashlib, hmac, json, logging, math, os, re, secrets,
 from contextlib import contextmanager
 from urllib.parse import parse_qs
 
-VERSION = "5.8.0"
+VERSION = "5.8.1"
 
 def _bool(name, default):
     v = os.environ.get(name)
@@ -546,10 +546,24 @@ class Bot:
                 raise HttpError(403, "forbidden")
             user = t.one("SELECT is_active FROM users WHERE id=?", (uid,))
             valid, code, expires = self.entitlement(t, uid)
-            trials = t.one("SELECT COUNT(*) AS n FROM entitlements WHERE user_id=? AND code='BOSSMODE01D'", (uid,))["n"]
+            trial_rows = t.all("SELECT activated_at,expires_at FROM entitlements WHERE user_id=? AND code='BOSSMODE01D' ORDER BY activated_at", (uid,))
+            trials = len(trial_rows)
+            last_trial = trial_rows[-1] if trial_rows else None
+            last_activated = float(last_trial["activated_at"]) if last_trial else None
+            last_expires = float(last_trial["expires_at"]) if last_trial and last_trial["expires_at"] is not None else None
+            cooldown_until = (last_activated + TRIAL_COOLDOWN_SECONDS) if last_activated is not None else None
+            cooldown_remaining = max(0, int(cooldown_until - now())) if cooldown_until is not None else 0
+            uses_remaining = max(0, TRIAL_MAX_ACTIVATIONS - int(trials))
+            activation_allowed = bool(uses_remaining > 0 and cooldown_remaining == 0)
             return {"active": bool(valid and user and user["is_active"]), "code": code,
                     "expires_at": expires, "trial_uses": int(trials),
-                    "trial_uses_remaining": max(0, TRIAL_MAX_ACTIVATIONS - int(trials))}
+                    "trial_uses_remaining": uses_remaining,
+                    "trial_last_activated_at": last_activated,
+                    "trial_last_expires_at": last_expires,
+                    "trial_cooldown_until": cooldown_until,
+                    "trial_cooldown_remaining_seconds": cooldown_remaining,
+                    "trial_activation_allowed": activation_allowed,
+                    "trial_activation_block_reason": ("activation_limit_reached" if uses_remaining <= 0 else "cooldown_active" if cooldown_remaining > 0 else None)}
 
         @r("POST", "/api/v1/web/users/<uid>/licence/activate", "web")
         def activate_licence(t, req, uid):
@@ -2373,6 +2387,13 @@ def selftest():
             expired_acc = tx.one("SELECT * FROM accounts WHERE id='expired-account'")
             expired_allowed, expired_reason, _ = bot.entries_decision(tx, dict(expired_acc, desired_state="RUNNING"))
         check("expired trial blocks new entries", not expired_allowed and expired_reason == "licence_invalid")
+        _trial_status, trial_meta = call("GET", "/api/v1/web/users/customer-expired/entitlement", "customer-expired", "customer")
+        check("trial status exposes last activation, expiry and remaining cooldown", 
+              trial_meta.get("trial_last_activated_at") is not None and
+              trial_meta.get("trial_last_expires_at") is not None and
+              trial_meta.get("trial_cooldown_until") is not None and
+              isinstance(trial_meta.get("trial_cooldown_remaining_seconds"), int) and
+              trial_meta.get("trial_activation_allowed") is False)
         db.conn.close()
     except Exception as exc:
         print("FAIL BOT selftest exception: %s" % exc); checks.append(("BOT selftest completed", False))
