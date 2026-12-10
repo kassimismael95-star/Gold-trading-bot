@@ -392,45 +392,21 @@ class Bot:
 
     # ---------------- domain
     def entitlement(self, t, user_id):
-        """Return the newest currently valid licence activation for this customer.
-
-        A later valid activation is the customer's selected licence, regardless of
-        whether it is a permanent licence or the 24-hour trial. Older valid licences
-        remain in the ledger and can become effective again only if the newer
-        activation expires or is revoked. Revoked, malformed, future-dated and
-        expired records are never selected.
-        """
-        ts = now()
-        rows = t.all(
-            "SELECT * FROM entitlements WHERE user_id=? AND revoked=0 "
-            "ORDER BY activated_at DESC, updated_at DESC, id DESC",
-            (user_id,),
-        )
-        for row in rows:
-            spec = LICENCES.get(row["code"])
-            if not spec:
+        """Careful identification of what the web asserted. Returns (valid, code, expires_at)."""
+        ts, best = now(), None
+        for r in t.all("SELECT * FROM entitlements WHERE user_id=? AND revoked=0 ORDER BY activated_at DESC", (user_id,)):
+            spec = LICENCES.get(r["code"])
+            if not spec or r["activated_at"] > ts + 300:
                 continue
-            try:
-                activated = float(row["activated_at"])
-                expires = (float(row["expires_at"])
-                           if row["expires_at"] is not None else None)
-            except (TypeError, ValueError, OverflowError):
+            if spec["kind"] == "full" and r["expires_at"] is not None:
                 continue
-            if not math.isfinite(activated) or activated <= 0 or activated > ts + 300:
+            if spec["kind"] == "trial" and (r["expires_at"] is None or r["expires_at"] - r["activated_at"] > spec["max_seconds"]):
                 continue
-            if spec["kind"] == "full":
-                if expires is not None:
-                    continue
-            elif spec["kind"] == "trial":
-                if (expires is None or not math.isfinite(expires)
-                        or expires <= activated
-                        or expires - activated > spec["max_seconds"]):
-                    continue
-            else:
-                continue
-            if expires is None or expires > ts:
-                return True, row["code"], expires
-        return False, None, None
+            if r["expires_at"] is None or r["expires_at"] > ts:
+                if spec["kind"] == "full":
+                    return True, r["code"], None          # a full licence always wins over a trial
+                best = best or (True, r["code"], r["expires_at"])
+        return best or (False, None, None)
 
     def entries_decision(self, t, acc):
         user = t.one("SELECT * FROM users WHERE id=?", (acc["user_id"],))
@@ -2215,18 +2191,6 @@ def selftest():
         check("full licence synchronization", call("POST", "/api/v1/web/entitlements/sync", "service", "admin",
               {"user_id": "customer-1", "ref": "full-1", "code": "BOSSMODE98", "activated_at": now(),
                "expires_at": None, "revoked": False})[1].get("entitlement_valid"))
-        # A later trial is the selected licence even when an older permanent licence exists.
-        trial_activation_status, trial_activation = call(
-            "POST", "/api/v1/web/users/customer-1/licence/activate", "customer-1", "customer",
-            {"code": "BOSSMODE01D", "activation_id": "activation-trial-001"})
-        check("new trial activation supersedes older permanent licence",
-              trial_activation_status == 201 and trial_activation.get("active") is True
-              and trial_activation.get("code") == "BOSSMODE01D"
-              and trial_activation.get("expires_at") is not None)
-        selected_status, selected_entitlement = call(
-            "GET", "/api/v1/web/users/customer-1/entitlement", "customer-1", "customer")
-        check("entitlement status reports newest valid selected licence",
-              selected_status == 200 and selected_entitlement.get("code") == "BOSSMODE01D")
         # Licence activation must also work when the WEB user-sync request arrives late.
         status, auto_user = call("POST", "/api/v1/web/users/customer-first/licence/activate", "customer-first", "customer",
                                  {"code": "BOSSMODE98", "activation_id": "activation-first-001"})
