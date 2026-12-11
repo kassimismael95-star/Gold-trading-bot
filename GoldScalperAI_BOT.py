@@ -555,8 +555,12 @@ class Bot:
             cooldown_remaining = max(0, int(cooldown_until - now())) if cooldown_until is not None else 0
             uses_remaining = max(0, TRIAL_MAX_ACTIVATIONS - int(trials))
             activation_allowed = bool(uses_remaining > 0 and cooldown_remaining == 0)
-            return {"active": bool(valid and user and user["is_active"]), "code": code,
-                    "expires_at": expires, "trial_uses": int(trials),
+            # Preserve trial context after expiry so the UI can truthfully show
+            # EXPIRED, the lifetime-use count and the remaining cooldown.
+            display_code = code or ("BOSSMODE01D" if last_trial else None)
+            display_expiry = expires if expires is not None else last_expires
+            return {"active": bool(valid and user and user["is_active"]), "code": display_code,
+                    "expires_at": display_expiry, "trial_uses": int(trials),
                     "trial_uses_remaining": uses_remaining,
                     "trial_last_activated_at": last_activated,
                     "trial_last_expires_at": last_expires,
@@ -790,11 +794,29 @@ class Bot:
 
         @r("GET", "/api/v1/web/admin/workers", "webadmin")
         def a_workers(t, req):
-            ws = t.all("SELECT id,installation_id,version,hostname,capacity,revoked,info,last_seen,created_at FROM workers")
+            current = now()
+            # Heartbeats are emitted every few seconds. A connector is ACTIVE only
+            # when an authenticated heartbeat was received recently and it is not revoked.
+            freshness = max(20.0, float(HEARTBEAT_SECONDS) * 3.0)
+            ws = t.all("SELECT id,installation_id,version,hostname,capacity,revoked,info,last_seen,created_at FROM workers ORDER BY created_at DESC")
             for w in ws:
                 w["info"] = json.loads(w["info"]) if w["info"] else None
-                w["active_leases"] = t.one("SELECT COUNT(*) AS n FROM leases WHERE worker_id=? AND expires_at>?", (w["id"], now()))["n"]
-            return {"workers": ws}
+                age = max(0.0, current - float(w["last_seen"])) if w.get("last_seen") is not None else None
+                w["last_heartbeat_age_seconds"] = age
+                w["active"] = bool(not w["revoked"] and age is not None and age <= freshness)
+                w["active_leases"] = t.one("SELECT COUNT(*) AS n FROM leases WHERE worker_id=? AND expires_at>?", (w["id"], current))["n"]
+                rows = t.all("SELECT a.id AS account_id,a.user_id,a.broker,a.server,a.login,a.mode,l.expires_at AS lease_expires_at FROM leases l JOIN accounts a ON a.id=l.account_id WHERE l.worker_id=? ORDER BY a.created_at", (w["id"],))
+                w["assigned_accounts"] = rows
+                w["assigned_account_count"] = len(rows)
+            return {"workers": ws, "active_count": sum(1 for w in ws if w["active"]), "inactive_count": sum(1 for w in ws if not w["active"]), "heartbeat_freshness_seconds": freshness}
+
+        @r("GET", "/api/v1/web/admin/connectors", "webadmin")
+        def a_connectors(t, req):
+            # Same trusted administrator role as all other BOT administration APIs.
+            result = a_workers(t, req)
+            return {"connectors": result["workers"], "active_count": result["active_count"],
+                    "inactive_count": result["inactive_count"],
+                    "heartbeat_freshness_seconds": result["heartbeat_freshness_seconds"]}
 
         @r("POST", "/api/v1/web/admin/accounts/<acc_id>/commands", "webadmin")
         def a_cmd(t, req, acc_id):
