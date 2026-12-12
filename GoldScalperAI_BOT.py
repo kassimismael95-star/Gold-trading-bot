@@ -129,10 +129,6 @@ SCHEMA = [
 """CREATE TABLE IF NOT EXISTS workers(id TEXT PRIMARY KEY, installation_id TEXT UNIQUE NOT NULL, token_hash TEXT NOT NULL,
  version TEXT, hostname TEXT, capacity INTEGER NOT NULL DEFAULT 1, revoked INTEGER NOT NULL DEFAULT 0, info TEXT,
  last_seen DOUBLE PRECISION, created_at DOUBLE PRECISION NOT NULL)""",
-"""CREATE TABLE IF NOT EXISTS connector_log_events(worker_id TEXT NOT NULL, event_id TEXT NOT NULL, source TEXT NOT NULL,
- seq TEXT NOT NULL, content TEXT NOT NULL, event_ts DOUBLE PRECISION NOT NULL, received_at DOUBLE PRECISION NOT NULL,
- PRIMARY KEY(worker_id,event_id))""",
-"CREATE INDEX IF NOT EXISTS ix_connector_logs_worker_received ON connector_log_events(worker_id,received_at)",
 """CREATE TABLE IF NOT EXISTS leases(account_id TEXT PRIMARY KEY, worker_id TEXT NOT NULL, assigned_at DOUBLE PRECISION NOT NULL,
  expires_at DOUBLE PRECISION NOT NULL)""",
 """CREATE TABLE IF NOT EXISTS mt5_identity_locks(identity_key TEXT PRIMARY KEY, account_id TEXT NOT NULL, acquired_at DOUBLE PRECISION NOT NULL, updated_at DOUBLE PRECISION NOT NULL)""",
@@ -192,43 +188,7 @@ class DB:
                     self.conn.rollback()
                     raise
     def init(self):
-        """Initialize schema, retrying a complete PostgreSQL migration on deadlock.
-
-        The advisory lock serializes current BOT versions. During Render rolling
-        deploys, however, an older process may still be finishing startup without
-        taking that lock. PostgreSQL can then abort one migration with SQLSTATE
-        40P01. The transaction is rolled back by DB.tx(); retry the WHOLE migration
-        in a fresh transaction instead of leaving the BOT permanently uninitialized.
-        """
-        if not self.pg:
-            self._init_once()
-            return
-
-        max_attempts = 8
-        for attempt in range(max_attempts):
-            try:
-                self._init_once()
-                return
-            except Exception as exc:
-                sqlstate = getattr(exc, "sqlstate", None)
-                retryable = sqlstate in ("40P01", "40001", "55P03")
-                if not retryable or attempt == max_attempts - 1:
-                    raise
-                delay = min(4.0, 0.25 * (2 ** attempt))
-                logging.warning(
-                    "BOT_DB_INIT_RETRY attempt=%s/%s sqlstate=%s wait_seconds=%.2f",
-                    attempt + 1, max_attempts, sqlstate, delay,
-                )
-                time.sleep(delay)
-
-    def _init_once(self):
-        # Always acquire the transaction-scoped advisory lock BEFORE any DDL.
-        # This serializes schema changes across current BOT processes/instances.
-        # Each attempt runs in its own transaction; a PostgreSQL deadlock rolls
-        # that transaction back before init() starts the next attempt.
         with self.tx() as t:
-            if self.pg:
-                t.exec("SELECT pg_advisory_xact_lock(731943)")
             for statement in SCHEMA:
                 t.exec(statement)
             # Preserve customer email from the trusted WEB identity for the admin licence roster.
@@ -585,14 +545,6 @@ class Bot:
     def _routes(self):
         r, cfg = self.route, self.cfg
 
-        @r("GET", "/", "none")
-        def root_health(t, req):
-            return {"status": "ok", "service": "gold-scalper-bot", "version": VERSION}
-
-        @r("HEAD", "/", "none")
-        def root_health_head(t, req):
-            return {"status": "ok", "service": "gold-scalper-bot", "version": VERSION}
-
         @r("GET", "/health", "none")
         def health(t, req):
             return {"status": "ok", "version": VERSION}
@@ -916,13 +868,6 @@ class Bot:
             ws = t.all("SELECT id,installation_id,version,hostname,capacity,revoked,info,last_seen,created_at FROM workers ORDER BY created_at DESC")
             for w in ws:
                 w["info"] = json.loads(w["info"]) if w["info"] else None
-                if w["info"] is None: w["info"] = {}
-                replicated = t.all("SELECT source,content,event_ts FROM connector_log_events WHERE worker_id=? ORDER BY received_at DESC LIMIT 500", (w["id"],))
-                replicated.reverse()
-                if replicated:
-                    w["info"]["connector_logs"] = ["[%s] %s" % (x["source"], x["content"]) for x in replicated]
-                    w["info"]["connector_logs_generated_at"] = replicated[-1]["event_ts"]
-                    w["info"]["connector_logs_replication"] = "append_only_acknowledged"
                 age = max(0.0, current - float(w["last_seen"])) if w.get("last_seen") is not None else None
                 w["last_heartbeat_age_seconds"] = age
                 w["active"] = bool(not w["revoked"] and age is not None and age <= freshness)
@@ -1015,46 +960,6 @@ class Bot:
         @r("GET", "/api/v1/engine/config", "worker")
         def w_config(t, req):
             return engine_config()
-
-        @r("POST", "/api/v1/workers/logs/batch", "worker")
-        def ingest_connector_logs(t, req):
-            rows = req.json.get("events")
-            if not isinstance(rows, list) or len(rows) > 250:
-                raise HttpError(400, "events must be an array of at most 250 log records")
-            accepted, rejected = [], 0
-            for item in rows:
-                if not isinstance(item, dict):
-                    rejected += 1; continue
-                eid = str(item.get("event_id") or "")
-                source = str(item.get("source") or "connector")[:120]
-                seq = str(item.get("seq") or "")[:200]
-                content = str(item.get("content") or "")
-                try: event_ts = float(item.get("ts") or now())
-                except (TypeError, ValueError): event_ts = now()
-                if not re.fullmatch(r"[a-fA-F0-9]{32,64}", eid) or not seq or len(content) > 12000:
-                    rejected += 1; continue
-                # Idempotent insert: retries after a lost HTTP response cannot duplicate rows.
-                t.exec("INSERT INTO connector_log_events(worker_id,event_id,source,seq,content,event_ts,received_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(worker_id,event_id) DO NOTHING",
-                       (req.worker["id"], eid, source, seq, content, event_ts, now()))
-                accepted.append(eid)
-            return {"accepted_event_ids": accepted, "accepted_count": len(accepted), "rejected_count": rejected}
-
-        @r("GET", "/api/v1/web/admin/workers/<wid>/logs", "webadmin")
-        def admin_connector_logs(t, req, wid):
-            if not t.one("SELECT id FROM workers WHERE id=?", (wid,)):
-                raise HttpError(404, "connector not found")
-            try: before = float(req.query.get("before", now()+1))
-            except (TypeError, ValueError): before = now()+1
-            before_id = str(req.query.get("before_id", ""))[:64]
-            try: limit = min(500, max(1, int(req.query.get("limit", 200))))
-            except (TypeError, ValueError): limit = 200
-            if before_id:
-                rows = t.all("SELECT event_id,source,seq,content,event_ts,received_at FROM connector_log_events WHERE worker_id=? AND (received_at<? OR (received_at=? AND event_id<?)) ORDER BY received_at DESC,event_id DESC LIMIT ?", (wid,before,before,before_id,limit))
-            else:
-                rows = t.all("SELECT event_id,source,seq,content,event_ts,received_at FROM connector_log_events WHERE worker_id=? AND received_at<? ORDER BY received_at DESC,event_id DESC LIMIT ?", (wid,before,limit))
-            rows.reverse()
-            return {"logs": rows, "next_before": rows[0]["received_at"] if rows else None,
-                    "next_before_id": rows[0]["event_id"] if rows else None}
 
         @r("POST", "/api/v1/workers/heartbeat", "worker")
         def w_hb(t, req):
@@ -2466,17 +2371,10 @@ class Supervisor:
 
 
 _app = None
-# Gunicorn runs multiple request threads in one process. Without this lock, two
-# first requests can both observe _app is None and construct Bot()/run DB.init()
-# simultaneously. The PostgreSQL advisory lock in DB.init also protects against
-# other processes/instances; this lock prevents duplicate construction locally.
-_app_init_lock = threading.Lock()
 def get_app():
     global _app
     if _app is None:
-        with _app_init_lock:
-            if _app is None:
-                _app = Bot()
+        _app = Bot()
     return _app
 
 def app(environ, start_response):
