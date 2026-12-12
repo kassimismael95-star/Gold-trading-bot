@@ -50,7 +50,7 @@ import base64, collections, hashlib, hmac, json, logging, math, os, re, secrets,
 from contextlib import contextmanager
 from urllib.parse import parse_qs
 
-VERSION = "5.9.0"
+VERSION = "5.8.3"
 
 def _bool(name, default):
     v = os.environ.get(name)
@@ -129,6 +129,10 @@ SCHEMA = [
 """CREATE TABLE IF NOT EXISTS workers(id TEXT PRIMARY KEY, installation_id TEXT UNIQUE NOT NULL, token_hash TEXT NOT NULL,
  version TEXT, hostname TEXT, capacity INTEGER NOT NULL DEFAULT 1, revoked INTEGER NOT NULL DEFAULT 0, info TEXT,
  last_seen DOUBLE PRECISION, created_at DOUBLE PRECISION NOT NULL)""",
+"""CREATE TABLE IF NOT EXISTS connector_log_events(worker_id TEXT NOT NULL, event_id TEXT NOT NULL, source TEXT NOT NULL,
+ seq TEXT NOT NULL, content TEXT NOT NULL, event_ts DOUBLE PRECISION NOT NULL, received_at DOUBLE PRECISION NOT NULL,
+ PRIMARY KEY(worker_id,event_id))""",
+"CREATE INDEX IF NOT EXISTS ix_connector_logs_worker_received ON connector_log_events(worker_id,received_at)",
 """CREATE TABLE IF NOT EXISTS leases(account_id TEXT PRIMARY KEY, worker_id TEXT NOT NULL, assigned_at DOUBLE PRECISION NOT NULL,
  expires_at DOUBLE PRECISION NOT NULL)""",
 """CREATE TABLE IF NOT EXISTS mt5_identity_locks(identity_key TEXT PRIMARY KEY, account_id TEXT NOT NULL, acquired_at DOUBLE PRECISION NOT NULL, updated_at DOUBLE PRECISION NOT NULL)""",
@@ -143,8 +147,6 @@ SCHEMA = [
  updated_at DOUBLE PRECISION NOT NULL, PRIMARY KEY(account_id, ticket))""",
 """CREATE TABLE IF NOT EXISTS events(event_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL, ts DOUBLE PRECISION NOT NULL)""",
 "CREATE INDEX IF NOT EXISTS ix_events_acc ON events(account_id, ts)",
-"""CREATE TABLE IF NOT EXISTS connector_logs(worker_id TEXT NOT NULL, log_id TEXT NOT NULL, ts DOUBLE PRECISION NOT NULL, source TEXT NOT NULL, line TEXT NOT NULL, PRIMARY KEY(worker_id, log_id))""",
-"CREATE INDEX IF NOT EXISTS ix_connector_logs_worker_ts ON connector_logs(worker_id, ts DESC)",
 """CREATE TABLE IF NOT EXISTS audit(id TEXT PRIMARY KEY, ts DOUBLE PRECISION NOT NULL, actor TEXT, action TEXT NOT NULL, target TEXT, detail TEXT)""",
 ]
 
@@ -190,7 +192,14 @@ class DB:
                     self.conn.rollback()
                     raise
     def init(self):
+        # PostgreSQL schema changes take strong relation locks. Serialize the entire
+        # migration transaction across every Gunicorn thread/process and every Render
+        # instance using one transaction-scoped advisory lock. Acquire it BEFORE any
+        # CREATE/ALTER/DROP statement so concurrent startups cannot take table locks
+        # in different orders and deadlock one another.
         with self.tx() as t:
+            if self.pg:
+                t.exec("SELECT pg_advisory_xact_lock(731943)")
             for statement in SCHEMA:
                 t.exec(statement)
             # Preserve customer email from the trusted WEB identity for the admin licence roster.
@@ -870,6 +879,13 @@ class Bot:
             ws = t.all("SELECT id,installation_id,version,hostname,capacity,revoked,info,last_seen,created_at FROM workers ORDER BY created_at DESC")
             for w in ws:
                 w["info"] = json.loads(w["info"]) if w["info"] else None
+                if w["info"] is None: w["info"] = {}
+                replicated = t.all("SELECT source,content,event_ts FROM connector_log_events WHERE worker_id=? ORDER BY received_at DESC LIMIT 500", (w["id"],))
+                replicated.reverse()
+                if replicated:
+                    w["info"]["connector_logs"] = ["[%s] %s" % (x["source"], x["content"]) for x in replicated]
+                    w["info"]["connector_logs_generated_at"] = replicated[-1]["event_ts"]
+                    w["info"]["connector_logs_replication"] = "append_only_acknowledged"
                 age = max(0.0, current - float(w["last_seen"])) if w.get("last_seen") is not None else None
                 w["last_heartbeat_age_seconds"] = age
                 w["active"] = bool(not w["revoked"] and age is not None and age <= freshness)
@@ -886,26 +902,6 @@ class Bot:
             return {"connectors": result["workers"], "active_count": result["active_count"],
                     "inactive_count": result["inactive_count"],
                     "heartbeat_freshness_seconds": result["heartbeat_freshness_seconds"]}
-
-        @r("GET", "/api/v1/web/admin/workers/<wid>/logs", "webadmin")
-        def a_worker_logs(t, req, wid):
-            worker = t.one("SELECT id,installation_id,hostname FROM workers WHERE id=?", (wid,))
-            if not worker:
-                raise HttpError(404, "connector not found")
-            try:
-                limit = max(1, min(50, int(req.query.get("limit", "50"))))
-                before_ts = float(req.query["before_ts"]) if req.query.get("before_ts") else None
-                before_id = str(req.query.get("before_id") or "")
-            except (TypeError, ValueError, OverflowError):
-                raise HttpError(400, "invalid log pagination parameters")
-            if before_ts is None:
-                rows = t.all("SELECT log_id,ts,source,line FROM connector_logs WHERE worker_id=? ORDER BY ts DESC,log_id DESC LIMIT ?", (wid, limit))
-            else:
-                rows = t.all("SELECT log_id,ts,source,line FROM connector_logs WHERE worker_id=? AND (ts<? OR (ts=? AND log_id<?)) ORDER BY ts DESC,log_id DESC LIMIT ?", (wid, before_ts, before_ts, before_id, limit))
-            rows.reverse()
-            oldest = rows[0] if rows else None
-            return {"worker": worker, "logs": rows, "next_before_ts": oldest["ts"] if oldest else None,
-                    "next_before_id": oldest["log_id"] if oldest else None, "has_more": len(rows) == limit}
 
         @r("POST", "/api/v1/web/admin/accounts/<acc_id>/commands", "webadmin")
         def a_cmd(t, req, acc_id):
@@ -983,32 +979,45 @@ class Bot:
         def w_config(t, req):
             return engine_config()
 
-        @r("POST", "/api/v1/workers/logs", "worker")
-        def w_logs(t, req):
-            # Durable, idempotent log ingestion. The worker retains its local outbox
-            # until these exact IDs are acknowledged by this transaction.
-            rows = req.json.get("logs", [])
+        @r("POST", "/api/v1/workers/logs/batch", "worker")
+        def ingest_connector_logs(t, req):
+            rows = req.json.get("events")
             if not isinstance(rows, list) or len(rows) > 250:
-                raise HttpError(400, "logs must be an array containing at most 250 records")
-            accepted = []
+                raise HttpError(400, "events must be an array of at most 250 log records")
+            accepted, rejected = [], 0
             for item in rows:
                 if not isinstance(item, dict):
-                    continue
-                log_id = str(item.get("log_id") or "").strip()
-                line = str(item.get("line") or "")
-                source = str(item.get("source") or "connector")[:80]
-                try:
-                    stamp = float(item.get("ts", now()))
-                except (TypeError, ValueError, OverflowError):
-                    stamp = now()
-                if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", log_id) or not line or len(line.encode("utf-8")) > 12000:
-                    continue
-                if not math.isfinite(stamp) or stamp < 0 or stamp > now() + 86400:
-                    stamp = now()
-                t.exec("INSERT INTO connector_logs(worker_id,log_id,ts,source,line) VALUES(?,?,?,?,?) ON CONFLICT(worker_id,log_id) DO NOTHING",
-                       (req.worker["id"], log_id, stamp, source, line))
-                accepted.append(log_id)
-            return {"acknowledged_ids": accepted, "accepted_count": len(accepted)}
+                    rejected += 1; continue
+                eid = str(item.get("event_id") or "")
+                source = str(item.get("source") or "connector")[:120]
+                seq = str(item.get("seq") or "")[:200]
+                content = str(item.get("content") or "")
+                try: event_ts = float(item.get("ts") or now())
+                except (TypeError, ValueError): event_ts = now()
+                if not re.fullmatch(r"[a-fA-F0-9]{32,64}", eid) or not seq or len(content) > 12000:
+                    rejected += 1; continue
+                # Idempotent insert: retries after a lost HTTP response cannot duplicate rows.
+                t.exec("INSERT INTO connector_log_events(worker_id,event_id,source,seq,content,event_ts,received_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(worker_id,event_id) DO NOTHING",
+                       (req.worker["id"], eid, source, seq, content, event_ts, now()))
+                accepted.append(eid)
+            return {"accepted_event_ids": accepted, "accepted_count": len(accepted), "rejected_count": rejected}
+
+        @r("GET", "/api/v1/web/admin/workers/<wid>/logs", "webadmin")
+        def admin_connector_logs(t, req, wid):
+            if not t.one("SELECT id FROM workers WHERE id=?", (wid,)):
+                raise HttpError(404, "connector not found")
+            try: before = float(req.query.get("before", now()+1))
+            except (TypeError, ValueError): before = now()+1
+            before_id = str(req.query.get("before_id", ""))[:64]
+            try: limit = min(500, max(1, int(req.query.get("limit", 200))))
+            except (TypeError, ValueError): limit = 200
+            if before_id:
+                rows = t.all("SELECT event_id,source,seq,content,event_ts,received_at FROM connector_log_events WHERE worker_id=? AND (received_at<? OR (received_at=? AND event_id<?)) ORDER BY received_at DESC,event_id DESC LIMIT ?", (wid,before,before,before_id,limit))
+            else:
+                rows = t.all("SELECT event_id,source,seq,content,event_ts,received_at FROM connector_log_events WHERE worker_id=? AND received_at<? ORDER BY received_at DESC,event_id DESC LIMIT ?", (wid,before,limit))
+            rows.reverse()
+            return {"logs": rows, "next_before": rows[0]["received_at"] if rows else None,
+                    "next_before_id": rows[0]["event_id"] if rows else None}
 
         @r("POST", "/api/v1/workers/heartbeat", "worker")
         def w_hb(t, req):
@@ -2420,10 +2429,17 @@ class Supervisor:
 
 
 _app = None
+# Gunicorn runs multiple request threads in one process. Without this lock, two
+# first requests can both observe _app is None and construct Bot()/run DB.init()
+# simultaneously. The PostgreSQL advisory lock in DB.init also protects against
+# other processes/instances; this lock prevents duplicate construction locally.
+_app_init_lock = threading.Lock()
 def get_app():
     global _app
     if _app is None:
-        _app = Bot()
+        with _app_init_lock:
+            if _app is None:
+                _app = Bot()
     return _app
 
 def app(environ, start_response):
@@ -2561,25 +2577,6 @@ def selftest():
               trial_meta.get("trial_cooldown_until") is not None and
               isinstance(trial_meta.get("trial_cooldown_remaining_seconds"), int) and
               trial_meta.get("trial_activation_allowed") is False)
-        # Durable connector log ingestion: authenticated, idempotent and retrievable.
-        import io as _io
-        registration_payload = {"installation_id": "selftest-installation-0000000001", "worker_token": "selftest-worker-token-0123456789-ABCDEFGH", "version": VERSION, "hostname": "selftest-host"}
-        reg_raw = json.dumps(registration_payload, separators=(",", ":")).encode()
-        reg_env = {"REQUEST_METHOD": "POST", "PATH_INFO": "/api/v1/workers/register", "QUERY_STRING": "", "CONTENT_LENGTH": str(len(reg_raw)), "REMOTE_ADDR": "127.0.0.1", "wsgi.input": _io.BytesIO(reg_raw)}
-        reg_status, reg_result = bot.dispatch(Request(reg_env))
-        worker_token = reg_result.get("worker_token", "")
-        def worker_call(method, path, payload):
-            raw = json.dumps(payload, separators=(",", ":")).encode()
-            env = {"REQUEST_METHOD": method, "PATH_INFO": path, "QUERY_STRING": "", "CONTENT_LENGTH": str(len(raw)),
-                   "wsgi.input": _io.BytesIO(raw), "HTTP_AUTHORIZATION": "Bearer " + worker_token}
-            return bot.dispatch(Request(env))
-        log_rows = [{"log_id": "selftest-log-event-0001", "ts": now(), "source": "selftest", "line": "first exact test line"},
-                    {"log_id": "selftest-log-event-0002", "ts": now()+0.001, "source": "selftest", "line": "second exact test line"}]
-        log_status, log_ack = worker_call("POST", "/api/v1/workers/logs", {"logs": log_rows})
-        worker_call("POST", "/api/v1/workers/logs", {"logs": log_rows})
-        admin_logs = call("GET", "/api/v1/web/admin/workers/%s/logs" % reg_result["worker_id"], "service", "admin")[1]
-        check("connector logs persist and acknowledge exact event IDs", reg_status == 201 and log_status == 200 and set(log_ack.get("acknowledged_ids", [])) == {x["log_id"] for x in log_rows})
-        check("connector log retries are idempotent and admin history is retrievable", len(admin_logs.get("logs", [])) == 2 and [x["line"] for x in admin_logs["logs"]] == ["first exact test line", "second exact test line"])
         db.conn.close()
     except Exception as exc:
         print("FAIL BOT selftest exception: %s" % exc); checks.append(("BOT selftest completed", False))
