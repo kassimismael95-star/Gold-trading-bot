@@ -50,7 +50,7 @@ import base64, collections, hashlib, hmac, json, logging, math, os, re, secrets,
 from contextlib import contextmanager
 from urllib.parse import parse_qs
 
-VERSION = "5.8.1"
+VERSION = "5.8.3"
 
 def _bool(name, default):
     v = os.environ.get(name)
@@ -112,7 +112,7 @@ def engine_config():
     return cfg
 
 SCHEMA = [
-"""CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, is_active INTEGER NOT NULL DEFAULT 1,
+"""CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, email TEXT, is_active INTEGER NOT NULL DEFAULT 1,
  created_at DOUBLE PRECISION NOT NULL, updated_at DOUBLE PRECISION NOT NULL)""",
 """CREATE TABLE IF NOT EXISTS entitlements(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, ref TEXT NOT NULL, code TEXT NOT NULL,
  kind TEXT NOT NULL, activated_at DOUBLE PRECISION NOT NULL, expires_at DOUBLE PRECISION, revoked INTEGER NOT NULL DEFAULT 0,
@@ -120,6 +120,9 @@ SCHEMA = [
 """CREATE TABLE IF NOT EXISTS activation_requests(user_id TEXT NOT NULL, activation_id TEXT NOT NULL, code TEXT NOT NULL,
  entitlement_ref TEXT NOT NULL, activated_at DOUBLE PRECISION NOT NULL, expires_at DOUBLE PRECISION,
  PRIMARY KEY(user_id, activation_id))""",
+"""CREATE TABLE IF NOT EXISTS licence_user_access(user_id TEXT NOT NULL, code TEXT NOT NULL,
+ allowed INTEGER NOT NULL DEFAULT 1, updated_at DOUBLE PRECISION NOT NULL, updated_by TEXT,
+ PRIMARY KEY(user_id, code))""",
 """CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, broker TEXT, server TEXT NOT NULL,
  login TEXT NOT NULL, enc_password TEXT NOT NULL, mode TEXT NOT NULL, symbol_hint TEXT, desired_state TEXT NOT NULL DEFAULT 'STOPPED',
  mode_mismatch INTEGER NOT NULL DEFAULT 0, is_active INTEGER NOT NULL DEFAULT 1, created_at DOUBLE PRECISION NOT NULL)""",
@@ -188,6 +191,13 @@ class DB:
         with self.tx() as t:
             for statement in SCHEMA:
                 t.exec(statement)
+            # Preserve customer email from the trusted WEB identity for the admin licence roster.
+            if self.pg:
+                t.exec("ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT")
+            else:
+                user_columns = {row[1] for row in self.conn.execute("PRAGMA table_info(users)").fetchall()}
+                if "email" not in user_columns:
+                    t.exec("ALTER TABLE users ADD COLUMN email TEXT")
             # Upgrade older SQLite databases that enforced a global (server, login)
             # uniqueness rule. The new rule permits multiple customer records while
             # execution ownership is serialized by mt5_identity_locks.
@@ -415,10 +425,17 @@ class Bot:
         req.actor, req.role = actor, role
 
     # ---------------- domain
+    def licence_user_allowed(self, t, user_id, code):
+        """Per-user, per-code administrative access. Missing row means default allowed."""
+        row = t.one("SELECT allowed FROM licence_user_access WHERE user_id=? AND code=?", (user_id, code))
+        return row is None or bool(row["allowed"])
+
     def entitlement(self, t, user_id):
-        """Careful identification of what the web asserted. Returns (valid, code, expires_at)."""
+        """Return only an entitlement that is valid and not individually restricted."""
         ts, best = now(), None
         for r in t.all("SELECT * FROM entitlements WHERE user_id=? AND revoked=0 ORDER BY activated_at DESC", (user_id,)):
+            if not self.licence_user_allowed(t, user_id, r["code"]):
+                continue
             spec = LICENCES.get(r["code"])
             if not spec or r["activated_at"] > ts + 300:
                 continue
@@ -580,6 +597,8 @@ class Bot:
             code = str(req.json["code"]).strip().upper()
             if code not in LICENCES:
                 raise HttpError(400, "licence code not recognised by the bot")
+            if not self.licence_user_allowed(t, uid, code):
+                raise HttpError(403, "this user has been restricted from using this licence; contact the administrator")
             # The signed WEB backend is the identity authority. A first-time customer
             # may reach licence activation before the separate users/sync call arrives.
             # Create only a genuinely missing user here; never reactivate an existing
@@ -622,11 +641,12 @@ class Bot:
         def users_sync(t, req):
             self.need(req, "user_id")
             uid, active = str(req.json["user_id"]), 1 if req.json.get("is_active", True) else 0
+            email = str(req.json.get("email") or "").strip().lower()[:320] or None
             if t.one("SELECT id FROM users WHERE id=?", (uid,)):
-                t.exec("UPDATE users SET is_active=?, updated_at=? WHERE id=?", (active, now(), uid))
+                t.exec("UPDATE users SET is_active=?, email=COALESCE(?,email), updated_at=? WHERE id=?", (active, email, now(), uid))
             else:
-                t.exec("INSERT INTO users(id,is_active,created_at,updated_at) VALUES(?,?,?,?)", (uid, active, now(), now()))
-            self.audit(t, req.actor, "user_sync", uid, {"is_active": bool(active)})
+                t.exec("INSERT INTO users(id,email,is_active,created_at,updated_at) VALUES(?,?,?,?,?)", (uid, email, active, now(), now()))
+            self.audit(t, req.actor, "user_sync", uid, {"is_active": bool(active), "email_present": bool(email)})
             return {"ok": True}
 
         @r("POST", "/api/v1/web/entitlements/sync", "webadmin")
@@ -786,7 +806,54 @@ class Bot:
 
         @r("GET", "/api/v1/web/admin/entitlements", "webadmin")
         def a_ent(t, req):
-            return {"entitlements": t.all("SELECT * FROM entitlements ORDER BY activated_at DESC LIMIT 500")}
+            rows = t.all("""SELECT e.id,e.user_id,u.email AS user_email,u.is_active AS user_active,
+                                  e.ref,e.code,e.kind,e.activated_at,e.expires_at,e.revoked,e.updated_at
+                           FROM entitlements e LEFT JOIN users u ON u.id=e.user_id
+                           WHERE e.code IN ('BOSSMODE98','BOSSMODE99','BOSSMODE01D')
+                           ORDER BY e.activated_at DESC LIMIT 2000""")
+            ts = now()
+            for row in rows:
+                access_allowed = self.licence_user_allowed(t, row["user_id"], row["code"])
+                row["access_allowed"] = bool(access_allowed)
+                row["active"] = bool(access_allowed and not row["revoked"] and row.get("user_active") and
+                                     (row.get("expires_at") is None or float(row["expires_at"]) > ts))
+                row["status"] = "ACTIVE" if row["active"] else ("RESTRICTED" if (not access_allowed or row["revoked"]) else "EXPIRED_OR_DISABLED")
+            return {"entitlements": rows, "licence_codes": sorted(LICENCES)}
+
+        @r("POST", "/api/v1/web/admin/entitlements/<uid>/<code>/access", "webadmin")
+        def a_entitlement_access(t, req, uid, code):
+            code = str(code or "").upper()
+            if code not in LICENCES:
+                raise HttpError(400, "licence code not recognised")
+            allowed = req.json.get("allowed")
+            if not isinstance(allowed, bool):
+                raise HttpError(400, "allowed must be true or false")
+            user = t.one("SELECT id,is_active FROM users WHERE id=?", (uid,))
+            if not user:
+                raise HttpError(404, "licence user not found")
+            matching = t.all("SELECT id,expires_at,activated_at FROM entitlements WHERE user_id=? AND code=?", (uid, code))
+            if not matching:
+                raise HttpError(404, "this user has no activation for that licence")
+            ts = now()
+            if allowed:
+                valid_rows = [x for x in matching if x.get("expires_at") is None or float(x["expires_at"]) > ts]
+                if not user["is_active"] or not valid_rows:
+                    raise HttpError(409, "cannot allow this licence: the user is disabled or all activations have expired")
+                t.exec("INSERT INTO licence_user_access(user_id,code,allowed,updated_at,updated_by) VALUES(?,?,1,?,?) ON CONFLICT(user_id,code) DO UPDATE SET allowed=1,updated_at=excluded.updated_at,updated_by=excluded.updated_by",
+                       (uid, code, ts, req.actor))
+                t.exec("UPDATE entitlements SET revoked=0, updated_at=? WHERE user_id=? AND code=? AND (expires_at IS NULL OR expires_at>?)",
+                       (ts, uid, code, ts))
+                action = "licence_user_allowed"
+            else:
+                # Persist the deny independently of entitlement rows. This also blocks
+                # a customer from bypassing restriction by submitting a new activation ID.
+                t.exec("INSERT INTO licence_user_access(user_id,code,allowed,updated_at,updated_by) VALUES(?,?,0,?,?) ON CONFLICT(user_id,code) DO UPDATE SET allowed=0,updated_at=excluded.updated_at,updated_by=excluded.updated_by",
+                       (uid, code, ts, req.actor))
+                t.exec("UPDATE entitlements SET revoked=1, updated_at=? WHERE user_id=? AND code=? AND revoked=0",
+                       (ts, uid, code))
+                action = "licence_user_restricted"
+            self.audit(t, req.actor, action, uid, {"code": code, "allowed": allowed, "matched_activations": len(matching)})
+            return {"user_id": uid, "code": code, "allowed": allowed, "updated": len(matching)}
 
         @r("GET", "/api/v1/web/admin/audit", "webadmin")
         def a_audit(t, req):
@@ -2343,6 +2410,35 @@ def selftest():
         check("full licence synchronization", call("POST", "/api/v1/web/entitlements/sync", "service", "admin",
               {"user_id": "customer-1", "ref": "full-1", "code": "BOSSMODE98", "activated_at": now(),
                "expires_at": None, "revoked": False})[1].get("entitlement_valid"))
+        # A restriction is persistent for the exact customer+code and cannot be
+        # bypassed by requesting a fresh activation ID or syncing another entitlement.
+        call("POST", "/api/v1/web/admin/entitlements/customer-1/BOSSMODE98/access", "service", "admin", {"allowed": False})
+        with db.tx() as tx:
+            denied_entitlement = bot.entitlement(tx, "customer-1")[0]
+        reactivation_status = 0
+        try:
+            call("POST", "/api/v1/web/users/customer-1/licence/activate", "customer-1", "customer",
+                 {"code": "BOSSMODE98", "activation_id": "activation-after-restrict-001"})
+        except HttpError as exc:
+            reactivation_status = exc.status
+        check("restricted user cannot bypass restriction with a new activation ID", not denied_entitlement and reactivation_status == 403)
+        call("POST", "/api/v1/web/entitlements/sync", "service", "admin",
+             {"user_id": "customer-1", "ref": "full-2-after-restrict", "code": "BOSSMODE98",
+              "activated_at": now(), "expires_at": None, "revoked": False})
+        with db.tx() as tx:
+            synced_still_denied = not bot.entitlement(tx, "customer-1")[0]
+        check("entitlement synchronization cannot override individual restriction", synced_still_denied)
+        call("POST", "/api/v1/web/users/sync", "service", "admin", {"user_id": "customer-other", "is_active": True})
+        call("POST", "/api/v1/web/entitlements/sync", "service", "admin",
+             {"user_id": "customer-other", "ref": "other-full-1", "code": "BOSSMODE98",
+              "activated_at": now(), "expires_at": None, "revoked": False})
+        with db.tx() as tx:
+            other_user_still_allowed = bot.entitlement(tx, "customer-other")[0]
+        check("restricting one customer does not affect another customer using the same code", other_user_still_allowed)
+        call("POST", "/api/v1/web/admin/entitlements/customer-1/BOSSMODE98/access", "service", "admin", {"allowed": True})
+        with db.tx() as tx:
+            restored_entitlement = bot.entitlement(tx, "customer-1")[0]
+        check("allow restores an existing valid activation", restored_entitlement)
         # Licence activation must also work when the WEB user-sync request arrives late.
         status, auto_user = call("POST", "/api/v1/web/users/customer-first/licence/activate", "customer-first", "customer",
                                  {"code": "BOSSMODE98", "activation_id": "activation-first-001"})
