@@ -50,7 +50,7 @@ import base64, collections, hashlib, hmac, json, logging, math, os, re, secrets,
 from contextlib import contextmanager
 from urllib.parse import parse_qs
 
-VERSION = "5.8.4"
+VERSION = "5.8.9"
 CONNECTOR_ENGINE_PROTOCOL = 1
 
 def _bool(name, default):
@@ -933,6 +933,39 @@ class Bot:
                 rows = t.all("SELECT a.id AS account_id,a.user_id,a.broker,a.server,a.login,a.mode,l.expires_at AS lease_expires_at FROM leases l JOIN accounts a ON a.id=l.account_id WHERE l.worker_id=? ORDER BY a.created_at", (w["id"],))
                 w["assigned_accounts"] = rows
                 w["assigned_account_count"] = len(rows)
+                # Flatten measured host capacity into stable owner-dashboard fields.
+                # Unknown values remain null; they are never presented as healthy.
+                info = w["info"] or {}
+                w["mt5_ready"] = info.get("mt5_ready") is True
+                w["draining"] = bool(info.get("draining", True))
+                try:
+                    reported_slots = max(0, int(info.get("available_account_slots") or 0))
+                except (TypeError, ValueError, OverflowError):
+                    reported_slots = 0
+                w["connector_stage"] = info.get("connector_stage")
+                w["connector_stage_detail"] = info.get("connector_stage_detail")
+                w["connector_last_error"] = info.get("connector_last_error")
+                w["runtime_updated_at"] = info.get("runtime_updated_at")
+                w["computer_capacity_state"] = ("REVOKED" if w["revoked"] else "OFFLINE" if not w["active"] else
+                    "MT5_NOT_READY" if not w["mt5_ready"] else
+                    "DRAINING" if w["draining"] else "FULL" if reported_slots <= 0 else "AVAILABLE")
+                w["reported_available_account_slots"] = reported_slots
+                w["eligible_account_slots"] = (reported_slots if w["active"] and not w["revoked"] else 0)
+                for field in ("effective_capacity", "available_account_slots", "free_disk_bytes", "total_disk_bytes",
+                              "used_disk_bytes", "disk_free_percent", "available_ram_bytes", "total_ram_bytes",
+                              "used_ram_bytes", "ram_free_percent", "memory_percent", "cpu_cores", "cpu_percent",
+                              "terminal_directory_bytes", "estimated_disk_slots", "estimated_ram_slots", "estimated_cpu_slots",
+                              "mt5_terminal_count", "mt5_api_ready", "os", "os_release", "architecture", "python", "system_drive",
+                              "connector_uptime_seconds", "last_successful_heartbeat_at", "last_heartbeat_latency_ms", "installation_id"):
+                    w[field] = info.get(field)
+                try:
+                    w["available_disk_gb"] = round(max(0, int(info.get("free_disk_bytes"))) / (1024 ** 3), 2) if info.get("free_disk_bytes") is not None else None
+                except (TypeError, ValueError, OverflowError):
+                    w["available_disk_gb"] = None
+                try:
+                    w["available_ram_gb"] = round(max(0, int(info.get("available_ram_bytes"))) / (1024 ** 3), 2) if info.get("available_ram_bytes") is not None else None
+                except (TypeError, ValueError, OverflowError):
+                    w["available_ram_gb"] = None
             return {"workers": ws, "active_count": sum(1 for w in ws if w["active"]), "inactive_count": sum(1 for w in ws if not w["active"]), "heartbeat_freshness_seconds": freshness}
 
         @r("GET", "/api/v1/web/admin/connectors", "webadmin")
@@ -1111,6 +1144,10 @@ class Bot:
         """
         w, ts, ttl = req.worker, now(), self.cfg.lease_ttl
         info = req.json.get("worker_info") or {}
+        # Connector telemetry is untrusted input. A malformed value must never crash
+        # heartbeat processing or accidentally be interpreted as healthy capacity.
+        if not isinstance(info, dict):
+            info = {}
         reported_cap = safe_worker_capacity(info, w.get("capacity", 0), self.cfg.max_accounts_per_worker)
         t.exec("UPDATE workers SET last_seen=?, version=?, hostname=?, capacity=?, info=? WHERE id=?",
                (ts, req.json.get("version", w["version"]), info.get("hostname", w.get("hostname")),
