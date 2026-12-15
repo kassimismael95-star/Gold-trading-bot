@@ -50,8 +50,25 @@ import base64, collections, hashlib, hmac, json, logging, math, os, re, secrets,
 from contextlib import contextmanager
 from urllib.parse import parse_qs
 
-VERSION = "5.9.0"
+VERSION = "5.9.1"
 CONNECTOR_ENGINE_PROTOCOL = 1
+ENGINE_CONFIG_SCHEMA = 1
+# Capability negotiation is the compatibility contract. The connector does not
+# reject a compatible server merely because its patch/minor release label differs.
+ENGINE_CAPABILITIES = [
+    "worker_bearer_auth_v1",
+    "worker_register_v1",
+    "worker_heartbeat_v1",
+    "engine_config_v1",
+    "worker_command_ack_v1",
+    "worker_command_result_v1",
+    "worker_account_credentials_v1",
+    "worker_log_ingest_v1",
+    "account_assignment_v1",
+    "account_telemetry_v1",
+    "position_events_v1",
+    "worker_lease_v1",
+]
 
 def _bool(name, default):
     v = os.environ.get(name)
@@ -114,8 +131,10 @@ def supervisor_defaults():
             "basket_health_below": 35.0, "basket_confirmations": 3,
             "thresholds_validated": _bool("SUPERVISOR_THRESHOLDS_VALIDATED", False)}
 def engine_config():
-    cfg = {"version": 1, "bot_version": VERSION,
+    cfg = {"version": ENGINE_CONFIG_SCHEMA, "config_schema": ENGINE_CONFIG_SCHEMA,
+           "bot_version": VERSION,
            "connector_engine_protocol": CONNECTOR_ENGINE_PROTOCOL,
+           "capabilities": list(ENGINE_CAPABILITIES),
            "strategy": STRATEGY_CONSTANTS, "supervisor": supervisor_defaults()}
     cfg["hash"] = hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()[:16]
     return cfg
