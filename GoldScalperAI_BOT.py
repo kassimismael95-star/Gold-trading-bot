@@ -50,7 +50,7 @@ import base64, collections, hashlib, hmac, json, logging, math, os, re, secrets,
 from contextlib import contextmanager
 from urllib.parse import parse_qs
 
-VERSION = "5.8.9"
+VERSION = "5.9.0"
 CONNECTOR_ENGINE_PROTOCOL = 1
 
 def _bool(name, default):
@@ -103,6 +103,12 @@ def supervisor_defaults():
             "invalidate_health_below": 40, "tick_window": 20, "tick_reversal_ratio": 0.80,
             "tick_reversal_min_move": 0.06, "profit_hunt_pressure": 0.35,
             "profit_hunt_tp_buffer_r": 0.20,
+            # Adaptive response is post-entry only. It changes analysis/harvest timing,
+            # never the original entry signal, direction, confidence or stop calculation.
+            "async_management": True, "management_poll_s": 0.05,
+            "fast_tempo_threshold": 0.60, "fast_harvest_min_r": 0.65,
+            "fast_harvest_fraction": 0.35, "fast_fade_pressure": 0.30,
+            "burst_window_s": 3.0, "burst_entry_count": 2, "burst_harvest_r": 0.85,
             # Basket reduction is post-entry account protection, never an entry gate.
             "basket_enabled": True, "basket_loss_pct": 0.05, "basket_margin_level_floor": 200.0,
             "basket_health_below": 35.0, "basket_confirmations": 3,
@@ -1459,13 +1465,44 @@ def confidence_position_limit(tier_limit, confidence):
     return max(1, min(tier_limit, int(math.ceil(tier_limit * (0.50 + 0.05 * c)))))
 
 
-def adaptive_entry_cooldown(confidence):
-    """Confidence adapts pacing only; it never approves/rejects an entry signal."""
+def tick_activity_metrics(ticks):
+    """Measure quote tempo without changing the tick-momentum entry calculation."""
+    rows = []
+    for item in list(ticks or [])[-TICK_WINDOW:]:
+        try:
+            ts = float(item["ts"])
+            bid, ask = float(item["bid"]), float(item["ask"])
+            mid = (bid + ask) / 2.0
+            if all(math.isfinite(x) for x in (ts, bid, ask, mid)) and ts > 0 and bid > 0 and ask >= bid:
+                if not rows or ts > rows[-1][0]:
+                    rows.append((ts, mid))
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+    if len(rows) < 2:
+        return {"tick_rate": 0.0, "churn_usd_s": 0.0, "velocity_usd_s": 0.0, "tempo": 0.0}
+    elapsed = max(0.05, rows[-1][0] - rows[0][0])
+    moves = [abs(rows[i][1] - rows[i - 1][1]) for i in range(1, len(rows))]
+    path = sum(moves)
+    velocity = abs(rows[-1][1] - rows[0][1]) / elapsed
+    churn = path / elapsed
+    rate = (len(rows) - 1) / elapsed
+    movement_tempo = max(min(churn / 0.30, 1.0), min(velocity / 0.18, 1.0))
+    rate_factor = min(rate / 4.0, 1.0)
+    tempo = movement_tempo * (0.50 + 0.50 * rate_factor)
+    return {"tick_rate": rate, "churn_usd_s": churn, "velocity_usd_s": velocity,
+            "tempo": max(0.0, min(1.0, tempo))}
+
+
+def adaptive_entry_cooldown(confidence, ticks=None):
+    """Adaptive 1-3s pacing. Tick tempo may shorten pacing; it never gates a signal."""
     try:
         c = max(0.0, min(10.0, abs(float(confidence))))
     except (TypeError, ValueError, OverflowError):
         c = 0.0
-    return max(0.75, min(COOLDOWN_SECONDS, COOLDOWN_SECONDS - 0.225 * c))
+    confidence_pacing = COOLDOWN_SECONDS - 0.20 * c
+    activity = tick_activity_metrics(ticks)
+    market_pacing = COOLDOWN_SECONDS - 2.0 * float(activity["tempo"])
+    return max(1.0, min(COOLDOWN_SECONDS, confidence_pacing, market_pacing))
 
 
 def original_equity_tier(equity, confidence=6, balance=None):
@@ -1679,7 +1716,11 @@ SUP_DEFAULTS = {"enabled": True, "eval_interval_s": 0.0, "stale_tick_s": 5.0, "t
                 "tp_extend_r": 1.0, "invalidate_min_age_s": 0.0, "invalidate_confirmations": 3,
                 "invalidate_health_below": 40, "tick_window": 20, "tick_reversal_ratio": 0.80,
                 "tick_reversal_min_move": 0.06, "profit_hunt_pressure": 0.35,
-                "profit_hunt_tp_buffer_r": 0.20, "basket_enabled": True, "basket_loss_pct": 0.05,
+                "profit_hunt_tp_buffer_r": 0.20, "async_management": True, "management_poll_s": 0.05,
+                "fast_tempo_threshold": 0.60, "fast_harvest_min_r": 0.65,
+                "fast_harvest_fraction": 0.35, "fast_fade_pressure": 0.30,
+                "burst_window_s": 3.0, "burst_entry_count": 2, "burst_harvest_r": 0.85,
+                "basket_enabled": True, "basket_loss_pct": 0.05,
                 "basket_margin_level_floor": 200.0, "basket_health_below": 35.0,
                 "basket_confirmations": 3, "thresholds_validated": False}
 
@@ -1750,6 +1791,44 @@ def fit_volume_to_margin(*args):
     return 0.0
 
 
+class _PriorityTradeActionGate:
+    """Serialize broker trade requests while giving new entries priority over management."""
+    def __init__(self):
+        self.condition = threading.Condition()
+        self.busy = False
+        self.entry_waiters = 0
+
+    @contextmanager
+    def entry(self):
+        with self.condition:
+            self.entry_waiters += 1
+            try:
+                while self.busy:
+                    self.condition.wait()
+                self.busy = True
+            finally:
+                self.entry_waiters -= 1
+        try:
+            yield
+        finally:
+            with self.condition:
+                self.busy = False
+                self.condition.notify_all()
+
+    @contextmanager
+    def management(self):
+        with self.condition:
+            while self.busy or self.entry_waiters:
+                self.condition.wait()
+            self.busy = True
+        try:
+            yield
+        finally:
+            with self.condition:
+                self.busy = False
+                self.condition.notify_all()
+
+
 class AccountEngine:
     def __init__(self, broker, store, account_id, mode, licence_key, supervisor_cfg=None, symbol_hint=None):
         self.b, self.store, self.account_id, self.mode, self.licence_key = broker, store, account_id, mode, licence_key
@@ -1776,6 +1855,77 @@ class AccountEngine:
         self.gaps_logged = False
         self.broker_reconciled = False
         self.lock = threading.RLock()
+        self._position_locks_guard = threading.Lock()
+        self._position_locks = {}
+        self._trade_gate = _PriorityTradeActionGate()
+        self._management_stop = threading.Event()
+        self._management_event = threading.Event()
+        self._management_thread = None
+        self._async_management = bool(self.sup.get("async_management", True))
+
+    def _position_lock(self, key):
+        with self._position_locks_guard:
+            return self._position_locks.setdefault(key, threading.RLock())
+
+    def _start_management_worker(self):
+        if not self._async_management or (self._management_thread and self._management_thread.is_alive()):
+            return
+        self._management_stop.clear()
+        self._management_thread = threading.Thread(
+            target=self._management_loop,
+            name="GS-PositionManager-%s" % str(self.account_id)[:12], daemon=True)
+        self._management_thread.start()
+
+    def stop(self):
+        """Stop the independent supervisor before the connector shuts down MT5."""
+        self._management_stop.set()
+        self._management_event.set()
+        thread = self._management_thread
+        if thread and thread.is_alive() and thread is not threading.current_thread():
+            # Do not shut MT5 down underneath an in-flight broker verification.
+            thread.join(timeout=65.0)
+        self._management_thread = None
+
+    def _management_loop(self):
+        poll = max(0.02, min(0.25, float(self.sup.get("management_poll_s", 0.05))))
+        while not self._management_stop.is_set():
+            self._management_event.wait(timeout=poll)
+            self._management_event.clear()
+            if self._management_stop.is_set():
+                break
+            try:
+                with self.lock:
+                    if (self.tick is None or not self.broker_reconciled or
+                            time.monotonic() > self.lease_deadline or self.closing_all):
+                        continue
+                    tick = dict(self.tick)
+                    work = [(key, st, dict(self.cur[key])) for key, st in list(self.pos.items())
+                            if key in self.cur]
+                supervisor = Supervisor(self)
+                for key, st, pos in work:
+                    if self._management_stop.is_set():
+                        break
+                    position_lock = self._position_lock(key)
+                    if not position_lock.acquire(blocking=False):
+                        continue
+                    try:
+                        if self.pos.get(key) is st:
+                            supervisor.manage(st, pos, tick)
+                    except UnknownOutcome as exc:
+                        log.warning("supervisor action outcome unknown: %s", exc)
+                    except Exception:
+                        log.exception("supervisor error")
+                    finally:
+                        position_lock.release()
+                if not self._management_stop.is_set():
+                    try:
+                        supervisor.manage_basket(tick)
+                    except UnknownOutcome as exc:
+                        log.warning("basket supervisor action outcome unknown: %s", exc)
+                    except Exception:
+                        log.exception("basket supervisor error")
+            except Exception:
+                log.exception("position-management worker error")
 
     # ---- setup / recovery
     def start(self):
@@ -1801,7 +1951,9 @@ class AccountEngine:
         self.sync_positions(initial=True)
         # A completed broker snapshot is required before a replacement controller may enter.
         self.broker_reconciled = True
-        log.info("engine ready symbol=%s mode=%s positions=%d", self.symbol, self.acct["mode"], len(self.pos))
+        self._start_management_worker()
+        log.info("engine ready symbol=%s mode=%s positions=%d async_management=%s",
+                 self.symbol, self.acct["mode"], len(self.pos), self._async_management)
 
     def emit(self, kind, data):
         data = dict(data, symbol=self.symbol)
@@ -1813,71 +1965,94 @@ class AccountEngine:
         self.store.put_pos(st["key"], durable)
 
     def adopt(self, p, recovered, signal=None, risk_dist=None):
-        key = "%s:%s" % (p["identifier"], p["time"])        # position identifier + open time prevents ticket-reuse collisions
-        existing = self.pos.get(key)
-        if existing is not None:
-            # Broker is authoritative for live fields; preserve all accumulated intelligence.
-            existing.update(ticket=p["ticket"], identifier=p["identifier"], side=p["side"],
-                            entry=p["price_open"], volume=p["volume"])
-            existing.setdefault("partial_done", [])
-            existing.setdefault("partial_pending", None)
-            existing.setdefault("tp_ext", 0)
-            existing.setdefault("inv", 0)
-            existing.setdefault("mfe", 0.0)
-            existing.setdefault("mae", 0.0)
-            existing.setdefault("exit_pending", None)
-            existing.setdefault("risk_dist", None)
-            existing.setdefault("orig_sl", p["sl"] or None)
-            existing.setdefault("orig_tp", p["tp"] or None)
-            existing.setdefault("orig_volume", p["volume"])
-            existing.setdefault("opened_ts", float(p["time"]))
-            existing.setdefault("recovered", recovered)
-            existing.setdefault("signal", None)
-            existing.setdefault("R", 0.0)
-            existing.setdefault("health", None)
-            existing.setdefault("phase", "unknown")
-            self._persist_position(existing)
-            return existing
-        # Recovered trades deliberately do not invent signal, original volume history,
-        # MFE/MAE, or a historical risk distance that the broker cannot supply.
-        risk = risk_dist if risk_dist else (abs(p["price_open"] - p["sl"]) if p["sl"] else None)
-        st = dict(key=key, ticket=p["ticket"], identifier=p["identifier"], side=p["side"], entry=p["price_open"],
-                  orig_sl=p["sl"] or None, orig_tp=p["tp"] or None, orig_volume=p["volume"], volume=p["volume"],
-                  risk_dist=risk, mfe=0.0, mae=0.0, partial_done=[], partial_pending=None, tp_ext=0, inv=0,
-                  exit_pending=None, recovered=recovered, opened_ts=float(p["time"]), signal=signal,
-                  R=0.0, health=None, phase="unknown")
-        self.pos[key] = st
-        self._persist_position(st)
-        self.emit("position_recovered" if recovered else "position_opened",
-                  dict(ticket=p["ticket"], side=p["side"], volume=p["volume"], price=p["price_open"], sl=p["sl"], tp=p["tp"],
-                       risk_dist=risk, signal=signal, context="RECOVERED_from_broker_not_original" if recovered else "captured_at_entry"))
-        return st
+        key = "%s:%s" % (p["identifier"], p["time"])  # identifier + open time prevents ticket-reuse collisions
+        position_lock = self._position_lock(key)
+        if not position_lock.acquire(blocking=False):
+            return self.pos.get(key)
+        try:
+            existing = self.pos.get(key)
+            if existing is not None:
+                # Broker is authoritative for live fields; preserve accumulated intelligence.
+                existing.update(ticket=p["ticket"], identifier=p["identifier"], side=p["side"],
+                                entry=p["price_open"], volume=p["volume"])
+                existing.setdefault("partial_done", [])
+                existing.setdefault("partial_pending", None)
+                existing.setdefault("tp_ext", 0)
+                existing.setdefault("inv", 0)
+                existing.setdefault("mfe", 0.0)
+                existing.setdefault("mae", 0.0)
+                existing.setdefault("exit_pending", None)
+                existing.setdefault("risk_dist", None)
+                existing.setdefault("orig_sl", p["sl"] or None)
+                existing.setdefault("orig_tp", p["tp"] or None)
+                existing.setdefault("orig_volume", p["volume"])
+                existing.setdefault("opened_ts", float(p["time"]))
+                existing.setdefault("recovered", recovered)
+                existing.setdefault("signal", None)
+                existing.setdefault("R", 0.0)
+                existing.setdefault("health", None)
+                existing.setdefault("phase", "unknown")
+                self._persist_position(existing)
+                return existing
+            # Recovered trades never invent signal, original volume history, MFE/MAE,
+            # or historical risk distance that the broker cannot supply.
+            risk = risk_dist if risk_dist else (abs(p["price_open"] - p["sl"]) if p["sl"] else None)
+            st = dict(key=key, ticket=p["ticket"], identifier=p["identifier"], side=p["side"], entry=p["price_open"],
+                      orig_sl=p["sl"] or None, orig_tp=p["tp"] or None, orig_volume=p["volume"], volume=p["volume"],
+                      risk_dist=risk, mfe=0.0, mae=0.0, partial_done=[], partial_pending=None, tp_ext=0, inv=0,
+                      exit_pending=None, recovered=recovered, opened_ts=float(p["time"]), signal=signal,
+                      R=0.0, health=None, phase="unknown")
+            self.pos[key] = st
+            self._persist_position(st)
+            self.emit("position_recovered" if recovered else "position_opened",
+                      dict(ticket=p["ticket"], side=p["side"], volume=p["volume"], price=p["price_open"], sl=p["sl"], tp=p["tp"],
+                           risk_dist=risk, signal=signal,
+                           context="RECOVERED_from_broker_not_original" if recovered else "captured_at_entry"))
+            return st
+        finally:
+            position_lock.release()
 
     def sync_positions(self, initial=False):
         live = {"%s:%s" % (p["identifier"], p["time"]): p for p in self.b.positions(self.symbol)}
         for key, p in live.items():
-            # adopt() creates missing records and merges broker fields into existing
-            # records without resetting durable intelligence.
             self.adopt(p, recovered=True)
         for key in list(self.pos):
             if key not in live:
-                st = self.pos.pop(key)
-                self.store.del_pos(key)
-                d = None
+                position_lock = self._position_lock(key)
+                if not position_lock.acquire(blocking=False):
+                    continue  # management is using this position; reconcile it on the next pass
                 try:
-                    d = self.b.close_deal(st["identifier"])
-                except Exception:
-                    pass
-                risk = st.get("risk_dist")
-                r_res = None
-                if d and risk:
-                    sgn = 1 if st["side"] == "BUY" else -1
-                    r_res = round(sgn * (d["price"] - st["entry"]) / risk, 3)
-                self.emit("position_closed", dict(ticket=st["ticket"], close=d, r_result=r_res, mfe=st["mfe"], mae=st["mae"],
-                                                  partials=st["partial_done"], recovered=st["recovered"]))
+                    st = self.pos.pop(key, None)
+                    if st is None:
+                        continue
+                    self.store.del_pos(key)
+                    d = None
+                    try:
+                        d = self.b.close_deal(st["identifier"])
+                    except Exception:
+                        pass
+                    risk = st.get("risk_dist")
+                    r_res = None
+                    if d and risk:
+                        sgn = 1 if st["side"] == "BUY" else -1
+                        r_res = round(sgn * (d["price"] - st["entry"]) / risk, 3)
+                    self.emit("position_closed", dict(ticket=st["ticket"], close=d, r_result=r_res,
+                                                       mfe=st["mfe"], mae=st["mae"],
+                                                       partials=st["partial_done"], recovered=st["recovered"]))
+                finally:
+                    position_lock.release()
+                with self._position_locks_guard:
+                    if self._position_locks.get(key) is position_lock:
+                        self._position_locks.pop(key, None)
         self.cur = live
         for key, p in live.items():
-            self.pos[key]["volume"] = p["volume"]
+            position_lock = self._position_lock(key)
+            if position_lock.acquire(blocking=False):
+                try:
+                    if key in self.pos:
+                        self.pos[key]["volume"] = p["volume"]
+                finally:
+                    position_lock.release()
         if live:
             newest = max(live.values(), key=lambda p: (float(p.get("time", 0)), int(p.get("ticket", 0))))
             self.last_entry_price = float(newest["price_open"])
@@ -1887,8 +2062,6 @@ class AccountEngine:
                 self.store.kv_set("last_entry_bar", self.last_entry_bar)
             broker_open_ts = float(newest.get("time", 0.0) or 0.0)
             if broker_open_ts > self.last_entry_ts:
-                # Broker open time is authoritative when a late/unknown fill is
-                # discovered after restart; never move the persisted cooldown back.
                 self.last_entry_ts = broker_open_ts
                 self.store.kv_set("last_confirmed_entry_ts", self.last_entry_ts)
 
@@ -1911,10 +2084,12 @@ class AccountEngine:
 
     # ---- main step
     def step(self):
+        tick_changed = False
         with self.lock:
             t = self.b.tick(self.symbol)
             tick_key = (float(t["ts"]), float(t["bid"]), float(t["ask"]))
             if tick_key != self._last_tick_ts:
+                tick_changed = True
                 self._last_tick_ts, self.tick_changed_mono = tick_key, time.monotonic()
                 self.ticks.append(t)
                 self.market.add(t)
@@ -1926,35 +2101,40 @@ class AccountEngine:
             self.tick = t
             self.refresh_account()
             self.sync_positions()
-            # A controller may be reassigned after its lease expires. Stop all broker-side
-            # management actions before that expiry (AccountRunner applies a 5s safety margin)
-            # so the replacement controller cannot race an old supervisor. Broker-side SL/TP
-            # remains active while this worker is fenced out.
-            if time.monotonic() <= self.lease_deadline:
-                sup = Supervisor(self)
-                for key, st in list(self.pos.items()):
-                    if key in self.cur:
-                        try:
-                            sup.manage(st, self.cur[key], t)
-                        except UnknownOutcome as e:
-                            log.warning("supervisor action outcome unknown: %s", e)
-                        except Exception:
-                            log.exception("supervisor error")
-                try:
-                    sup.manage_basket(t)
-                except UnknownOutcome as e:
-                    log.warning("basket supervisor action outcome unknown: %s", e)
-                except Exception:
-                    log.exception("basket supervisor error")
+            # Entry evaluation has foreground priority. Position analysis and broker
+            # management run independently and cannot hold this entry path open.
             self.entry_block = self.entry_block_reason() or "none"
             if self.entry_block == "none":
                 try:
                     self.try_entry(t)
-                except NeedsOriginalSource as e:
-                    self.entry_block = "strategy_unverified: %s" % e
+                except NeedsOriginalSource as exc:
+                    self.entry_block = "strategy_unverified: %s" % exc
                     if not self.gaps_logged:
-                        log.warning("ENTRIES BLOCKED - original strategy slot missing: %s", e)
+                        log.warning("ENTRIES BLOCKED - original strategy slot missing: %s", exc)
                         self.gaps_logged = True
+        if tick_changed and time.monotonic() <= self.lease_deadline:
+            if self._async_management:
+                self._management_event.set()
+            else:
+                self._run_management_once()
+
+    def _run_management_once(self):
+        with self.lock:
+            if self.tick is None or time.monotonic() > self.lease_deadline or self.closing_all:
+                return
+            tick = dict(self.tick)
+            work = [(key, st, dict(self.cur[key])) for key, st in list(self.pos.items()) if key in self.cur]
+        supervisor = Supervisor(self)
+        for key, st, pos in work:
+            position_lock = self._position_lock(key)
+            if not position_lock.acquire(blocking=False):
+                continue
+            try:
+                if self.pos.get(key) is st:
+                    supervisor.manage(st, pos, tick)
+            finally:
+                position_lock.release()
+        supervisor.manage_basket(tick)
 
     def try_entry(self, t):
         # The original momentum signal is evaluated first; its confidence only adapts
@@ -1986,7 +2166,7 @@ class AccountEngine:
             return
         lot, tier_max_pos = original_equity_tier(equity, conf, balance)
         max_pos = confidence_position_limit(tier_max_pos, conf)
-        if time.time() - self.last_entry_ts < adaptive_entry_cooldown(conf):
+        if time.time() - self.last_entry_ts < adaptive_entry_cooldown(conf, list(self.ticks)):
             return
         override = int(STRATEGY_CONSTANTS.get("max_positions_override", 0) or 0)
         if override > 0:
@@ -2031,23 +2211,21 @@ class AccountEngine:
         before = set(self.cur)
         iid = self.store.add_intent(dict(side=side, volume=vol, sl=sl, tp=tp, comment=comment))
         try:
-            res = self.b.open(self.symbol, side, vol, sl, tp, comment, s)
+            with self._trade_gate.entry():
+                res = self.b.open(self.symbol, side, vol, sl, tp, comment, s)
         except UnknownOutcome as e:
             log.warning("entry outcome unknown (%s) - reconciling, NOT resending", e)
             self.store.set_intent(iid, "unknown")
             self.hold_until = time.monotonic() + 10
-            time.sleep(1.0)
             self._adopt_new(before, side, ctx, sl_d, iid, "reconciled_after_unknown_outcome")
             return
         if not res["ok"]:
             self.store.set_intent(iid, "rejected")
             self.emit("order_rejected", dict(side=side, volume=vol, retcode=res.get("retcode"), comment=res.get("comment")))
             return
-        for _ in range(5):
-            if self._adopt_new(before, side, ctx, sl_d, iid, "broker_confirmed"):
-                break
-            time.sleep(0.2)
-        else:
+        if not self._adopt_new(before, side, ctx, sl_d, iid, "broker_confirmed"):
+            # The order response was accepted but the position snapshot has not caught up.
+            # Reconcile on the next loop; do not resend an order whose outcome is uncertain.
             self.hold_until = time.monotonic() + 10
             self.store.set_intent(iid, "unconfirmed")
             self.emit("entry_unconfirmed", dict(side=side, volume=vol, retcode=res.get("retcode")))
@@ -2117,7 +2295,8 @@ class AccountEngine:
             if tp > 0 and abs(ref_price - tp) + tol < min_dist:
                 self.emit("management_rejected", dict(kind=kind, ticket=pos["ticket"], reason="target_inside_broker_distance"))
                 return False
-        res = self.b.modify(self.symbol, pos["ticket"], sl, tp)
+        with self._trade_gate.management():
+            res = self.b.modify(self.symbol, pos["ticket"], sl, tp)
         if not isinstance(res, dict) or not res.get("ok"):
             self.emit("management_rejected", dict(kind=kind, ticket=pos["ticket"],
                        retcode=(res or {}).get("retcode") if isinstance(res, dict) else None,
@@ -2150,7 +2329,8 @@ class AccountEngine:
             self.emit("management_rejected", dict(kind="close", ticket=pos["ticket"], reason="remainder_below_minimum"))
             return False
         try:
-            res = self.b.close(self.symbol, current, volume, "GS %s" % reason, spec)
+            with self._trade_gate.management():
+                res = self.b.close(self.symbol, current, volume, "GS %s" % reason, spec)
         except UnknownOutcome:
             raise
         if not isinstance(res, dict) or not res.get("ok"):
@@ -2247,6 +2427,7 @@ class AccountEngine:
                         entries_enabled=entries_enabled, position_management_active=management_active,
                         position_management_state=("ACTIVE" if management_active else
                                                    "WAITING_FOR_BROKER_OR_LEASE" if open_count else "NO_OPEN_POSITIONS"),
+                        position_management_mode=("ASYNC_TICK_DRIVEN" if self._async_management else "SYNCHRONOUS_TICK_DRIVEN"),
                         open_positions_count=open_count, mode=a.get("mode"), login=a.get("login"),
                         server=a.get("server"), trade_allowed=bool(a.get("trade_allowed")),
                         balance=a.get("balance"), equity=a.get("equity"), margin_free=a.get("margin_free"),
@@ -2294,8 +2475,18 @@ class Supervisor:
         if len(rows) < 2:
             return {"samples": len(rows), "pressure": 0.0, "net": 0.0, "recent_net": 0.0,
                     "acceleration": 0.0, "favourable_ratio": 0.5, "adverse_ratio": 0.5,
-                    "adverse_run": 0, "reversal": False, "continuation": False}
+                    "adverse_run": 0, "reversal": False, "continuation": False,
+                    "tick_rate": 0.0, "churn_usd_s": 0.0, "velocity_usd_s": 0.0,
+                    "tempo": 0.0, "fast_changing": False}
         deltas = [sign * (rows[i][1] - rows[i-1][1]) for i in range(1, len(rows))]
+        elapsed = max(0.05, rows[-1][0] - rows[0][0])
+        path = sum(abs(x) for x in deltas)
+        tick_rate = (len(rows) - 1) / elapsed
+        churn_usd_s = path / elapsed
+        velocity_usd_s = abs(sum(deltas)) / elapsed
+        movement_tempo = max(min(churn_usd_s / 0.30, 1.0), min(velocity_usd_s / 0.18, 1.0))
+        rate_factor = min(tick_rate / 4.0, 1.0)
+        tempo = movement_tempo * (0.50 + 0.50 * rate_factor)
         recent = deltas[-min(5, len(deltas)):]
         prior = deltas[-10:-5] if len(deltas) > 5 else deltas[:-len(recent)]
         net = sum(deltas)
@@ -2320,10 +2511,17 @@ class Supervisor:
         continuation = (len(recent) >= 3 and recent_net > 0 and favourable_ratio >= 0.60
                         and recent_net >= max(0.025, risk_scale * 0.025))
         pressure = (sum(recent) / max(total_abs, 1e-9)) if recent else 0.0
+        acceleration = recent_net - prior_net
+        fast_changing = (tempo >= float(self.e.sup.get("fast_tempo_threshold", 0.60)) and
+                         (pressure <= float(self.e.sup.get("fast_fade_pressure", 0.30)) or
+                          acceleration <= -max(0.015, risk_scale * 0.015)))
         return {"samples": len(rows), "pressure": max(-1.0, min(1.0, pressure)), "net": net,
-                "recent_net": recent_net, "acceleration": recent_net - prior_net,
+                "recent_net": recent_net, "acceleration": acceleration,
                 "favourable_ratio": favourable_ratio, "adverse_ratio": adverse_ratio,
-                "adverse_run": adverse_run, "reversal": reversal, "continuation": continuation}
+                "adverse_run": adverse_run, "reversal": reversal, "continuation": continuation,
+                "tick_rate": tick_rate, "churn_usd_s": churn_usd_s,
+                "velocity_usd_s": velocity_usd_s, "tempo": max(0.0, min(1.0, tempo)),
+                "fast_changing": bool(fast_changing)}
 
     def _close_position(self, st, pos, reason, details):
         e = self.e
@@ -2351,9 +2549,6 @@ class Supervisor:
         if not cfg.get("enabled", True):
             return
         mono = time.monotonic()
-        if mono - st.get("_last", 0.0) < float(cfg.get("eval_interval_s", 0.0)):
-            return
-        st["_last"] = mono
         if mono - e.tick_changed_mono > float(cfg.get("stale_tick_s", 5.0)):
             return  # no fresh quote: do not invent momentum or send market actions
         self._resolve_partial(st, pos)
@@ -2369,6 +2564,14 @@ class Supervisor:
         st["mae"] = min(float(st.get("mae", 0.0)), fav)
         R = fav / risk if risk > 0 else 0.0
         profile = self._tick_profile(st, tick, risk)
+        configured_interval = max(0.0, float(cfg.get("eval_interval_s", 0.0)))
+        last_eval = float(st.get("_last", 0.0) or 0.0)
+        # A configured quiet-market throttle never slows management during fast or
+        # rapidly changing tick conditions.
+        if (configured_interval > 0 and mono - last_eval < configured_interval and
+                profile.get("tempo", 0.0) < float(cfg.get("fast_tempo_threshold", 0.60))):
+            return
+        st["_last"] = mono
         mk = e.market.assess(side) if e.market else {"pressure": 0.0, "phase": "unknown", "m5": 0.0, "m15": 0.0, "quality": 0.0}
         # Tick pressure is primary. Higher timeframes are descriptive context only.
         combined_pressure = 0.80 * profile["pressure"] + 0.20 * float(mk.get("pressure", 0.0))
@@ -2448,11 +2651,30 @@ class Supervisor:
 
         # 4) Harvest a portion only when meaningful profit exists and continuation has faded.
         # A healthy runner remains open; partial close is volume-step and broker verified.
+        # Fast-changing momentum and a burst of recent entries lower the *harvest
+        # threshold* only when this position's own continuation is fading. Position
+        # count alone never causes a close, and a strong runner remains untouched.
+        now_wall = time.time()
+        burst_window = max(1.0, float(cfg.get("burst_window_s", 3.0)))
+        with e.lock:
+            recent_entry_count = sum(1 for item in e.pos.values()
+                                     if now_wall - float(item.get("opened_ts", now_wall)) <= burst_window)
+            open_count = len(e.cur)
+        burst_active = recent_entry_count >= int(cfg.get("burst_entry_count", 2))
+        harvest_trigger_r = float(cfg.get("partial_at_r", 1.5))
+        harvest_fraction = float(cfg.get("partial_fraction", 0.35))
+        fast_fade_pressure = float(cfg.get("fast_fade_pressure", 0.30))
+        fading = (profile["pressure"] < 0.15 or mk.get("phase") in ("maturity", "exhaustion") or
+                  (profile.get("fast_changing") and profile["pressure"] < fast_fade_pressure))
+        if profile.get("fast_changing") and profile["pressure"] < fast_fade_pressure:
+            harvest_trigger_r = min(harvest_trigger_r, float(cfg.get("fast_harvest_min_r", 0.65)))
+            harvest_fraction = max(harvest_fraction, float(cfg.get("fast_harvest_fraction", 0.35)))
+        if burst_active and fading:
+            harvest_trigger_r = min(harvest_trigger_r, float(cfg.get("burst_harvest_r", 0.85)))
         if (cfg.get("partial_enabled", True) and not st.get("partial_done") and not st.get("partial_pending")
-                and risk > 0 and R >= float(cfg.get("partial_at_r", 1.5))
-                and (profile["pressure"] < 0.15 or mk.get("phase") in ("maturity", "exhaustion"))):
+                and risk > 0 and R >= harvest_trigger_r and fading):
             volume_step, volume_min = float(spec["volume_step"]), float(spec["volume_min"])
-            volume = floor_step(float(pos["volume"]) * float(cfg.get("partial_fraction", 0.35)), volume_step, volume_min)
+            volume = floor_step(float(pos["volume"]) * harvest_fraction, volume_step, volume_min)
             if volume > 0 and float(pos["volume"]) - volume >= volume_min - 1e-9:
                 st["partial_pending"] = {"from_volume": float(pos["volume"]), "vol": volume,
                                           "ts": time.time(), "status": "pending"}
@@ -2465,7 +2687,11 @@ class Supervisor:
                     st.setdefault("partial_done", []).append(round(R, 2))
                     st["partial_pending"] = None
                     e.emit("individual_profit_harvest", dict(ticket=pos["ticket"], volume=volume,
-                                                               r=st["R"], tick_profile=profile))
+                                                               r=st["R"], tick_profile=profile,
+                                                               adaptive_trigger_r=harvest_trigger_r,
+                                                               recent_entry_count=recent_entry_count,
+                                                               open_positions=open_count,
+                                                               burst_active=burst_active))
                 elif st.get("partial_pending"):
                     st["partial_pending"]["status"] = "unconfirmed_waiting_reconciliation"
                 e._persist_position(st)
@@ -2478,23 +2704,26 @@ class Supervisor:
     def manage_basket(self, tick):
         """Reduce existing exposure only when basket stress and position weakness agree.
 
-        This routine cannot open, block, approve, or alter entries. It closes at most one
-        broker-confirmed weak position per evaluation and never closes a healthy position
-        merely to make room for another entry.
+        This runs on the independent supervisor worker. It never opens, blocks, approves,
+        or alters entries and never closes a healthy position merely to free capacity.
         """
         e, cfg = self.e, self.e.sup
         if not cfg.get("basket_enabled", True) or not cfg.get("enabled", True):
             return
         if e.mode == "live" and not cfg.get("thresholds_validated", False):
             return
-        live = [p for p in e.cur.values() if p.get("symbol", e.symbol) == e.symbol]
-        if len(live) < 2:
+        with e.lock:
+            live = dict(e.cur)
+            state_items = list(e.pos.items())
+            account = dict(e.acct)
+        positions = [p for p in live.values() if p.get("symbol", e.symbol) == e.symbol]
+        if len(positions) < 2:
             return
         try:
-            equity = float(e.acct.get("equity", 0.0))
-            balance = float(e.acct.get("balance", equity))
-            margin_level = float(e.acct.get("margin_level", 0.0) or 0.0)
-            floating = sum(float(p.get("profit", 0.0) or 0.0) for p in live)
+            equity = float(account.get("equity", 0.0))
+            balance = float(account.get("balance", equity))
+            margin_level = float(account.get("margin_level", 0.0) or 0.0)
+            floating = sum(float(p.get("profit", 0.0) or 0.0) for p in positions)
         except (TypeError, ValueError, OverflowError):
             return
         if not math.isfinite(equity) or equity <= 0 or not math.isfinite(balance):
@@ -2506,51 +2735,75 @@ class Supervisor:
         stressed = ((margin_level > 0 and margin_level < margin_floor) or
                     loss_pct >= loss_limit or drawdown_pct >= loss_limit)
         if not stressed:
-            for st in e.pos.values():
-                st["basket_inv"] = 0
+            for key, st in state_items:
+                lock = e._position_lock(key)
+                if lock.acquire(blocking=False):
+                    try:
+                        if e.pos.get(key) is st:
+                            st["basket_inv"] = 0
+                    finally:
+                        lock.release()
             return
 
         candidates = []
-        for key, st in list(e.pos.items()):
-            pos = e.cur.get(key)
-            if not pos or st.get("exit_pending") or st.get("partial_pending"):
+        for key, st in state_items:
+            pos = live.get(key)
+            if not pos:
+                continue
+            lock = e._position_lock(key)
+            if not lock.acquire(blocking=False):
                 continue
             try:
-                R = float(st.get("R", 0.0))
-                health = float(st.get("health", 50.0))
-                mk = e.market.assess(st["side"])
-            except Exception:
-                continue
-            adverse = (R < 0 and health < float(cfg.get("basket_health_below", 35.0)) and
-                       mk.get("pressure", 0.0) <= -0.45 and
-                       (mk.get("m5", 0.0) < 0 or mk.get("m15", 0.0) < 0 or
-                        mk.get("phase") in ("exhaustion", "unstable")))
-            st["basket_inv"] = int(st.get("basket_inv", 0)) + 1 if adverse else 0
-            e._persist_position(st)
-            if adverse and st["basket_inv"] >= int(cfg.get("basket_confirmations", 3)):
-                # Lowest health / worst R first; one full close maximum per pass.
-                candidates.append((health, R, key, st, pos, mk))
+                if e.pos.get(key) is not st or st.get("exit_pending") or st.get("partial_pending"):
+                    continue
+                try:
+                    R = float(st.get("R", 0.0))
+                    health = float(st.get("health", 50.0))
+                    mk = e.market.assess(st["side"])
+                except Exception:
+                    continue
+                adverse = (R < 0 and health < float(cfg.get("basket_health_below", 35.0)) and
+                           mk.get("pressure", 0.0) <= -0.45 and
+                           (mk.get("m5", 0.0) < 0 or mk.get("m15", 0.0) < 0 or
+                            mk.get("phase") in ("exhaustion", "unstable")))
+                st["basket_inv"] = int(st.get("basket_inv", 0)) + 1 if adverse else 0
+                e._persist_position(st)
+                if adverse and st["basket_inv"] >= int(cfg.get("basket_confirmations", 3)):
+                    candidates.append((health, R, key, st, pos, mk))
+            finally:
+                lock.release()
         if not candidates:
             return
         _health, _r, key, st, pos, mk = sorted(candidates, key=lambda x: (x[0], x[1]))[0]
-        st["exit_pending"] = {"reason": "BASKET_RISK_REDUCTION", "requested_at": time.time(),
-                              "ticket": pos["ticket"]}
-        e._persist_position(st)  # write-ahead protection against duplicate close requests
-        try:
-            closed = e.close_verified(st, pos, float(pos["volume"]), "BASKET_RISK_REDUCTION")
-        except UnknownOutcome:
-            e.emit("management_unconfirmed", dict(kind="basket_close", ticket=pos["ticket"],
-                                                     reason="unknown_outcome_reconcile_only"))
+        lock = e._position_lock(key)
+        if not lock.acquire(blocking=False):
             return
-        if closed:
-            e.emit("basket_risk_reduction", dict(ticket=pos["ticket"], r=st.get("R"),
-                                                  health=st.get("health"), phase=mk.get("phase"),
-                                                  floating_before=floating, loss_pct=loss_pct,
-                                                  margin_level=margin_level))
-        else:
-            e.emit("management_unconfirmed", dict(kind="basket_close", ticket=pos["ticket"],
-                                                    reason="broker_not_confirmed_no_retry"))
-        e._persist_position(st)
+        try:
+            if e.pos.get(key) is not st or st.get("exit_pending") or st.get("partial_pending"):
+                return
+            current = e._find(pos["ticket"])
+            if not current:
+                return
+            st["exit_pending"] = {"reason": "BASKET_RISK_REDUCTION", "requested_at": time.time(),
+                                  "ticket": current["ticket"]}
+            e._persist_position(st)
+            try:
+                closed = e.close_verified(st, current, float(current["volume"]), "BASKET_RISK_REDUCTION")
+            except UnknownOutcome:
+                e.emit("management_unconfirmed", dict(kind="basket_close", ticket=current["ticket"],
+                                                         reason="unknown_outcome_reconcile_only"))
+                return
+            if closed:
+                e.emit("basket_risk_reduction", dict(ticket=current["ticket"], r=st.get("R"),
+                                                      health=st.get("health"), phase=mk.get("phase"),
+                                                      floating_before=floating, loss_pct=loss_pct,
+                                                      margin_level=margin_level))
+            else:
+                e.emit("management_unconfirmed", dict(kind="basket_close", ticket=current["ticket"],
+                                                        reason="broker_not_confirmed_no_automatic_resend"))
+            e._persist_position(st)
+        finally:
+            lock.release()
 
     def _resolve_partial(self, st, pos):
         pp = st.get("partial_pending")
