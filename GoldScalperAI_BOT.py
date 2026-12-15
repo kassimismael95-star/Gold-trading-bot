@@ -831,6 +831,78 @@ class Bot:
             self.acct_for(t, req, acc_id)
             return {"commands": t.all("SELECT * FROM commands WHERE account_id=? ORDER BY created_at DESC LIMIT 50", (acc_id,))}
 
+        @r("GET", "/api/v1/web/accounts/<acc_id>/commands/<cid>", "web")
+        def get_cmd(t, req, acc_id, cid):
+            self.acct_for(t, req, acc_id)
+            command = t.one("SELECT * FROM commands WHERE id=? AND account_id=?", (cid, acc_id))
+            if not command:
+                raise HttpError(404, "command not found")
+            ts = now()
+            lease = t.one("SELECT * FROM leases WHERE account_id=?", (acc_id,))
+            worker = t.one("SELECT id,hostname,version,revoked,info,last_seen FROM workers WHERE id=?", (lease["worker_id"],)) if lease else None
+            if worker:
+                worker["info"] = json.loads(worker["info"]) if worker.get("info") else {}
+            freshness = max(20.0, float(HEARTBEAT_SECONDS) * 3.0)
+            worker_age = max(0.0, ts - float(worker["last_seen"])) if worker and worker.get("last_seen") is not None else None
+            worker_active = bool(worker and not worker.get("revoked") and worker_age is not None and worker_age <= freshness)
+            all_workers = t.all("SELECT id,revoked,info,last_seen FROM workers")
+            registered = len(all_workers)
+            previously_seen_workers = sum(1 for item in all_workers if not item.get("revoked") and item.get("last_seen") is not None)
+            active_workers = []
+            for item in all_workers:
+                info = json.loads(item["info"]) if item.get("info") else {}
+                age = max(0.0, ts - float(item["last_seen"])) if item.get("last_seen") is not None else None
+                try: slots = max(0, int(info.get("available_account_slots") or 0))
+                except (TypeError, ValueError, OverflowError): slots = 0
+                if not item.get("revoked") and age is not None and age <= freshness:
+                    active_workers.append({"mt5_ready": info.get("mt5_ready") is True, "slots": slots})
+            raw = str(command.get("status") or "created").lower()
+            stage, message = "WAITING_FOR_COMPUTER", "Waiting for an available registered Windows computer to accept this account."
+            if raw in ("confirmed", "failed", "rejected", "expired", "cancelled", "canceled"):
+                stage = raw.upper()
+                detail = command.get("detail")
+                if isinstance(detail, str):
+                    try: detail = json.loads(detail)
+                    except Exception: detail = {"message": detail}
+                detail = detail if isinstance(detail, dict) else {}
+                message = (detail.get("message") or detail.get("reason") or
+                           ("The connector and broker confirmed the command." if raw == "confirmed" else "The command did not complete successfully."))
+            elif worker and worker.get("revoked"):
+                stage, message = "CONNECTOR_REVOKED", "The assigned connector installation has been revoked by the owner administrator. The command cannot run on that computer."
+            elif worker and not worker_active:
+                stage, message = "CONNECTOR_OFFLINE", "The computer is registered, but its connector has not sent a fresh heartbeat. Waiting for the connector to reconnect."
+            elif not worker:
+                if registered == 0:
+                    stage, message = "WAITING_FOR_COMPUTER_REGISTRATION", "No Windows connector has registered with Render yet. Install and start the connector on a computer."
+                elif not active_workers and previously_seen_workers:
+                    stage, message = "CONNECTOR_OFFLINE", "A registered computer has connected before, but its heartbeat is now stale. Bring the connector computer back online and wait for a fresh heartbeat."
+                elif not active_workers:
+                    stage, message = "REGISTERED_CONNECTOR_INACTIVE", "A computer is registered with Render, but no successful heartbeat has ever arrived. Start the connector on that computer."
+                elif not any(x["mt5_ready"] for x in active_workers):
+                    stage, message = "MT5_NOT_READY", "Connectors are online, but none currently reports a ready MT5 terminal."
+                elif not any(x["mt5_ready"] and x["slots"] > 0 for x in active_workers):
+                    stage, message = "WAITING_FOR_CAPACITY", "All online computers are currently full or have no safe capacity. This account is waiting for a slot."
+                else:
+                    stage, message = "WAITING_FOR_COMPUTER_ASSIGNMENT", "A suitable computer is online. Render is waiting to assign the account on its next heartbeat."
+            elif raw == "created":
+                stage, message = "WAITING_FOR_CONNECTOR_POLL", "Render has queued the START command. Waiting for the assigned connector to collect it."
+            elif raw == "delivered":
+                stage, message = "DELIVERED_TO_CONNECTOR", "The command was delivered in the connector heartbeat. Waiting for the connector to acknowledge and initialize MT5."
+            elif raw == "acknowledged":
+                stage, message = "CONNECTOR_ACKNOWLEDGED", "The connector acknowledged the command. Waiting for MT5 and broker confirmation."
+            detail = command.get("detail")
+            if isinstance(detail, str):
+                try: detail = json.loads(detail)
+                except Exception: detail = {"message": detail}
+            return {"command_id": command["id"], "status": raw.upper(), "stage": stage, "user_message": message,
+                    "result": detail if isinstance(detail, dict) else {}, "created_at": command.get("created_at"),
+                    "expires_at": command.get("expires_at"), "broker_confirmed": raw == "confirmed",
+                    "computer_name": worker.get("hostname") if worker else None,
+                    "connector_active": worker_active, "connector_heartbeat_age_seconds": worker_age,
+                    "connector_stage": (worker.get("info") or {}).get("connector_stage") if worker else None,
+                    "mt5_ready": (worker.get("info") or {}).get("mt5_ready") is True if worker else False,
+                    "registered_computers": registered, "active_computers": len(active_workers)}
+
         @r("GET", "/api/v1/web/accounts/<acc_id>/positions", "web")
         def positions(t, req, acc_id):
             self.acct_for(t, req, acc_id)
@@ -946,7 +1018,13 @@ class Bot:
                 w["connector_stage_detail"] = info.get("connector_stage_detail")
                 w["connector_last_error"] = info.get("connector_last_error")
                 w["runtime_updated_at"] = info.get("runtime_updated_at")
-                w["computer_capacity_state"] = ("REVOKED" if w["revoked"] else "OFFLINE" if not w["active"] else
+                w["registration_status"] = "REGISTERED" if not w["revoked"] else "REVOKED"
+                w["connector_status"] = ("REVOKED" if w["revoked"] else
+                    "REGISTERED_INACTIVE" if w.get("last_seen") is None else
+                    "ACTIVE" if w["active"] else "OFFLINE")
+                w["computer_capacity_state"] = ("REVOKED" if w["revoked"] else
+                    "REGISTERED_INACTIVE" if w.get("last_seen") is None else
+                    "OFFLINE" if not w["active"] else
                     "MT5_NOT_READY" if not w["mt5_ready"] else
                     "DRAINING" if w["draining"] else "FULL" if reported_slots <= 0 else "AVAILABLE")
                 w["reported_available_account_slots"] = reported_slots
@@ -2601,6 +2679,17 @@ def selftest():
         status, started = call("POST", "/api/v1/web/accounts/%s/commands" % aid, "customer-1", "customer",
                                {"type": "START", "idempotency_key": "live-start-1"})
         check("customer LIVE START accepted with valid licence and selected mode", status == 201 and started.get("status") == "created")
+        _pending_status, pending_view = call("GET", "/api/v1/web/accounts/%s/commands/%s" % (aid, started.get("command_id")), "customer-1", "customer")
+        check("START reports no registered connector instead of claiming it is running", pending_view.get("stage") == "WAITING_FOR_COMPUTER_REGISTRATION" and pending_view.get("broker_confirmed") is False)
+        _reg_status, _registered_worker = call("POST", "/api/v1/workers/register", "computer-test", "worker",
+            {"installation_id": "test-installation-000000000001", "hostname": "Test Windows PC", "version": VERSION, "capacity": 2})
+        _inactive_status, inactive_view = call("GET", "/api/v1/web/accounts/%s/commands/%s" % (aid, started.get("command_id")), "customer-1", "customer")
+        check("START distinguishes registered-but-inactive connector from missing registration", inactive_view.get("stage") == "REGISTERED_CONNECTOR_INACTIVE" and "registered with Render" in inactive_view.get("user_message", ""))
+        _admin_status, connector_inventory = call("GET", "/api/v1/web/admin/connectors", "service", "admin")
+        check("owner connector inventory exposes REGISTERED_INACTIVE state", connector_inventory.get("connectors", [{}])[0].get("connector_status") == "REGISTERED_INACTIVE")
+        with db.tx() as tx: tx.exec("UPDATE workers SET last_seen=? WHERE installation_id=?", (now() - 1000, "test-installation-000000000001"))
+        _offline_status, offline_view = call("GET", "/api/v1/web/accounts/%s/commands/%s" % (aid, started.get("command_id")), "customer-1", "customer")
+        check("START distinguishes a previously connected but now offline computer", offline_view.get("stage") == "CONNECTOR_OFFLINE")
         call("POST", "/api/v1/web/users/sync", "service", "admin", {"user_id": "customer-2", "is_active": True})
         duplicate_status = 0
         try:
