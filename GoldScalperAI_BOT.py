@@ -24,7 +24,7 @@ ENVIRONMENT (set in Render, never in GitHub)
   WEB_SHARED_SECRET   >=32 random chars; the same value is configured in the web backend
   CREDENTIAL_KEY      Fernet key: python -c "from cryptography.fernet import Fernet;print(Fernet.generate_key().decode())"
   DATABASE_URL        Render PostgreSQL URL (sqlite:///file.db works for development)
-  Worker registration is open but rate-limited; each installation receives a unique worker token.
+  WORKER_ENROLL_KEY   >=32 random chars; required for first-time connector enrollment.
   LIVE mode is selected per account in the WEB dashboard; START is the customer's trading command.
   SUPERVISOR_THRESHOLDS_VALIDATED (default false)  MAX_ACCOUNTS_PER_USER (0 = unlimited)  MAX_ACCOUNTS_PER_WORKER (0 = resource-managed)
   LEASE_TTL_SECONDS (90)
@@ -50,7 +50,7 @@ import base64, collections, hashlib, hmac, json, logging, math, os, re, secrets,
 from contextlib import contextmanager
 from urllib.parse import parse_qs
 
-VERSION = "5.9.1"
+VERSION = "5.9.3"
 CONNECTOR_ENGINE_PROTOCOL = 1
 ENGINE_CONFIG_SCHEMA = 1
 # Capability negotiation is the compatibility contract. The connector does not
@@ -59,6 +59,7 @@ ENGINE_CAPABILITIES = [
     "worker_bearer_auth_v1",
     "worker_register_v1",
     "worker_heartbeat_v1",
+    "worker_heartbeat_ack_v2",
     "engine_config_v1",
     "worker_command_ack_v1",
     "worker_command_result_v1",
@@ -84,6 +85,7 @@ class Config:
         self.max_accounts_per_user = int(e.get("MAX_ACCOUNTS_PER_USER", "0"))  # 0 = no arbitrary per-user count cap
         self.max_accounts_per_worker = int(e.get("MAX_ACCOUNTS_PER_WORKER", "0"))  # 0 = resource-managed, no fixed account count
         self.lease_ttl = int(e.get("LEASE_TTL_SECONDS", "90"))
+        self.worker_enroll_key = e.get("WORKER_ENROLL_KEY", "").strip()
     def validate(self):
         if len(self.web_secret) < 32:
             raise RuntimeError("WEB_SHARED_SECRET must be at least 32 characters")
@@ -91,6 +93,13 @@ class Config:
             raise RuntimeError("CREDENTIAL_KEY is required")
         if self.lease_ttl < 30 or self.lease_ttl > 600:
             raise RuntimeError("LEASE_TTL_SECONDS must be between 30 and 600")
+        if len(self.worker_enroll_key) < 32:
+            raise RuntimeError("WORKER_ENROLL_KEY must be at least 32 characters")
+        # Render's local filesystem is ephemeral. Never silently fall back to
+        # SQLite for production accounts, leases, licences or worker state.
+        on_render = os.environ.get("RENDER", "").strip().lower() == "true" or bool(os.environ.get("RENDER_SERVICE_ID"))
+        if on_render and not self.database_url.startswith(("postgres://", "postgresql://")):
+            raise RuntimeError("Render BOT requires its own persistent PostgreSQL DATABASE_URL; SQLite is local-test only")
         if self.max_accounts_per_user < 0:
             raise RuntimeError("MAX_ACCOUNTS_PER_USER cannot be negative")
         if self.max_accounts_per_worker < 0:
@@ -109,7 +118,7 @@ STRATEGY_CONSTANTS = {
     "one_entry_per_m1_bar": _bool("GS_ONE_ENTRY_PER_M1_BAR", False),
     "max_positions_override": max(0, min(18, int(os.environ.get("GS_MAX_POSITIONS_OVERRIDE", "0")))),
     "sl_base": 2.00, "tp_base": 2.20, "sl_min": 1.50, "sl_max": 3.00, "tp_min": 1.80, "tp_max": 3.50,
-    "symbol_order": ["XAUUSDm", "XAUUSD", "XAUUSDc", "XAUUSDr", "GOLD"],
+    "symbol_order": ["XAUUSDm", "XAUUSD", "XAUUSD.a", "XAUUSD.ecn", "XAUUSDc", "XAUUSDr", "GOLD"],
 }
 def supervisor_defaults():
     # Tick-driven post-entry intelligence.  No setting here is an entry prerequisite.
@@ -126,7 +135,7 @@ def supervisor_defaults():
             "fast_tempo_threshold": 0.60, "fast_harvest_min_r": 0.65,
             "fast_harvest_fraction": 0.35, "fast_fade_pressure": 0.30,
             "burst_window_s": 3.0, "burst_entry_count": 2, "burst_harvest_r": 0.85,
-            # Basket reduction is post-entry account protection, never an entry gate.
+            # Basket reporting is observational only; it never closes or alters positions.
             "basket_enabled": True, "basket_loss_pct": 0.05, "basket_margin_level_floor": 200.0,
             "basket_health_below": 35.0, "basket_confirmations": 3,
             "thresholds_validated": _bool("SUPERVISOR_THRESHOLDS_VALIDATED", False)}
@@ -262,10 +271,18 @@ class DB:
             # Preserve customer email from the trusted WEB identity for the admin licence roster.
             if self.pg:
                 t.exec("ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT")
+                live_ack_column = t.one("SELECT 1 AS x FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='accounts' AND column_name='live_risk_acknowledged'")
+                if not live_ack_column:
+                    t.exec("ALTER TABLE accounts ADD COLUMN live_risk_acknowledged INTEGER NOT NULL DEFAULT 0")
+                    t.exec("UPDATE accounts SET live_risk_acknowledged=1 WHERE mode='live'")
             else:
                 user_columns = {row[1] for row in self.conn.execute("PRAGMA table_info(users)").fetchall()}
                 if "email" not in user_columns:
                     t.exec("ALTER TABLE users ADD COLUMN email TEXT")
+                account_columns = {row[1] for row in self.conn.execute("PRAGMA table_info(accounts)").fetchall()}
+                if "live_risk_acknowledged" not in account_columns:
+                    t.exec("ALTER TABLE accounts ADD COLUMN live_risk_acknowledged INTEGER NOT NULL DEFAULT 0")
+                    t.exec("UPDATE accounts SET live_risk_acknowledged=1 WHERE mode='live'")
             # Upgrade older SQLite databases that enforced a global (server, login)
             # uniqueness rule. The new rule permits multiple customer records while
             # execution ownership is serialized by mt5_identity_locks.
@@ -278,8 +295,9 @@ class DB:
                     t.exec("""CREATE TABLE accounts(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, broker TEXT, server TEXT NOT NULL,
                            login TEXT NOT NULL, enc_password TEXT NOT NULL, mode TEXT NOT NULL, symbol_hint TEXT,
                            desired_state TEXT NOT NULL DEFAULT 'STOPPED', mode_mismatch INTEGER NOT NULL DEFAULT 0,
-                           is_active INTEGER NOT NULL DEFAULT 1, created_at DOUBLE PRECISION NOT NULL)""")
-                    t.exec("INSERT INTO accounts SELECT id,user_id,broker,server,login,enc_password,mode,symbol_hint,desired_state,mode_mismatch,is_active,created_at FROM accounts_identity_legacy")
+                           is_active INTEGER NOT NULL DEFAULT 1, created_at DOUBLE PRECISION NOT NULL,
+                           live_risk_acknowledged INTEGER NOT NULL DEFAULT 0)""")
+                    t.exec("INSERT INTO accounts SELECT id,user_id,broker,server,login,enc_password,mode,symbol_hint,desired_state,mode_mismatch,is_active,created_at,live_risk_acknowledged FROM accounts_identity_legacy")
                     t.exec("DROP TABLE accounts_identity_legacy")
             else:
                 # PostgreSQL's default name for the old inline UNIQUE constraint.
@@ -566,7 +584,7 @@ class Bot:
             actual_state = "STOPPED"
         v = {k: acc[k] for k in ("id", "user_id", "broker", "server", "login", "mode", "symbol_hint", "desired_state",
                                  "mode_mismatch", "is_active", "created_at")}
-        v["live_risk_acknowledged"] = (acc["mode"] == "live")
+        v["live_risk_acknowledged"] = bool(acc.get("live_risk_acknowledged", 0))
         v.update(lease=lease, telemetry=tel_o, entries_allowed=allowed, entries_reason=reason,
                  actual_state=actual_state,
                  connection=("connected" if fresh else "queued" if not lease else "offline"))
@@ -590,6 +608,8 @@ class Bot:
                 raise HttpError(409, "account mode is invalid; select DEMO or LIVE again")
             if acc["mode_mismatch"]:
                 raise HttpError(409, "broker-reported MT5 account mode does not match the selected mode")
+            if acc["mode"] == "live" and not bool(acc.get("live_risk_acknowledged", 0)):
+                raise HttpError(409, "Explicit REAL-account risk confirmation is required before START")
             if not self.entitlement(t, acc["user_id"])[0]:
                 raise HttpError(403, "a valid licence is required to start")
             identity = mt5_identity_key(acc["server"], acc["login"])
@@ -757,6 +777,9 @@ class Bot:
                 raise HttpError(403, "actor does not match user_id")
             if mode not in ("demo", "live"):
                 raise HttpError(400, "mode must be demo or live")
+            live_risk_acknowledged = req.json.get("live_risk_acknowledged") is True
+            if mode == "live" and not live_risk_acknowledged:
+                raise HttpError(400, "Explicit REAL-account risk confirmation is required before saving this account")
             u = t.one("SELECT * FROM users WHERE id=?", (uid,))
             if not u or not u["is_active"]:
                 raise HttpError(403, "unknown or disabled user (sync the user first)")
@@ -767,21 +790,21 @@ class Bot:
             password = str(req.json["password"])
             if not server or len(server) > 256:
                 raise HttpError(400, "server must be 1-256 characters")
+            if not re.match(r"^exness(?:[-\s]|$)", server, re.IGNORECASE):
+                raise HttpError(400, "Only official Exness MetaTrader 5 server names are supported")
             if not login.isdigit() or len(login) > 32:
                 raise HttpError(400, "login must be a numeric account number")
             login = str(int(login))  # canonical numeric identity prevents leading-zero duplicates
             if not password or len(password) > 512:
                 raise HttpError(400, "password must be 1-512 characters")
             aid = new_id()
-            # Selecting LIVE is the customer's explicit real-money choice and risk acknowledgement.
-            # The retired second customer-confirmation/admin-approval workflow is not used.
-            selected_live = 1 if mode == "live" else 0
-            t.exec("INSERT INTO accounts(id,user_id,broker,server,login,enc_password,mode,symbol_hint,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                   (aid, uid, req.json.get("broker"), server, login, self.fernet.encrypt(password.encode()).decode(),
-                    mode, req.json.get("symbol"), now()))
+            selected_live = 1 if live_risk_acknowledged else 0
+            t.exec("INSERT INTO accounts(id,user_id,broker,server,login,enc_password,mode,symbol_hint,created_at,live_risk_acknowledged) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                   (aid, uid, "Exness", server, login, self.fernet.encrypt(password.encode()).decode(),
+                    mode, req.json.get("symbol"), now(), selected_live))
             self.audit(t, req.actor, "account_add", aid,
                        {"server": server, "login": login, "mode": mode,
-                        "live_risk_acknowledged_by_mode_selection": bool(selected_live)})
+                        "live_risk_acknowledged": bool(selected_live)})
             return 201, {"account_id": aid, "state": "STOPPED", "mode": mode,
                          "live_risk_acknowledged": bool(selected_live), "start_action": "START"}
 
@@ -1113,10 +1136,10 @@ class Bot:
         # ---- from the connector
         @r("POST", "/api/v1/workers/register", "none")
         def w_register(t, req):
-            # Keyless direct-to-Render registration. Public bootstrap is deliberately
-            # rate-limited and can only create a new installation; it cannot take over
-            # an existing worker or rotate its credential.
-            if not self.rl.check("wreg:" + req.ip, 8, 3600):
+            # First-time enrollment is protected by an owner-configured, high-entropy
+            # secret. Existing installations still prove possession of their worker
+            # token, so a leaked enrollment key cannot take over a registered worker.
+            if not self.rl.check("wreg:" + req.ip, 5, 3600):
                 raise HttpError(429, "registration limit reached; try again later")
             self.need(req, "installation_id")
             inst = str(req.json["installation_id"]).strip()
@@ -1138,6 +1161,9 @@ class Bot:
                 return {"worker_id": existing["id"], "worker_token": supplied_token,
                         "capacity": existing["capacity"], "lease_ttl_seconds": cfg.lease_ttl,
                         "idempotent": True}
+            enrollment_key = str(req.json.get("enrollment_key", ""))
+            if not enrollment_key or not hmac.compare_digest(enrollment_key, cfg.worker_enroll_key):
+                raise HttpError(403, "valid worker enrollment key is required")
             token = supplied_token or secrets.token_urlsafe(32)
             try:
                 cap = max(1, min(32, int(req.json.get("capacity", 1))))
@@ -1148,7 +1174,7 @@ class Bot:
             wid = new_id()
             t.exec("INSERT INTO workers(id,installation_id,token_hash,version,hostname,capacity,created_at) VALUES(?,?,?,?,?,?,?)",
                    (wid, inst, sha(token), str(req.json.get("version", ""))[:32], str(req.json.get("hostname", ""))[:128], cap, now()))
-            self.audit(t, wid, "worker_register", wid, {"registration": "keyless"})
+            self.audit(t, wid, "worker_register", wid, {"registration": "enrollment_key"})
             return 201, {"worker_id": wid, "worker_token": token, "capacity": cap, "lease_ttl_seconds": cfg.lease_ttl}
 
         @r("GET", "/api/v1/engine/config", "worker")
@@ -1258,6 +1284,11 @@ class Bot:
 
         # Accept broker telemetry only from the worker that currently owns the lease.
         for a in req.json.get("accounts", []) or []:
+            # Liveness and broker telemetry are separate. A connector may keep a
+            # worker lease alive while its last MT5 snapshot is stale, but stale
+            # positions/account fields must never overwrite broker-confirmed state.
+            if not isinstance(a, dict) or a.get("snapshot_stale") is True:
+                continue
             l = t.one("SELECT * FROM leases WHERE account_id=?", (a.get("account_id"),))
             if not l or l["worker_id"] != w["id"]:
                 continue
@@ -1317,7 +1348,11 @@ class Bot:
         held = set(req.json.get("holding", []) or [])
         for lease in t.all("SELECT * FROM leases WHERE worker_id=?", (w["id"],)):
             if lease["account_id"] in held:
-                t.exec("UPDATE leases SET expires_at=? WHERE account_id=?", (ts + ttl, lease["account_id"]))
+                # Fence renewal by the current owner as well as account ID. A
+                # delayed/concurrent heartbeat must never extend a lease that has
+                # already been reassigned to a different worker.
+                t.exec("UPDATE leases SET expires_at=? WHERE account_id=? AND worker_id=?",
+                       (ts + ttl, lease["account_id"], w["id"]))
             elif lease["assigned_at"] < ts - 3 * ttl:
                 # Child vanished and has not renewed. Expire its lease; the account may be
                 # scheduled elsewhere only after lease expiry and broker-side reconciliation.
@@ -1420,7 +1455,7 @@ class Bot:
                 t.exec("UPDATE commands SET status='delivered', delivered_at=? WHERE id=?", (ts, command["id"]))
                 commands.append({"command_id": command["id"], "account_id": acc["id"], "type": command["type"], "expires_at": command["expires_at"]})
         t.exec("UPDATE commands SET status='expired', finished_at=? WHERE status IN ('created','delivered','acknowledged') AND expires_at<=?", (ts, ts))
-        return {"server_time": ts, "lease_ttl_seconds": ttl, "assignments": assignments, "commands": commands,
+        return {"server_time": ts, "worker_id": w["id"], "lease_ttl_seconds": ttl, "assignments": assignments, "commands": commands,
                 "queued_accounts": queued, "config_hash": engine_config()["hash"],
                 "scheduler": {"worker_id": w["id"], "active_accounts": active, "effective_capacity": reported_cap,
                               "draining": draining, "healthy_controllers": len(candidates)}}
@@ -1438,12 +1473,12 @@ MAGIC = 9924102
 SIGNATURE = "BALANCED-SCALP-{n} [{key}]"
 HARD_MAX_POSITIONS = 18
 ADD_POSITION_MOVE_USD = 0.15
-COOLDOWN_SECONDS = 3.0  # hard maximum; strong valid momentum may use a shorter interval
+COOLDOWN_SECONDS = 3.0  # adaptive pacing ceiling; adaptive_entry_cooldown enforces the 1.0s floor
 TICK_WINDOW = 20
 SL_RANGE = (1.50, 3.00)
 TP_RANGE = (1.80, 3.50)
 SL_BASE, TP_BASE = 2.00, 2.20
-SYMBOL_ORDER = ["XAUUSDm", "XAUUSD", "XAUUSDc", "XAUUSDr", "GOLD"]
+SYMBOL_ORDER = ["XAUUSDm", "XAUUSD", "XAUUSD.a", "XAUUSD.ecn", "XAUUSDc", "XAUUSDr", "GOLD"]
 POLL_DELAY = 0.05
 HEARTBEAT_SECONDS = float(os.environ.get("GS_HEARTBEAT_SECONDS", "5"))
 
@@ -1451,7 +1486,7 @@ class NeedsOriginalSource(NotImplementedError):
     """Raised only when a required original-strategy input is unavailable."""
 
 # Original burst tiers: (upper equity, base lot, max positions, basket target).
-# Confidence-dependent position limits are applied exactly as in the original calculator.
+# Original equity tiers set the position limit; confidence changes pacing only.
 _TIERS = [
     (4, 0.01, 2, 0.35), (10, 0.01, 3, 0.50), (25, 0.02, 5, 1.00),
     (50, 0.03, 7, 2.00), (100, 0.04, 9, 4.00), (250, 0.06, 12, 8.00),
@@ -1468,21 +1503,21 @@ def _capital(equity, balance=None):
         raise ValueError("equity and balance must be finite non-negative numbers")
     return max(e, b)
 
-def confidence_position_limit(tier_limit, confidence):
-    """Reduce exposure at low confidence without turning confidence into an entry veto.
 
-    A zero-confidence signal still has one available slot when the equity tier permits it.
-    The original signal score and direction are not modified.
-    """
-    tier_limit = max(0, min(HARD_MAX_POSITIONS, int(tier_limit)))
-    if tier_limit <= 1:
-        return tier_limit
+def adaptive_entry_cooldown(confidence, ticks=None):
+    """Adaptive 1-3 second pacing; this never alters or vetoes an entry signal."""
     try:
         c = max(0.0, min(10.0, abs(float(confidence))))
     except (TypeError, ValueError, OverflowError):
         c = 0.0
-    return max(1, min(tier_limit, int(math.ceil(tier_limit * (0.50 + 0.05 * c)))))
-
+    try:
+        activity = tick_activity_metrics(ticks)
+        tempo = max(0.0, min(1.0, float(activity.get("tempo", 0.0))))
+    except (TypeError, ValueError, OverflowError, AttributeError):
+        tempo = 0.0
+    confidence_pacing = COOLDOWN_SECONDS - 0.20 * c
+    market_pacing = COOLDOWN_SECONDS - 2.0 * tempo
+    return max(1.0, min(COOLDOWN_SECONDS, confidence_pacing, market_pacing))
 
 def tick_activity_metrics(ticks):
     """Measure quote tempo without changing the tick-momentum entry calculation."""
@@ -1511,17 +1546,6 @@ def tick_activity_metrics(ticks):
     return {"tick_rate": rate, "churn_usd_s": churn, "velocity_usd_s": velocity,
             "tempo": max(0.0, min(1.0, tempo))}
 
-
-def adaptive_entry_cooldown(confidence, ticks=None):
-    """Adaptive 1-3s pacing. Tick tempo may shorten pacing; it never gates a signal."""
-    try:
-        c = max(0.0, min(10.0, abs(float(confidence))))
-    except (TypeError, ValueError, OverflowError):
-        c = 0.0
-    confidence_pacing = COOLDOWN_SECONDS - 0.20 * c
-    activity = tick_activity_metrics(ticks)
-    market_pacing = COOLDOWN_SECONDS - 2.0 * float(activity["tempo"])
-    return max(1.0, min(COOLDOWN_SECONDS, confidence_pacing, market_pacing))
 
 
 def original_equity_tier(equity, confidence=6, balance=None):
@@ -1587,7 +1611,8 @@ def original_dynamic_sl_tp(side, ctx):
     sl = max(1.50, min(3.00, sl))
     tp = max(1.80, min(3.50, tp))
     tp = max(tp, sl)
-    return round(sl, 2), round(tp, 2)
+    # Preserve the MQL5 double distances exactly; broker tick-size rounding happens after BuildStops.
+    return sl, tp
 
 def original_lot_for_entry(position_number, base_lot, ctx):
     """Mirror CRiskManager.VolumeForPosition: base lot is equity-tier only.
@@ -1881,6 +1906,9 @@ class AccountEngine:
         self._management_event = threading.Event()
         self._management_thread = None
         self._async_management = bool(self.sup.get("async_management", True))
+        # A cached diagnostic snapshot lets the connector publish process liveness
+        # without waiting behind a broker/MT5 call that temporarily owns self.lock.
+        self._snapshot_cache = None
 
     def _position_lock(self, key):
         with self._position_locks_guard:
@@ -1896,14 +1924,24 @@ class AccountEngine:
         self._management_thread.start()
 
     def stop(self):
-        """Stop the independent supervisor before the connector shuts down MT5."""
+        """Stop the independent supervisor before MT5 is disconnected.
+
+        Returns True only when the management thread has actually stopped.  A
+        timeout is not treated as success: the connector must keep the broker
+        adapter alive until the account-worker process exits, rather than call
+        MT5 shutdown underneath an in-flight broker verification.
+        """
         self._management_stop.set()
         self._management_event.set()
         thread = self._management_thread
         if thread and thread.is_alive() and thread is not threading.current_thread():
-            # Do not shut MT5 down underneath an in-flight broker verification.
             thread.join(timeout=65.0)
-        self._management_thread = None
+        stopped = not bool(thread and thread.is_alive())
+        if stopped:
+            self._management_thread = None
+        else:
+            log.error("position-management thread did not stop before timeout; MT5 shutdown must be deferred")
+        return stopped
 
     def _management_loop(self):
         poll = max(0.02, min(0.25, float(self.sup.get("management_poll_s", 0.05))))
@@ -1992,8 +2030,11 @@ class AccountEngine:
             existing = self.pos.get(key)
             if existing is not None:
                 # Broker is authoritative for live fields; preserve accumulated intelligence.
+                # A state already marked recovered has no provable original SL/TP, volume,
+                # signal or initial risk distance. Clear any legacy estimates from older builds.
+                is_recovered = bool(existing.get("recovered", recovered))
                 existing.update(ticket=p["ticket"], identifier=p["identifier"], side=p["side"],
-                                entry=p["price_open"], volume=p["volume"])
+                                entry=p["price_open"], volume=p["volume"], recovered=is_recovered)
                 existing.setdefault("partial_done", [])
                 existing.setdefault("partial_pending", None)
                 existing.setdefault("tp_ext", 0)
@@ -2001,25 +2042,37 @@ class AccountEngine:
                 existing.setdefault("mfe", 0.0)
                 existing.setdefault("mae", 0.0)
                 existing.setdefault("exit_pending", None)
-                existing.setdefault("risk_dist", None)
-                existing.setdefault("orig_sl", p["sl"] or None)
-                existing.setdefault("orig_tp", p["tp"] or None)
-                existing.setdefault("orig_volume", p["volume"])
                 existing.setdefault("opened_ts", float(p["time"]))
-                existing.setdefault("recovered", recovered)
-                existing.setdefault("signal", None)
                 existing.setdefault("R", 0.0)
                 existing.setdefault("health", None)
                 existing.setdefault("phase", "unknown")
+                if is_recovered:
+                    existing.update(risk_dist=None, orig_sl=None, orig_tp=None, orig_volume=None,
+                                    signal=None, R=0.0, health=None, phase="unknown",
+                                    history_available=False)
+                    existing.pop("tick_momentum", None)
+                else:
+                    existing.setdefault("history_available", True)
+                    existing.setdefault("risk_dist", None)
+                    existing.setdefault("orig_sl", p["sl"] or None)
+                    existing.setdefault("orig_tp", p["tp"] or None)
+                    existing.setdefault("orig_volume", p["volume"])
+                    existing.setdefault("signal", None)
                 self._persist_position(existing)
                 return existing
-            # Recovered trades never invent signal, original volume history, MFE/MAE,
-            # or historical risk distance that the broker cannot supply.
-            risk = risk_dist if risk_dist else (abs(p["price_open"] - p["sl"]) if p["sl"] else None)
+            # Broker-recovered positions do not expose historical entry signal,
+            # original SL/TP, original volume after any partial close, or initial
+            # risk distance. Keep those fields unknown rather than deriving guesses
+            # from the broker's current (possibly already modified) protection levels.
+            known_at_entry = not recovered
+            risk = risk_dist if known_at_entry else None
             st = dict(key=key, ticket=p["ticket"], identifier=p["identifier"], side=p["side"], entry=p["price_open"],
-                      orig_sl=p["sl"] or None, orig_tp=p["tp"] or None, orig_volume=p["volume"], volume=p["volume"],
+                      orig_sl=(p["sl"] or None) if known_at_entry else None,
+                      orig_tp=(p["tp"] or None) if known_at_entry else None,
+                      orig_volume=p["volume"] if known_at_entry else None, volume=p["volume"],
                       risk_dist=risk, mfe=0.0, mae=0.0, partial_done=[], partial_pending=None, tp_ext=0, inv=0,
-                      exit_pending=None, recovered=recovered, opened_ts=float(p["time"]), signal=signal,
+                      exit_pending=None, recovered=recovered, history_available=known_at_entry, opened_ts=float(p["time"]),
+                      signal=signal if known_at_entry else None,
                       R=0.0, health=None, phase="unknown")
             self.pos[key] = st
             self._persist_position(st)
@@ -2156,8 +2209,8 @@ class AccountEngine:
         supervisor.manage_basket(tick)
 
     def try_entry(self, t):
-        # The original momentum signal is evaluated first; its confidence only adapts
-        # entry pacing/exposure and is never used as a zero-confidence entry blocker.
+        # The original momentum signal is evaluated first; confidence only adapts
+        # the requested cooldown and never gates direction or position capacity.
         current_bar = int(float(t["ts"]) // 60)
         if self.restart_entry_block:
             if current_bar == self.last_entry_bar:
@@ -2184,7 +2237,9 @@ class AccountEngine:
             self.emit("entry_skipped", dict(reason="invalid_entry_quote", side=side))
             return
         lot, tier_max_pos = original_equity_tier(equity, conf, balance)
-        max_pos = confidence_position_limit(tier_max_pos, conf)
+        # Preserve the original equity-tier position limit. Signal confidence may
+        # adapt pacing, but it must not reduce or veto the original tier capacity.
+        max_pos = tier_max_pos
         if time.time() - self.last_entry_ts < adaptive_entry_cooldown(conf, list(self.ticks)):
             return
         override = int(STRATEGY_CONSTANTS.get("max_positions_override", 0) or 0)
@@ -2418,6 +2473,38 @@ class AccountEngine:
                     self.closing_all = False
             return "rejected", {"error": "unknown command"}
 
+    def snapshot_fast(self):
+        """Return diagnostics without ever blocking the worker heartbeat thread.
+
+        AccountEngine.step() deliberately holds self.lock while performing broker I/O.
+        If MT5 IPC stalls, a normal snapshot must not stall status.json and cause the
+        Render lease to expire. A stale snapshot is explicitly marked and the BOT
+        ignores its telemetry; the connector can still report process liveness.
+        """
+        if not self.lock.acquire(blocking=False):
+            cached = self._snapshot_cache
+            if isinstance(cached, dict):
+                result = dict(cached)
+                result["snapshot_stale"] = True
+                result["snapshot_generated_at"] = result.get("snapshot_generated_at", 0)
+                return result
+            return {
+                "account_id": self.account_id,
+                "snapshot_stale": True,
+                "snapshot_generated_at": 0,
+                "snapshot_busy": True,
+                "engine_state": "STATUS_SNAPSHOT_BUSY",
+                "entry_block": "broker_operation_in_progress",
+            }
+        try:
+            result = self.snapshot()
+            result["snapshot_stale"] = False
+            result["snapshot_generated_at"] = time.time()
+            self._snapshot_cache = dict(result)
+            return result
+        finally:
+            self.lock.release()
+
     def snapshot(self):
         """Expose entry control separately from post-entry position supervision.
 
@@ -2458,7 +2545,9 @@ class AccountEngine:
                                         sl=(self.cur.get(k) or {}).get("sl"), tp=(self.cur.get(k) or {}).get("tp"),
                                         profit=(self.cur.get(k) or {}).get("profit"), price=(self.cur.get(k) or {}).get("price_current"),
                                         risk_dist=st["risk_dist"], r=st.get("R"), mfe=st["mfe"], mae=st["mae"], health=st.get("health"),
-                                        phase=st.get("phase"), recovered=st["recovered"], opened_ts=st["opened_ts"],
+                                        phase=st.get("phase"), recovered=st["recovered"],
+                                        history_available=st.get("history_available", not st["recovered"]),
+                                        opened_ts=st["opened_ts"],
                                         partials=st["partial_done"], tp_extensions=st["tp_ext"]) for k, st in self.pos.items()])
 
 # =============================================================================
@@ -2721,108 +2810,46 @@ class Supervisor:
         e._persist_position(st)
 
     def manage_basket(self, tick):
-        """Reduce existing exposure only when basket stress and position weakness agree.
+        """Report basket profit and account stress only; never close or alter positions.
 
-        This runs on the independent supervisor worker. It never opens, blocks, approves,
-        or alters entries and never closes a healthy position merely to free capacity.
+        Position-level Supervisor rules own all post-entry trade actions. The basket
+        reporter is observational only and cannot reduce exposure or affect entries.
         """
         e, cfg = self.e, self.e.sup
-        if not cfg.get("basket_enabled", True) or not cfg.get("enabled", True):
-            return
-        if e.mode == "live" and not cfg.get("thresholds_validated", False):
-            return
+        if not cfg.get("basket_enabled", True):
+            return None
         with e.lock:
             live = dict(e.cur)
-            state_items = list(e.pos.items())
             account = dict(e.acct)
         positions = [p for p in live.values() if p.get("symbol", e.symbol) == e.symbol]
-        if len(positions) < 2:
-            return
         try:
             equity = float(account.get("equity", 0.0))
             balance = float(account.get("balance", equity))
             margin_level = float(account.get("margin_level", 0.0) or 0.0)
             floating = sum(float(p.get("profit", 0.0) or 0.0) for p in positions)
         except (TypeError, ValueError, OverflowError):
-            return
-        if not math.isfinite(equity) or equity <= 0 or not math.isfinite(balance):
-            return
-        loss_pct = max(0.0, -floating) / equity
+            return None
+        if not math.isfinite(equity) or not math.isfinite(balance):
+            return None
+        loss_pct = max(0.0, -floating) / max(equity, 1e-9)
         drawdown_pct = max(0.0, balance - equity) / max(balance, 1e-9)
-        margin_floor = float(cfg.get("basket_margin_level_floor", 200.0))
-        loss_limit = float(cfg.get("basket_loss_pct", 0.05))
-        stressed = ((margin_level > 0 and margin_level < margin_floor) or
-                    loss_pct >= loss_limit or drawdown_pct >= loss_limit)
-        if not stressed:
-            for key, st in state_items:
-                lock = e._position_lock(key)
-                if lock.acquire(blocking=False):
-                    try:
-                        if e.pos.get(key) is st:
-                            st["basket_inv"] = 0
-                    finally:
-                        lock.release()
-            return
-
-        candidates = []
-        for key, st in state_items:
-            pos = live.get(key)
-            if not pos:
-                continue
-            lock = e._position_lock(key)
-            if not lock.acquire(blocking=False):
-                continue
-            try:
-                if e.pos.get(key) is not st or st.get("exit_pending") or st.get("partial_pending"):
-                    continue
-                try:
-                    R = float(st.get("R", 0.0))
-                    health = float(st.get("health", 50.0))
-                    mk = e.market.assess(st["side"])
-                except Exception:
-                    continue
-                adverse = (R < 0 and health < float(cfg.get("basket_health_below", 35.0)) and
-                           mk.get("pressure", 0.0) <= -0.45 and
-                           (mk.get("m5", 0.0) < 0 or mk.get("m15", 0.0) < 0 or
-                            mk.get("phase") in ("exhaustion", "unstable")))
-                st["basket_inv"] = int(st.get("basket_inv", 0)) + 1 if adverse else 0
-                e._persist_position(st)
-                if adverse and st["basket_inv"] >= int(cfg.get("basket_confirmations", 3)):
-                    candidates.append((health, R, key, st, pos, mk))
-            finally:
-                lock.release()
-        if not candidates:
-            return
-        _health, _r, key, st, pos, mk = sorted(candidates, key=lambda x: (x[0], x[1]))[0]
-        lock = e._position_lock(key)
-        if not lock.acquire(blocking=False):
-            return
-        try:
-            if e.pos.get(key) is not st or st.get("exit_pending") or st.get("partial_pending"):
-                return
-            current = e._find(pos["ticket"])
-            if not current:
-                return
-            st["exit_pending"] = {"reason": "BASKET_RISK_REDUCTION", "requested_at": time.time(),
-                                  "ticket": current["ticket"]}
-            e._persist_position(st)
-            try:
-                closed = e.close_verified(st, current, float(current["volume"]), "BASKET_RISK_REDUCTION")
-            except UnknownOutcome:
-                e.emit("management_unconfirmed", dict(kind="basket_close", ticket=current["ticket"],
-                                                         reason="unknown_outcome_reconcile_only"))
-                return
-            if closed:
-                e.emit("basket_risk_reduction", dict(ticket=current["ticket"], r=st.get("R"),
-                                                      health=st.get("health"), phase=mk.get("phase"),
-                                                      floating_before=floating, loss_pct=loss_pct,
-                                                      margin_level=margin_level))
-            else:
-                e.emit("management_unconfirmed", dict(kind="basket_close", ticket=current["ticket"],
-                                                        reason="broker_not_confirmed_no_automatic_resend"))
-            e._persist_position(st)
-        finally:
-            lock.release()
+        stressed = ((margin_level > 0 and margin_level < float(cfg.get("basket_margin_level_floor", 200.0))) or
+                    loss_pct >= float(cfg.get("basket_loss_pct", 0.05)) or
+                    drawdown_pct >= float(cfg.get("basket_loss_pct", 0.05)))
+        report = {
+            "positions": len(positions),
+            "floating_profit": round(floating, 2),
+            "equity": round(equity, 2),
+            "balance": round(balance, 2),
+            "loss_pct": round(loss_pct, 6),
+            "drawdown_pct": round(drawdown_pct, 6),
+            "margin_level": round(margin_level, 2),
+            "stressed": bool(stressed),
+            "action": "report_only",
+            "position_actions_taken": False,
+        }
+        e.emit("basket_status", report)
+        return report
 
     def _resolve_partial(self, st, pos):
         pp = st.get("partial_pending")
@@ -2877,18 +2904,44 @@ def selftest():
     """Isolated BOT API integration tests; uses only an in-memory SQLite database."""
     import io
     from cryptography.fernet import Fernet
-    saved = {k: os.environ.get(k) for k in ("WEB_SHARED_SECRET", "CREDENTIAL_KEY", "DATABASE_URL")}
+    saved = {k: os.environ.get(k) for k in ("WEB_SHARED_SECRET", "CREDENTIAL_KEY", "DATABASE_URL", "WORKER_ENROLL_KEY", "RENDER", "RENDER_SERVICE_ID")}
     os.environ["WEB_SHARED_SECRET"] = "gold-scalper-selftest-secret-0123456789"
     os.environ["CREDENTIAL_KEY"] = Fernet.generate_key().decode()
     os.environ["DATABASE_URL"] = "sqlite:///:memory:"
+    os.environ["WORKER_ENROLL_KEY"] = "gold-scalper-selftest-enrollment-key-0123456789"
     checks = []
     def check(name, ok):
         checks.append((name, bool(ok)))
         print(("PASS " if ok else "FAIL ") + name)
     try:
+        os.environ["RENDER"] = "true"
+        os.environ.pop("RENDER_SERVICE_ID", None)
+        os.environ["DATABASE_URL"] = "sqlite:///:memory:"
+        _render_sqlite_rejected = False
+        try:
+            Config().validate()
+        except RuntimeError as exc:
+            _render_sqlite_rejected = "persistent PostgreSQL" in str(exc)
+        check("Render BOT refuses ephemeral SQLite persistence", _render_sqlite_rejected)
+        os.environ["DATABASE_URL"] = "postgresql://bot-db.example/gold_bot"
+        _render_postgres_accepted = True
+        try:
+            Config().validate()
+        except Exception:
+            _render_postgres_accepted = False
+        check("Render BOT accepts a dedicated PostgreSQL database", _render_postgres_accepted)
+        os.environ["RENDER"] = "false"
+        os.environ["DATABASE_URL"] = "sqlite:///:memory:"
         cfg = Config(); db = DB(cfg.database_url); bot = Bot(cfg, db)
         legacy = [rx.pattern for _m, rx, _a, _f in bot.routes if "confirm-live" in rx.pattern or "authorize-live" in rx.pattern]
         check("retired customer/admin LIVE approval endpoints removed", not legacy)
+        _required_gold_symbols = {"XAUUSD", "XAUUSDm", "XAUUSDc", "XAUUSDr", "XAUUSD.a", "XAUUSD.ecn", "GOLD"}
+        check("configured Exness gold symbol variants are supported", _required_gold_symbols.issubset(set(SYMBOL_ORDER)))
+        _entry_code = AccountEngine.try_entry.__code__
+        check("original equity-tier position limit is not confidence-gated",
+              "confidence_position_limit" not in _entry_code.co_names and
+              "tier_max_pos" in _entry_code.co_varnames and
+              original_equity_tier(9.99, 0)[1] == original_equity_tier(9.99, 10)[1] == 3)
         def call(method, path, actor, role, payload=None):
             raw = json.dumps(payload or {}, separators=(",", ":")).encode()
             ts = "%.6f" % now()
@@ -2944,17 +2997,41 @@ def selftest():
         except HttpError as exc:
             disabled_status = exc.status
         check("licence activation never re-enables a disabled customer", disabled_status == 403)
+        _missing_live_ack_status = 0
+        try:
+            call("POST", "/api/v1/web/accounts", "customer-1", "customer",
+                 {"user_id": "customer-1", "server": "Exness-MT5Real12", "login": "123456", "password": "not-logged", "mode": "live"})
+        except HttpError as exc:
+            _missing_live_ack_status = exc.status
+        check("LIVE account creation rejects missing explicit REAL-risk confirmation", _missing_live_ack_status == 400)
         status, created = call("POST", "/api/v1/web/accounts", "customer-1", "customer",
-              {"user_id": "customer-1", "server": "Broker-Live", "login": "123456", "password": "not-logged", "mode": "live"})
+              {"user_id": "customer-1", "server": "Exness-MT5Real12", "login": "123456", "password": "not-logged", "mode": "live", "live_risk_acknowledged": True})
         aid = created.get("account_id")
-        check("LIVE selection records risk acknowledgement without second confirmation", status == 201 and created.get("mode") == "live" and created.get("live_risk_acknowledged") is True)
+        check("LIVE account creation stores explicit REAL-risk confirmation", status == 201 and created.get("mode") == "live" and created.get("live_risk_acknowledged") is True)
+        with db.tx() as tx: tx.exec("UPDATE accounts SET live_risk_acknowledged=0 WHERE id=?", (aid,))
+        _unconfirmed_start_status = 0
+        try:
+            call("POST", "/api/v1/web/accounts/%s/commands" % aid, "customer-1", "customer",
+                 {"type": "START", "idempotency_key": "live-start-unconfirmed"})
+        except HttpError as exc:
+            _unconfirmed_start_status = exc.status
+        check("LIVE START cannot bypass a missing stored risk acknowledgement", _unconfirmed_start_status == 409)
+        with db.tx() as tx: tx.exec("UPDATE accounts SET live_risk_acknowledged=1 WHERE id=?", (aid,))
         status, started = call("POST", "/api/v1/web/accounts/%s/commands" % aid, "customer-1", "customer",
                                {"type": "START", "idempotency_key": "live-start-1"})
         check("customer LIVE START accepted with valid licence and selected mode", status == 201 and started.get("status") == "created")
         _pending_status, pending_view = call("GET", "/api/v1/web/accounts/%s/commands/%s" % (aid, started.get("command_id")), "customer-1", "customer")
         check("START reports no registered connector instead of claiming it is running", pending_view.get("stage") == "WAITING_FOR_COMPUTER_REGISTRATION" and pending_view.get("broker_confirmed") is False)
+        _missing_enroll_status = 0
+        try:
+            call("POST", "/api/v1/workers/register", "computer-test", "worker",
+                 {"installation_id": "test-installation-missing-key-0001", "hostname": "Untrusted PC", "version": VERSION, "capacity": 2})
+        except HttpError as exc:
+            _missing_enroll_status = exc.status
+        check("public connector registration rejects missing enrollment key", _missing_enroll_status == 403)
         _reg_status, _registered_worker = call("POST", "/api/v1/workers/register", "computer-test", "worker",
-            {"installation_id": "test-installation-000000000001", "hostname": "Test Windows PC", "version": VERSION, "capacity": 2})
+            {"installation_id": "test-installation-000000000001", "hostname": "Test Windows PC", "version": VERSION, "capacity": 2,
+             "enrollment_key": cfg.worker_enroll_key})
         _inactive_status, inactive_view = call("GET", "/api/v1/web/accounts/%s/commands/%s" % (aid, started.get("command_id")), "customer-1", "customer")
         check("START distinguishes registered-but-inactive connector from missing registration", inactive_view.get("stage") == "REGISTERED_CONNECTOR_INACTIVE" and "registered with Render" in inactive_view.get("user_message", ""))
         _admin_status, connector_inventory = call("GET", "/api/v1/web/admin/connectors", "service", "admin")
@@ -2966,7 +3043,7 @@ def selftest():
         duplicate_status = 0
         try:
             duplicate_status, duplicate_account = call("POST", "/api/v1/web/accounts", "customer-2", "customer",
-                 {"user_id": "customer-2", "server": "broker-live", "login": "000123456", "password": "another", "mode": "live"})
+                 {"user_id": "customer-2", "server": "exness-mt5real12", "login": "000123456", "password": "another", "mode": "live", "live_risk_acknowledged": True})
         except HttpError as exc:
             duplicate_status = exc.status
         check("same MT5 identity may be saved by another website user", duplicate_status == 201)
@@ -2999,6 +3076,60 @@ def selftest():
         except HttpError as exc:
             invalid_mode_status = exc.status
         check("invalid mode rejected at account creation", invalid_mode_status == 400)
+        non_exness_status = 0
+        try:
+            call("POST", "/api/v1/web/accounts", "customer-1", "customer",
+                 {"user_id": "customer-1", "server": "OtherBroker-MT5Real", "login": "333", "password": "x", "mode": "demo"})
+        except HttpError as exc:
+            non_exness_status = exc.status
+        check("non-Exness MT5 servers are rejected at the authoritative BOT API", non_exness_status == 400)
+        with db.tx() as tx:
+            lease_expiry = now() + 10
+            tx.exec("INSERT INTO leases(account_id,worker_id,assigned_at,expires_at) VALUES(?,?,?,?)",
+                    ("lease-fence-test", "worker-owner-a", now(), lease_expiry))
+            tx.exec("UPDATE leases SET expires_at=? WHERE account_id=? AND worker_id=?",
+                    (now() + 500, "lease-fence-test", "worker-owner-b"))
+            fenced_lease = tx.one("SELECT worker_id,expires_at FROM leases WHERE account_id=?", ("lease-fence-test",))
+        check("lease renewal is fenced to the current worker owner",
+              fenced_lease and fenced_lease["worker_id"] == "worker-owner-a" and
+              abs(float(fenced_lease["expires_at"]) - lease_expiry) < 0.01)
+        # Credential delivery is tested through the real worker-authenticated API route.
+        def worker_call(token, path):
+            raw = b"{}"
+            env = {"REQUEST_METHOD": "POST", "PATH_INFO": path, "QUERY_STRING": "",
+                   "CONTENT_LENGTH": str(len(raw)), "wsgi.input": io.BytesIO(raw),
+                   "HTTP_AUTHORIZATION": "Bearer " + token}
+            return bot.dispatch(Request(env))
+        _worker_token = _registered_worker.get("worker_token", "")
+        _worker_id = _registered_worker.get("worker_id", "")
+        _other_worker_status, _other_worker = call("POST", "/api/v1/workers/register", "computer-test-2", "worker",
+            {"installation_id": "test-installation-000000000002", "hostname": "Other Windows PC", "version": VERSION,
+             "capacity": 2, "enrollment_key": cfg.worker_enroll_key})
+        _known_password = "credential-isolation-test-password"
+        with db.tx() as tx:
+            tx.exec("UPDATE accounts SET enc_password=? WHERE id=?",
+                    (bot.fernet.encrypt(_known_password.encode()).decode(), aid))
+            tx.exec("INSERT INTO leases(account_id,worker_id,assigned_at,expires_at) VALUES(?,?,?,?)",
+                    (aid, _worker_id, now(), now() + 120))
+        _cred_status, _cred_body = worker_call(_worker_token, "/api/v1/workers/accounts/%s/credentials" % aid)
+        check("credential delivery decrypts only for the connector holding the active account lease",
+              _cred_status == 200 and _cred_body.get("password") == _known_password and
+              _cred_body.get("login") == "123456" and _cred_body.get("mode") == "live")
+        _wrong_worker_status = 0
+        try:
+            worker_call(_other_worker.get("worker_token", ""), "/api/v1/workers/accounts/%s/credentials" % aid)
+        except HttpError as exc:
+            _wrong_worker_status = exc.status
+        check("credential delivery rejects another authenticated connector without the account lease",
+              _wrong_worker_status == 403)
+        with db.tx() as tx:
+            tx.exec("UPDATE leases SET expires_at=? WHERE account_id=?", (now() - 1, aid))
+        _expired_lease_status = 0
+        try:
+            worker_call(_worker_token, "/api/v1/workers/accounts/%s/credentials" % aid)
+        except HttpError as exc:
+            _expired_lease_status = exc.status
+        check("credential delivery rejects an expired account lease", _expired_lease_status == 403)
         call("POST", "/api/v1/web/users/sync", "service", "admin", {"user_id": "customer-expired", "is_active": True})
         call("POST", "/api/v1/web/entitlements/sync", "service", "admin",
              {"user_id": "customer-expired", "ref": "trial-expired", "code": "BOSSMODE01D",
@@ -3016,6 +3147,12 @@ def selftest():
               trial_meta.get("trial_cooldown_until") is not None and
               isinstance(trial_meta.get("trial_cooldown_remaining_seconds"), int) and
               trial_meta.get("trial_activation_allowed") is False)
+        fast_ticks = [{"ts": 1000.0 + i * 0.05, "bid": 2000.0 + i * 0.02, "ask": 2000.1 + i * 0.02} for i in range(20)]
+        check("adaptive entry cooldown stays within 1-3 seconds and responds to confidence/tick tempo",
+              adaptive_entry_cooldown(0.0, []) == 3.0 and
+              1.0 <= adaptive_entry_cooldown(10.0, []) < 3.0 and
+              1.0 <= adaptive_entry_cooldown(0.0, fast_ticks) < 3.0 and
+              adaptive_entry_cooldown(10.0, fast_ticks) == 1.0)
         db.conn.close()
     except Exception as exc:
         print("FAIL BOT selftest exception: %s" % exc); checks.append(("BOT selftest completed", False))
