@@ -11636,14 +11636,48 @@ def selftest():
         check("position supervisor only evaluates on a fresh tick event, not idle poll timeouts",
               "signaled = self._management_event.wait(timeout=poll)" in _management_loop_source and
               "if not signaled:" in _management_loop_source)
+        call_timestamp_micros = [0]
+
         def call(method, path, actor, role, payload=None, ip="127.0.0.1"):
             raw = json.dumps(payload or {}, separators=(",", ":")).encode()
-            ts = "%.6f" % now()
-            canon = "\n".join((ts, method, path, actor, role, hashlib.sha256(raw).hexdigest()))
-            sig = hmac.new(cfg.web_secret.encode(), canon.encode(), hashlib.sha256).hexdigest()
-            env = {"REQUEST_METHOD": method, "PATH_INFO": path, "QUERY_STRING": "", "CONTENT_LENGTH": str(len(raw)),
-                   "wsgi.input": io.BytesIO(raw), "REMOTE_ADDR": ip, "HTTP_X_WEB_TIMESTAMP": ts, "HTTP_X_WEB_ACTOR": actor,
-                   "HTTP_X_WEB_ROLE": role, "HTTP_X_WEB_SIGNATURE": sig}
+
+            current_micros = int(now() * 1_000_000)
+            next_micros = max(
+                current_micros,
+                call_timestamp_micros[0] + 1
+            )
+            call_timestamp_micros[0] = next_micros
+            ts = "%.6f" % (next_micros / 1_000_000)
+
+            canon = "\n".join((
+                ts,
+                method,
+                path,
+                actor,
+                role,
+                hashlib.sha256(raw).hexdigest()
+            ))
+
+            sig = hmac.new(
+                cfg.web_secret.encode(),
+                canon.encode(),
+                hashlib.sha256
+            ).hexdigest()
+
+            env = {
+                "REQUEST_METHOD": method,
+                "PATH_INFO": path,
+                "QUERY_STRING": "",
+                "CONTENT_LENGTH": str(len(raw)),
+                "wsgi.input": io.BytesIO(raw),
+                "REMOTE_ADDR": ip,
+                "HTTP_X_WEB_TIMESTAMP": ts,
+                "HTTP_X_WEB_ACTOR": actor,
+                "HTTP_X_WEB_ROLE": role,
+                "HTTP_X_WEB_SIGNATURE": sig
+            }
+
+            return bot.dispatch(Request(env))
             return bot.dispatch(Request(env))
         check("user synchronization", call("POST", "/api/v1/web/users/sync", "service", "admin",
               {"user_id": "customer-1", "is_active": True})[1].get("ok"))
