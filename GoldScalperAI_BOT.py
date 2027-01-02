@@ -25,7 +25,7 @@ ENVIRONMENT (set in Render, never in GitHub)
   WEB_SHARED_SECRET   >=32 random chars; the same value is configured in the web backend
   CREDENTIAL_KEY      Fernet key: python -c "from cryptography.fernet import Fernet;print(Fernet.generate_key().decode())"
   DATABASE_URL        Render PostgreSQL URL (sqlite:///file.db works for development)
-  WORKER_ENROLL_KEY   >=32 random chars; server-only HMAC pepper for owner-issued one-use enrollment tokens.
+  WORKER_ENROLL_KEY   >=32 random chars; required for first-time connector enrollment.
   CENTRAL_BRIDGE_AUTH_SECRET >=32 random chars; BOT-only Ed25519 signing seed (never installed on Windows).
   LIVE mode is selected per account in the WEB dashboard; START is the customer's trading command.
   SUPERVISOR_THRESHOLDS_VALIDATED (default false)  MAX_ACCOUNTS_PER_USER (0 = unlimited)  MAX_ACCOUNTS_PER_WORKER (0 = resource-managed)
@@ -48,7 +48,7 @@ WEB API  (every request signed; headers X-Web-Timestamp, X-Web-Actor, X-Web-Role
                       POST /api/v1/web/admin/workers/<id>/revoke
 CONNECTOR API (worker token): register, heartbeat, command ack/result, credentials, engine config.
 """
-import base64, calendar, collections, datetime, hashlib, hmac, json, logging, math, os, re, secrets, signal, sqlite3, threading, time, uuid, tempfile, urllib.error, urllib.request, zoneinfo
+import base64, collections, hashlib, hmac, json, logging, math, os, re, secrets, signal, sqlite3, threading, time, uuid, tempfile, urllib.error, urllib.request
 from contextlib import contextmanager
 from urllib.parse import parse_qs
 
@@ -60,7 +60,7 @@ _METAAPI_PROVIDER_DRAIN_LOCK = threading.RLock()
 from contextlib import contextmanager
 from urllib.parse import parse_qs
 
-VERSION = '5.69.22-OWNER-ENROLLMENT-HARDENED'
+VERSION = '5.69.25-MT5-PREFLIGHT-READY'
 STEP15_RELEASE_CONTRACT_SCHEMA = 1
 CONNECTOR_ENGINE_PROTOCOL = 1
 ENGINE_CONFIG_SCHEMA = 1
@@ -69,8 +69,7 @@ ENGINE_CONFIG_SCHEMA = 1
 # management remain provider-neutral and owned by this BOT. The BOT must accept
 # execution only from the currently fenced provider/lease in later proportions.
 EXECUTION_PROVIDER_CONTRACT_VERSION = 1
-EXECUTION_PROVIDER_IDS = frozenset({"connector"})
-DEFAULT_EXECUTION_PROVIDER = "connector"
+EXECUTION_PROVIDER_IDS = frozenset({"connector", "metaapi"})
 DEFAULT_EXECUTION_PROVIDER = "connector"
 
 
@@ -93,12 +92,6 @@ def build_step15_release_contract():
         "validate_protective_levels",
         "classify_open_intent_resolution",
         "central_position_manager_cycle",
-        "uami_market_profile",
-        "build_central_portfolio_summary",
-        "evaluate_global_portfolio_risk",
-        "load_global_portfolio_risk_decision",
-        "normalize_finnhub_economic_calendar",
-        "fetch_scheduled_economic_calendar",
     )
     available = [name for name in required if (
         callable(globals().get(name)) if name != "central_position_manager_cycle" else
@@ -1104,7 +1097,12 @@ class Config:
         if len(self.central_bridge_auth_secret.encode("utf-8")) < 32:
             raise RuntimeError("CENTRAL_BRIDGE_AUTH_SECRET must be at least 32 bytes")
         if self.metaapi_dispatch_enabled:
-            raise RuntimeError("MetaApi execution has been retired; unset METAAPI_BOT_DISPATCH_ENABLED. Windows Connector is the sole execution provider.")
+            from urllib.parse import urlsplit
+            parsed_web = urlsplit(self.web_api_base_url)
+            if (parsed_web.scheme != "https" or not parsed_web.hostname or parsed_web.username
+                    or parsed_web.password or parsed_web.query or parsed_web.fragment
+                    or parsed_web.path not in ("", "/")):
+                raise RuntimeError("METAAPI_BOT_DISPATCH_ENABLED requires WEB_API_BASE_URL to be a valid HTTPS base URL")
         # Render's local filesystem is ephemeral. Never silently fall back to
         # SQLite for production accounts, leases, licences or worker state.
         on_render = os.environ.get("RENDER", "").strip().lower() == "true" or bool(os.environ.get("RENDER_SERVICE_ID"))
@@ -1338,7 +1336,7 @@ SCHEMA = [
 """CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, broker TEXT, server TEXT NOT NULL,
  login TEXT NOT NULL, enc_password TEXT NOT NULL, mode TEXT NOT NULL, symbol_hint TEXT, desired_state TEXT NOT NULL DEFAULT 'STOPPED',
  mode_mismatch INTEGER NOT NULL DEFAULT 0, is_active INTEGER NOT NULL DEFAULT 1, created_at DOUBLE PRECISION NOT NULL,
- emergency_stop_active INTEGER NOT NULL DEFAULT 0, label TEXT NOT NULL DEFAULT '', removal_pending INTEGER NOT NULL DEFAULT 0)""",
+ emergency_stop_active INTEGER NOT NULL DEFAULT 0)""",
 """CREATE TABLE IF NOT EXISTS workers(id TEXT PRIMARY KEY, installation_id TEXT UNIQUE NOT NULL, token_hash TEXT NOT NULL,
  version TEXT, hostname TEXT, capacity INTEGER NOT NULL DEFAULT 1, revoked INTEGER NOT NULL DEFAULT 0, info TEXT,
  last_seen DOUBLE PRECISION, created_at DOUBLE PRECISION NOT NULL)""",
@@ -1460,50 +1458,6 @@ SCHEMA = [
  sequence BIGINT NOT NULL, message_id TEXT NOT NULL UNIQUE, observed_at DOUBLE PRECISION NOT NULL,
  window_start DOUBLE PRECISION NOT NULL, window_end DOUBLE PRECISION NOT NULL, complete INTEGER NOT NULL,
  deal_count INTEGER NOT NULL, payload TEXT NOT NULL)""",
-"""CREATE TABLE IF NOT EXISTS uami_learning_outcomes(
- account_id TEXT NOT NULL, user_id TEXT NOT NULL, account_mode TEXT NOT NULL,
- worker_id TEXT NOT NULL, lease_id TEXT NOT NULL, position_id TEXT NOT NULL,
- symbol TEXT NOT NULL, magic BIGINT NOT NULL, entry_side TEXT NOT NULL,
- entry_at DOUBLE PRECISION NOT NULL, exit_at DOUBLE PRECISION NOT NULL,
- entry_volume DOUBLE PRECISION NOT NULL, exit_volume DOUBLE PRECISION NOT NULL,
- net_profit DOUBLE PRECISION NOT NULL, outcome INTEGER NOT NULL,
- shadow_stream_id TEXT NOT NULL, shadow_tick_sequence BIGINT NOT NULL,
- shadow_tick_ts DOUBLE PRECISION NOT NULL, shadow_signal TEXT NOT NULL,
- shadow_confidence DOUBLE PRECISION NOT NULL, confidence_probability DOUBLE PRECISION NOT NULL,
- source_message_id TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL,
- PRIMARY KEY(account_id,worker_id,lease_id,position_id))""",
-"CREATE INDEX IF NOT EXISTS ix_uami_learning_outcomes_identity ON uami_learning_outcomes(account_id,worker_id,lease_id)",
-"""CREATE TABLE IF NOT EXISTS uami_market_observations(
- id TEXT PRIMARY KEY, account_id TEXT NOT NULL, worker_id TEXT NOT NULL, lease_id TEXT NOT NULL,
- symbol TEXT NOT NULL, observed_at DOUBLE PRECISION NOT NULL,
- regime TEXT NOT NULL, market_state TEXT NOT NULL, direction INTEGER NOT NULL,
- directional_confidence DOUBLE PRECISION, market_quality DOUBLE PRECISION,
- volatility_state TEXT, shock_score DOUBLE PRECISION, spread_price DOUBLE PRECISION,
- spread_expansion_ratio DOUBLE PRECISION, tick_interval_irregularity DOUBLE PRECISION,
- scheduled_news_status TEXT, scheduled_news_phase TEXT, scheduled_news_max_impact TEXT,
- quote_bid DOUBLE PRECISION, quote_ask DOUBLE PRECISION, payload_json TEXT NOT NULL)""",
-"CREATE INDEX IF NOT EXISTS ix_uami_market_observations_entry ON uami_market_observations(account_id,worker_id,lease_id,symbol,observed_at)",
-"""CREATE TABLE IF NOT EXISTS uami_learning_outcome_context(
- account_id TEXT NOT NULL, worker_id TEXT NOT NULL, lease_id TEXT NOT NULL, position_id TEXT NOT NULL,
- market_regime TEXT NOT NULL, market_state TEXT, volatility_state TEXT,
- directional_confidence DOUBLE PRECISION, market_quality DOUBLE PRECISION, shock_score DOUBLE PRECISION,
- spread_price DOUBLE PRECISION, spread_expansion_ratio DOUBLE PRECISION,
- scheduled_news_status TEXT, scheduled_news_phase TEXT, scheduled_news_max_impact TEXT,
- entry_quote_bid DOUBLE PRECISION, entry_quote_ask DOUBLE PRECISION,
- exit_quote_bid DOUBLE PRECISION, exit_quote_ask DOUBLE PRECISION,
- entry_quote_age_seconds DOUBLE PRECISION, exit_quote_age_seconds DOUBLE PRECISION,
- entry_fill_deviation DOUBLE PRECISION, exit_fill_deviation DOUBLE PRECISION,
- context_observed_at DOUBLE PRECISION, updated_at DOUBLE PRECISION NOT NULL,
- PRIMARY KEY(account_id,worker_id,lease_id,position_id))""",
-"CREATE INDEX IF NOT EXISTS ix_uami_learning_context_regime ON uami_learning_outcome_context(market_regime,volatility_state,scheduled_news_status)",
-"""CREATE TABLE IF NOT EXISTS uami_learning_models(
- id TEXT PRIMARY KEY, version INTEGER NOT NULL, account_mode TEXT NOT NULL,
- model_type TEXT NOT NULL, status TEXT NOT NULL, sample_count INTEGER NOT NULL,
- artifact_json TEXT NOT NULL, evaluation_json TEXT NOT NULL,
- created_at DOUBLE PRECISION NOT NULL, created_by TEXT,
- approved_at DOUBLE PRECISION, approved_by TEXT,
- rolled_back_at DOUBLE PRECISION, rolled_back_by TEXT,
- UNIQUE(account_mode,version))""",
 """CREATE TABLE IF NOT EXISTS bridge_margin_requests(
  request_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, worker_id TEXT NOT NULL, lease_id TEXT NOT NULL,
  request_sha256 TEXT NOT NULL, symbol TEXT NOT NULL, side TEXT NOT NULL, price DOUBLE PRECISION NOT NULL,
@@ -1525,9 +1479,6 @@ SCHEMA = [
 """CREATE TABLE IF NOT EXISTS provider_runtime_dispatch_gate(
  gate_id INTEGER PRIMARY KEY, state TEXT NOT NULL, provider_revision BIGINT NOT NULL,
  handover_id TEXT, updated_at DOUBLE PRECISION NOT NULL)""",
-"""CREATE TABLE IF NOT EXISTS wave_failover_receipts(
- transition_id TEXT PRIMARY KEY, request_sha256 TEXT NOT NULL, receipt_json TEXT NOT NULL,
- receipt_signature TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL)""",
 "CREATE INDEX IF NOT EXISTS ix_bridge_intents_account_status ON bridge_execution_intents(account_id,status,updated_at)",
 """CREATE TABLE IF NOT EXISTS bridge_intent_reconciliations(
  action_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, worker_id TEXT NOT NULL, lease_id TEXT NOT NULL,
@@ -1729,39 +1680,6 @@ class DB:
                 t.exec("SELECT pg_advisory_xact_lock(731943)")
             for statement in SCHEMA:
                 t.exec(statement)
-
-            # Backward-compatible UAMI schema migration. CREATE TABLE IF NOT EXISTS
-            # does not add columns to tables created by older BOT releases. Repair
-            # every column required by the UAMI indexes before creating those indexes.
-            # Keep legacy rows; never drop or rebuild these tables. For historical rows
-            # whose exit time was never stored, exit_at remains NULL rather than inventing
-            # a timestamp. New rows continue to write the real exit_at value.
-            if self.pg:
-                _outcome_mode_col = t.one("SELECT 1 AS present FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='uami_learning_outcomes' AND column_name='account_mode'")
-                t.exec("ALTER TABLE uami_learning_outcomes ADD COLUMN IF NOT EXISTS account_mode TEXT NOT NULL DEFAULT 'demo'")
-                t.exec("ALTER TABLE uami_learning_outcomes ADD COLUMN IF NOT EXISTS exit_at DOUBLE PRECISION")
-                t.exec("ALTER TABLE uami_learning_models ADD COLUMN IF NOT EXISTS account_mode TEXT NOT NULL DEFAULT 'demo'")
-                # Backfill only during the one-time add-column migration. Never rewrite
-                # historical demo/live classifications on later BOT restarts.
-                if not _outcome_mode_col:
-                    t.exec("UPDATE uami_learning_outcomes o SET account_mode=LOWER(a.mode) FROM accounts a WHERE a.id=o.account_id AND LOWER(a.mode) IN ('demo','live')")
-            else:
-                _outcome_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(uami_learning_outcomes)").fetchall()}
-                _outcome_mode_missing = "account_mode" not in _outcome_cols
-                if _outcome_mode_missing:
-                    t.exec("ALTER TABLE uami_learning_outcomes ADD COLUMN account_mode TEXT NOT NULL DEFAULT 'demo'")
-                if "exit_at" not in _outcome_cols:
-                    t.exec("ALTER TABLE uami_learning_outcomes ADD COLUMN exit_at DOUBLE PRECISION")
-                _model_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(uami_learning_models)").fetchall()}
-                if "account_mode" not in _model_cols:
-                    t.exec("ALTER TABLE uami_learning_models ADD COLUMN account_mode TEXT NOT NULL DEFAULT 'demo'")
-                if _outcome_mode_missing:
-                    t.exec("UPDATE uami_learning_outcomes SET account_mode=(SELECT LOWER(a.mode) FROM accounts a WHERE a.id=uami_learning_outcomes.account_id) WHERE EXISTS (SELECT 1 FROM accounts a WHERE a.id=uami_learning_outcomes.account_id AND LOWER(a.mode) IN ('demo','live'))")
-
-            # Index creation must follow all additive UAMI column migrations above.
-            t.exec("CREATE INDEX IF NOT EXISTS ix_uami_learning_outcomes_time ON uami_learning_outcomes(account_mode,exit_at)")
-            t.exec("CREATE INDEX IF NOT EXISTS ix_uami_learning_models_status ON uami_learning_models(account_mode,status,created_at)")
-
             t.exec("INSERT INTO provider_runtime_dispatch_gate(gate_id,state,provider_revision,handover_id,updated_at) VALUES(1,'OPEN',0,NULL,0) ON CONFLICT(gate_id) DO NOTHING")
             # STEP 3 / TASK 9.2: make event identity account-scoped while
             # preserving every existing event. Event ingestion is updated in
@@ -1867,12 +1785,6 @@ class DB:
                 emergency_column = t.one("SELECT 1 AS x FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='accounts' AND column_name='emergency_stop_active'")
                 if not emergency_column:
                     t.exec("ALTER TABLE accounts ADD COLUMN emergency_stop_active INTEGER NOT NULL DEFAULT 0")
-                label_column = t.one("SELECT 1 AS x FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='accounts' AND column_name='label'")
-                if not label_column:
-                    t.exec("ALTER TABLE accounts ADD COLUMN label TEXT NOT NULL DEFAULT ''")
-                removal_column = t.one("SELECT 1 AS x FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='accounts' AND column_name='removal_pending'")
-                if not removal_column:
-                    t.exec("ALTER TABLE accounts ADD COLUMN removal_pending INTEGER NOT NULL DEFAULT 0")
             else:
                 user_columns = {row[1] for row in self.conn.execute("PRAGMA table_info(users)").fetchall()}
                 if "email" not in user_columns:
@@ -1883,10 +1795,6 @@ class DB:
                     t.exec("UPDATE accounts SET live_risk_acknowledged=1 WHERE mode='live'")
                 if "emergency_stop_active" not in account_columns:
                     t.exec("ALTER TABLE accounts ADD COLUMN emergency_stop_active INTEGER NOT NULL DEFAULT 0")
-                if "label" not in account_columns:
-                    t.exec("ALTER TABLE accounts ADD COLUMN label TEXT NOT NULL DEFAULT ''")
-                if "removal_pending" not in account_columns:
-                    t.exec("ALTER TABLE accounts ADD COLUMN removal_pending INTEGER NOT NULL DEFAULT 0")
             # Upgrade older SQLite databases that enforced a global (server, login)
             # uniqueness rule. The new rule permits multiple customer records while
             # execution ownership is serialized by mt5_identity_locks.
@@ -1901,9 +1809,8 @@ class DB:
                            desired_state TEXT NOT NULL DEFAULT 'STOPPED', mode_mismatch INTEGER NOT NULL DEFAULT 0,
                            is_active INTEGER NOT NULL DEFAULT 1, created_at DOUBLE PRECISION NOT NULL,
                            live_risk_acknowledged INTEGER NOT NULL DEFAULT 0,
-                           emergency_stop_active INTEGER NOT NULL DEFAULT 0, label TEXT NOT NULL DEFAULT '',
-                           removal_pending INTEGER NOT NULL DEFAULT 0)""")
-                    t.exec("INSERT INTO accounts SELECT id,user_id,broker,server,login,enc_password,mode,symbol_hint,desired_state,mode_mismatch,is_active,created_at,live_risk_acknowledged,emergency_stop_active,label,removal_pending FROM accounts_identity_legacy")
+                           emergency_stop_active INTEGER NOT NULL DEFAULT 0)""")
+                    t.exec("INSERT INTO accounts SELECT id,user_id,broker,server,login,enc_password,mode,symbol_hint,desired_state,mode_mismatch,is_active,created_at,live_risk_acknowledged,emergency_stop_active FROM accounts_identity_legacy")
                     t.exec("DROP TABLE accounts_identity_legacy")
             else:
                 # PostgreSQL's default name for the old inline UNIQUE constraint.
@@ -1913,15 +1820,6 @@ class DB:
 def now(): return time.time()
 def new_id(): return uuid.uuid4().hex
 def sha(s): return hashlib.sha256(s.encode()).hexdigest()
-
-
-def worker_enrollment_token_hash(token, secret):
-    """Hash a short-lived enrollment token with the server-only enrollment pepper."""
-    if not isinstance(token, str) or not token or not isinstance(secret, str) or len(secret.encode("utf-8")) < 32:
-        raise ValueError("worker enrollment token or server secret is invalid")
-    return hmac.new(secret.encode("utf-8"),
-                    b"gold-scalper-worker-enrollment-v1\n" + token.encode("utf-8"),
-                    hashlib.sha256).hexdigest()
 
 def mt5_identity_key(server, login):
     # Login IDs are already canonical numeric strings; server matching is case-insensitive.
@@ -2821,7 +2719,7 @@ class Bot:
         """
         acc = t.one(
             "SELECT a.* FROM accounts a JOIN users u ON u.id=a.user_id "
-            "WHERE a.id=? AND (?='admin' OR (a.user_id=? AND a.is_active=1 AND a.removal_pending=0 AND u.is_active=1))",
+            "WHERE a.id=? AND (?='admin' OR (a.user_id=? AND a.is_active=1 AND u.is_active=1))",
             (acc_id, req.role, req.actor),
         )
         if not acc:
@@ -2879,7 +2777,7 @@ class Bot:
         else:
             actual_state = "STOPPED"
         v = {k: acc[k] for k in ("id", "user_id", "broker", "server", "login", "mode", "symbol_hint", "desired_state",
-                                 "mode_mismatch", "is_active", "created_at", "label", "removal_pending")}
+                                 "mode_mismatch", "is_active", "created_at")}
         v["live_risk_acknowledged"] = bool(acc.get("live_risk_acknowledged", 0))
         v["emergency_stop_active"] = bool(acc.get("emergency_stop_active", 0))
         v.update(lease=safe_lease, assignment=assignment, telemetry=tel_o,
@@ -3086,14 +2984,6 @@ class Bot:
         allowed, reason, _code = self.entries_decision(t, account)
         if not allowed:
             return {"status": "held", "reason": str(reason)}
-        try:
-            _global_risk = load_global_portfolio_risk_decision(
-                t, str(account.get("user_id") or ""), str(account.get("mode") or "").lower(), now_ts=current)
-        except Exception as _risk_exc:
-            return {"status": "held", "reason": "global_portfolio_governor_error:" + type(_risk_exc).__name__}
-        if _global_risk.get("entry_allowed") is not True:
-            return {"status": "held", "reason": "global_portfolio:" + str(_global_risk.get("reason") or "risk_state_unknown"),
-                    "portfolio_risk": _global_risk}
         if t.one("SELECT worker_id FROM handover_reconciliations WHERE account_id=?", (str(account_id),)):
             return {"status": "waiting", "reason": "broker_handover_reconciliation_required"}
 
@@ -3855,8 +3745,8 @@ class Bot:
         The short cache is only an optimization; any fetch/parse/identity error
         fails closed. The caller must not infer Connector as a fallback provider.
         """
-        # The shared authority is connector-only. Historical MetaApi authority
-        # values are rejected rather than treated as a fallback provider.
+        # Provider authority is shared by both Connector and MetaApi. Reading
+        # it must remain available even when MetaApi order dispatch is disabled.
         current = time.monotonic()
         with self._provider_authority_lock:
             if (not force and self._provider_authority_cache is not None
@@ -3886,7 +3776,7 @@ class Bot:
             freeze_revision = authority.get("freeze_revision")
             if (isinstance(wave, bool) or wave not in (1, 2, 3)
                     or isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0
-                    or provider != "connector" or state not in ("ACTIVE", "BLOCKED")
+                    or provider not in ("connector", "metaapi") or state not in ("ACTIVE", "BLOCKED")
                     or (frozen_value is not None and not isinstance(frozen_value, bool))
                     or (entry_allowed_value is not None and not isinstance(entry_allowed_value, bool))
                     or (freeze_revision is not None and (isinstance(freeze_revision, bool) or not isinstance(freeze_revision, int) or freeze_revision < 0))
@@ -3922,7 +3812,6 @@ class Bot:
         Network uncertainty is returned as UNKNOWN and must never be replayed
         with a new idempotency key. The same action key is retained at WEB.
         """
-        raise RuntimeError("MetaApi execution provider has been retired; Windows Connector is the only supported provider")
         if not self.cfg.metaapi_dispatch_enabled:
             raise RuntimeError("MetaApi dispatch is disabled")
         if not isinstance(action, dict) or not isinstance(account, dict):
@@ -4079,135 +3968,6 @@ class Bot:
                 "blockers": blockers,
             }
 
-        @r("POST", "/api/v1/web/wave-failover/reconcile", "webadmin")
-        def w_wave_failover_reconcile(t, req):
-            """Durably fence this BOT and issue a signed, transition-bound receipt.
-
-            The receipt is deliberately read-only with respect to broker state:
-            it relies only on fresh complete Connector observations already
-            persisted by the paired WEB. Any stale, missing, unknown or
-            unresolved item keeps this BOT fenced and prevents activation.
-            """
-            msg = req.json if isinstance(getattr(req, "json", None), dict) else {}
-            transition_id = str(msg.get("transition_id") or "")
-            nonce = str(msg.get("transition_nonce") or "")
-            old_wave, target_wave, epoch = msg.get("old_wave"), msg.get("target_wave"), msg.get("epoch")
-            if (not re.fullmatch(r"[0-9a-fA-F-]{36}", transition_id)
-                    or not re.fullmatch(r"[A-Za-z0-9_+/=-]{20,128}", nonce)
-                    or type(old_wave) is not int or old_wave not in (1, 2, 3)
-                    or type(target_wave) is not int or target_wave not in (1, 2, 3) or target_wave == old_wave
-                    or type(epoch) is not int or epoch < 1):
-                raise HttpError(400, "invalid wave failover transition tuple")
-            configured_wave = str(os.environ.get("GS_BOT_WAVE_ID", "")).strip()
-            configured_service = str(os.environ.get("GS_BOT_SERVICE_ID", "")).strip().upper()
-            if configured_wave != str(old_wave) or configured_service != "BOT%d" % old_wave:
-                raise HttpError(409, "receipt request is not addressed to this old-owner BOT")
-            request_wire = json.dumps(msg, separators=(",", ":"), sort_keys=True, allow_nan=False).encode("utf-8")
-            request_hash = hashlib.sha256(request_wire).hexdigest()
-            prior = t.one("SELECT request_sha256,receipt_json,receipt_signature FROM wave_failover_receipts WHERE transition_id=?", (transition_id,))
-            if prior:
-                if not hmac.compare_digest(str(prior["request_sha256"]), request_hash):
-                    raise HttpError(409, "transition ID was reused with different fields")
-                return {"ok": True, "idempotent": True, "receipt": json.loads(prior["receipt_json"]), "signature": prior["receipt_signature"]}
-
-            current = now()
-            gate_sql = "SELECT state,provider_revision,handover_id FROM provider_runtime_dispatch_gate WHERE gate_id=1" + (" FOR UPDATE" if self.db.pg else "")
-            gate = t.one(gate_sql)
-            if not gate:
-                raise HttpError(503, "durable BOT execution gate is unavailable")
-            # Close the database dispatch gate before evaluating evidence. The
-            # existing dispatch paths consult this gate before creating work.
-            t.exec("UPDATE provider_runtime_dispatch_gate SET state='DRAINING',provider_revision=?,handover_id=?,updated_at=? WHERE gate_id=1", (1, transition_id, current))
-
-            unresolved_intents = int((t.one("SELECT COUNT(*) AS n FROM bridge_execution_intents WHERE status NOT IN ('confirmed','failed','rejected','metaapi_rejected_tampered','metaapi_rejected_account_state')") or {}).get("n") or 0)
-            unresolved_actions = int((t.one("SELECT COUNT(*) AS n FROM bridge_actions WHERE status NOT IN ('confirmed','failed','rejected','expired','cancelled')") or {}).get("n") or 0)
-            unresolved_commands = int((t.one("SELECT COUNT(*) AS n FROM commands WHERE status NOT IN ('confirmed','done','failed','rejected','expired','cancelled')") or {}).get("n") or 0)
-            unknown_operations = unresolved_intents + unresolved_actions + unresolved_commands
-            if unknown_operations:
-                t.exec("UPDATE provider_runtime_dispatch_gate SET state='FENCED',provider_revision=?,handover_id=?,updated_at=? WHERE gate_id=1", (1, transition_id, current))
-                return {"ok": False, "fenced": True, "broker_reconciliation_complete": False,
-                        "blockers": ["UNRESOLVED_OR_UNKNOWN_BROKER_OPERATIONS"],
-                        "unresolved_intents": unresolved_intents, "unresolved_actions": unresolved_actions,
-                        "unresolved_commands": unresolved_commands}
-
-            rows = t.all("""SELECT a.id,a.desired_state,l.worker_id,l.lease_id,l.expires_at,w.last_seen,w.revoked,
-                                 s.worker_id AS sw,s.lease_id AS sl,s.updated_at AS su,s.payload AS sp,
-                                 p.worker_id AS pw,p.lease_id AS pl,p.updated_at AS pu,p.payload AS pp,
-                                 d.worker_id AS dw,d.lease_id AS dl,d.updated_at AS du,d.payload AS dp,
-                                 h.worker_id AS hw,h.lease_id AS hl,h.updated_at AS hu,h.payload AS hp,
-                                 c.worker_id AS cw,c.lease_id AS cl,c.updated_at AS cu,c.payload AS cp
-                          FROM accounts a LEFT JOIN leases l ON l.account_id=a.id LEFT JOIN workers w ON w.id=l.worker_id
-                          LEFT JOIN bridge_snapshots s ON s.account_id=a.id AND s.kind='position_snapshot'
-                          LEFT JOIN bridge_snapshots p ON p.account_id=a.id AND p.kind='pending_order_snapshot'
-                          LEFT JOIN bridge_snapshots d ON d.account_id=a.id AND d.kind='deal_history_snapshot'
-                          LEFT JOIN bridge_snapshots h ON h.account_id=a.id AND h.kind='history_order_snapshot'
-                          LEFT JOIN bridge_snapshots c ON c.account_id=a.id AND c.kind='connector_health'
-                          WHERE a.is_active=1 AND (a.desired_state='RUNNING' OR l.account_id IS NOT NULL
-                            OR EXISTS (SELECT 1 FROM positions op WHERE op.account_id=a.id AND op.is_open=1))
-                          ORDER BY a.id LIMIT 5001""")
-            blockers = []
-            if len(rows) > 5000:
-                blockers.append("ACCOUNT_SCAN_LIMIT_EXCEEDED")
-            evidence = []
-            for row in rows:
-                if (not row.get("worker_id") or not row.get("lease_id") or float(row.get("expires_at") or 0) <= current
-                        or row.get("revoked") or float(row.get("last_seen") or 0) < current - max(60, int(self.cfg.lease_ttl) * 2)):
-                    blockers.append("ACCOUNT_WORKER_OR_LEASE_STALE")
-                    continue
-                specs = (("position", "sw", "sl", "su", "sp", 90, "entire_mt5_account", "positions"),
-                         ("pending", "pw", "pl", "pu", "pp", 30, "entire_mt5_account", "records"),
-                         ("deals", "dw", "dl", "du", "dp", 180, "account_trade_deals", "records"),
-                         ("history", "hw", "hl", "hu", "hp", 180, "account_historical_orders", "records"))
-                account_evidence = {"account_id": row.get("id"), "worker_id": row.get("worker_id"), "lease_id": row.get("lease_id")}
-                for label, wk, lk, uk, pk, max_age, scope, records_key in specs:
-                    if row.get(wk) != row.get("worker_id") or row.get(lk) != row.get("lease_id") or float(row.get(uk) or 0) < current - max_age:
-                        blockers.append("%s_SNAPSHOT_STALE_OR_WRONG_LEASE" % label.upper())
-                        continue
-                    try: payload = json.loads(row.get(pk) or "{}")
-                    except Exception: payload = {}
-                    stamp, records = payload.get("observed_at"), payload.get(records_key)
-                    if (payload.get("account_id") != row.get("id") or payload.get("worker_id") != row.get("worker_id")
-                            or payload.get("lease_id") != row.get("lease_id") or payload.get("complete") is not True
-                            or payload.get("scope") != scope or not isinstance(records, list)
-                            or payload.get("count") != len(records) or isinstance(stamp, bool)
-                            or not isinstance(stamp, (int, float)) or float(stamp) < current - max_age or float(stamp) > current + 5):
-                        blockers.append("%s_SNAPSHOT_INCOMPLETE" % label.upper())
-                    if payload.get("source") != "windows_connector":
-                        blockers.append("%s_SNAPSHOT_NOT_FROM_CONNECTOR" % label.upper())
-                    account_evidence[label] = payload
-                if row.get("cw") != row.get("worker_id") or row.get("cl") != row.get("lease_id") or float(row.get("cu") or 0) < current - 30:
-                    blockers.append("CONNECTOR_HEALTH_STALE_OR_WRONG_LEASE")
-                try: health = json.loads(row.get("cp") or "{}")
-                except Exception: health = {}
-                if health.get("broker_connected") is not True or health.get("position_snapshot_state") != "KNOWN":
-                    blockers.append("CONNECTOR_BROKER_STATE_UNKNOWN")
-                evidence.append(account_evidence)
-            blockers = sorted(set(blockers))
-            if blockers:
-                t.exec("UPDATE provider_runtime_dispatch_gate SET state='FENCED',provider_revision=?,handover_id=?,updated_at=? WHERE gate_id=1", (1, transition_id, current))
-                return {"ok": False, "fenced": True, "broker_reconciliation_complete": False, "blockers": blockers,
-                        "checked_accounts": len(rows), "unresolved_intents": unresolved_intents,
-                        "unresolved_actions": unresolved_actions, "unresolved_commands": unresolved_commands}
-
-            digest_wire = json.dumps(evidence, separators=(",", ":"), sort_keys=True, allow_nan=False).encode("utf-8")
-            claims = {"schema": 1, "purpose": "gold-scalper-wave-failover-reconciliation-v1",
-                      "transition_id": transition_id, "transition_nonce": nonce,
-                      "old_wave": old_wave, "target_wave": target_wave, "epoch": epoch,
-                      "bot_service_id": configured_service, "issued_at_ms": int(current * 1000),
-                      "old_owner_fenced": True, "execution_gate_state": "FENCED",
-                      "broker_reconciliation_complete": True, "unknown_operations": 0,
-                      "unresolved_actions": 0, "unresolved_intents": 0, "unresolved_commands": 0,
-                      "checked_accounts": len(rows), "snapshot_digest": hashlib.sha256(digest_wire).hexdigest()}
-            signature = _central_bridge_sign_claims(claims)
-            receipt = {"claims": claims, "signature": signature}
-            receipt_json = json.dumps(receipt, separators=(",", ":"), sort_keys=True, allow_nan=False)
-            t.exec("UPDATE provider_runtime_dispatch_gate SET state='FENCED',provider_revision=?,handover_id=?,updated_at=? WHERE gate_id=1", (1, transition_id, current))
-            t.exec("INSERT INTO wave_failover_receipts(transition_id,request_sha256,receipt_json,receipt_signature,created_at) VALUES(?,?,?,?,?)",
-                   (transition_id, request_hash, receipt_json, signature, current))
-            return {"ok": True, "fenced": True, "receipt": receipt, "signature": signature,
-                    "checked_accounts": len(rows), "broker_reconciliation_complete": True,
-                    "execution_authorized": False}
-
         @r("POST", "/api/v1/web/provider-authority/runtime-confirmation", "web")
         def provider_authority_runtime_confirmation(t, req):
             """Read-only, signed WEB probe of this live BOT process authority.
@@ -4223,7 +3983,7 @@ class Bot:
             wave_id = data.get("wave_id")
             wave_epoch = data.get("wave_epoch")
             if (not re.fullmatch(r"[0-9a-fA-F-]{36}", handover_id)
-                    or provider != "connector"
+                    or provider not in ("connector", "metaapi")
                     or isinstance(revision, bool) or not isinstance(revision, int) or revision < 1
                     or isinstance(wave_id, bool) or wave_id not in (1, 2, 3)
                     or isinstance(wave_epoch, bool) or not isinstance(wave_epoch, int) or wave_epoch < 0):
@@ -4400,9 +4160,9 @@ class Bot:
                 raise HttpError(400, "password must be 1-512 characters")
             aid = new_id()
             selected_live = 1 if live_risk_acknowledged else 0
-            t.exec("INSERT INTO accounts(id,user_id,broker,server,login,enc_password,mode,symbol_hint,created_at,live_risk_acknowledged,label) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            t.exec("INSERT INTO accounts(id,user_id,broker,server,login,enc_password,mode,symbol_hint,created_at,live_risk_acknowledged) VALUES(?,?,?,?,?,?,?,?,?,?)",
                    (aid, uid, "Exness", server, login, self.fernet.encrypt(password.encode()).decode(),
-                    mode, req.json.get("symbol"), now(), selected_live, str(req.json.get("label") or "My MT5 Account")[:80]))
+                    mode, req.json.get("symbol"), now(), selected_live))
             self.audit(t, req.actor, "account_add", aid,
                        {"server": server, "login": login, "mode": mode,
                         "live_risk_acknowledged": bool(selected_live)})
@@ -4413,100 +4173,11 @@ class Bot:
         def user_accounts(t, req, uid):
             if req.role != "admin" and req.actor != uid:
                 raise HttpError(403, "forbidden")
-            return {"accounts": [self.view(t, a) for a in t.all("SELECT * FROM accounts WHERE user_id=? AND is_active=1 AND removal_pending=0 ORDER BY created_at", (uid,))]}
-
-        @r("GET", "/api/v1/web/users/<uid>/portfolio", "web")
-        def user_portfolio(t, req, uid):
-            if req.role != "admin" and req.actor != uid:
-                raise HttpError(403, "forbidden")
-            account_rows = t.all(
-                "SELECT a.id AS account_id,a.desired_state,l.worker_id,l.lease_id,l.expires_at AS lease_expires_at "
-                "FROM accounts a LEFT JOIN leases l ON l.account_id=a.id "
-                "WHERE a.user_id=? AND a.is_active=1 ORDER BY a.created_at", (uid,))
-            prepared = []
-            for account_row in account_rows:
-                row = dict(account_row)
-                if row.get("worker_id") and row.get("lease_id"):
-                    snapshots = t.all(
-                        "SELECT kind,worker_id,lease_id,payload,updated_at FROM bridge_snapshots "
-                        "WHERE account_id=? AND kind IN ('account_snapshot','position_snapshot')",
-                        (row["account_id"],))
-                    by_kind = {item.get("kind"): item for item in snapshots}
-                    for kind, field in (("account_snapshot", "account_snapshot"), ("position_snapshot", "position_snapshot")):
-                        item = by_kind.get(kind)
-                        if item and item.get("worker_id") == row.get("worker_id") and item.get("lease_id") == row.get("lease_id"):
-                            try:
-                                row[field] = json.loads(item.get("payload") or "{}")
-                            except (TypeError, ValueError):
-                                row[field] = None
-                        else:
-                            row[field] = None
-                    for _snapshot_field in ("account_snapshot", "position_snapshot"):
-                        if isinstance(row.get(_snapshot_field), dict):
-                            row[_snapshot_field].update({"account_id": row["account_id"],
-                                                         "worker_id": row.get("worker_id"),
-                                                         "lease_id": row.get("lease_id")})
-                prepared.append(row)
-            return {"portfolio": build_central_portfolio_summary(prepared, now_ts=now())}
+            return {"accounts": [self.view(t, a) for a in t.all("SELECT * FROM accounts WHERE user_id=? AND is_active=1 ORDER BY created_at", (uid,))]}
 
         @r("GET", "/api/v1/web/accounts/<acc_id>", "web")
         def get_acc(t, req, acc_id):
             return self.view(t, self.acct_for(t, req, acc_id))
-
-        @r("PUT", "/api/v1/web/accounts/<acc_id>", "web")
-        def update_account_details(t, req, acc_id):
-            acc = self.acct_for(t, req, acc_id)
-            data = req.json if isinstance(getattr(req, "json", None), dict) else {}
-            if acc["desired_state"] != "STOPPED":
-                raise HttpError(409, "Stop this MT5 account before editing its details.")
-            if t.one("SELECT 1 AS x FROM positions WHERE account_id=? AND is_open=1", (acc_id,)):
-                raise HttpError(409, "Close and reconcile open positions before editing this account.")
-            lease = t.one("SELECT expires_at FROM leases WHERE account_id=?", (acc_id,))
-            if lease and float(lease["expires_at"]) > now():
-                raise HttpError(409, "Wait for the connector to release this account before editing it.")
-            label = str(data.get("label", acc.get("label") or "My MT5 Account")).strip()
-            login = str(data.get("login", acc["login"])).strip()
-            server = str(data.get("server", acc["server"])).strip()
-            symbol = str(data.get("symbol", acc.get("symbol_hint") or "AUTO")).strip()
-            broker = str(data.get("broker", acc.get("broker") or "Exness")).strip()
-            mode = str(data.get("mode", acc["mode"])).strip().lower()
-            password = data.get("mt5_password", data.get("password"))
-            if not label or len(label) > 80:
-                raise HttpError(400, "Account label must contain 1-80 characters.")
-            if not login.isdigit() or len(login) > 32:
-                raise HttpError(400, "MT5 login must contain numbers only (maximum 32 digits).")
-            login = str(int(login))
-            if not server or len(server) > 256 or not re.match(r"^exness(?:[-\s]|$)", server, re.IGNORECASE):
-                raise HttpError(400, "Only official Exness MetaTrader 5 server names are supported.")
-            if broker.lower() not in ("exness", "mt5"):
-                raise HttpError(400, "This account is connected through Exness; broker cannot be changed to another provider.")
-            broker = "Exness"
-            if not symbol or len(symbol) > 32:
-                raise HttpError(400, "Gold symbol must contain 1-32 characters.")
-            if mode not in ("demo", "live"):
-                raise HttpError(400, "Account type must be Demo or Live.")
-            live_ack = data.get("live_risk_acknowledged") is True
-            if mode == "live" and acc["mode"] != "live" and not live_ack:
-                raise HttpError(400, "Confirm the REAL-account risk warning before changing this account to Live.")
-            identity_changed = login != str(acc["login"]) or server.lower() != str(acc["server"]).lower()
-            old_identity = mt5_identity_key(acc["server"], acc["login"])
-            if identity_changed:
-                if t.one("SELECT 1 AS x FROM mt5_identity_locks WHERE identity_key=?", (old_identity,)):
-                    raise HttpError(409, "The current MT5 identity is still reserved for broker reconciliation. Wait for a fresh flat broker snapshot before changing login or server.")
-                new_identity = mt5_identity_key(server, login)
-                if t.one("SELECT 1 AS x FROM mt5_identity_locks WHERE identity_key=?", (new_identity,)):
-                    raise HttpError(409, "The new MT5 identity is currently reserved by another account.")
-            if password is not None and (not isinstance(password, str) or not password or len(password) > 512):
-                raise HttpError(400, "New MT5 password must contain 1-512 characters.")
-            updates = [label, server, login, symbol, mode, 1 if (mode == "live" and (live_ack or acc["mode"] == "live")) else 0, acc_id]
-            sql = "UPDATE accounts SET label=?,server=?,login=?,symbol_hint=?,mode=?,live_risk_acknowledged=? WHERE id=?"
-            if password is not None:
-                sql = sql.replace(" WHERE id=?", ",enc_password=? WHERE id=?")
-                updates.insert(-1, self.fernet.encrypt(password.encode()).decode())
-            t.exec(sql, tuple(updates))
-            self.audit(t, req.actor, "account_details_update", acc_id,
-                       {"identity_changed": identity_changed, "mode": mode, "password_updated": password is not None})
-            return {"ok": True, "account_updated": True, "password_updated": password is not None}
 
         @r("PUT", "/api/v1/web/accounts/<acc_id>/credentials", "web")
         def update_account_credentials(t, req, acc_id):
@@ -4534,44 +4205,31 @@ class Bot:
         def del_acc(t, req, acc_id):
             acc = self.acct_for(t, req, acc_id)
             if acc["desired_state"] != "STOPPED":
-                raise HttpError(409, "Stop the account first. Account deletion is not allowed while trading is running.")
+                raise HttpError(409, "stop the account first")
             if t.one("SELECT 1 AS x FROM positions WHERE account_id=? AND is_open=1", (acc_id,)):
-                raise HttpError(409, "This account still has open positions. Close and reconcile them before removal.")
+                raise HttpError(409, "account has open positions")
+            active_lease = t.one("SELECT expires_at FROM leases WHERE account_id=?", (acc_id,))
+            if active_lease and float(active_lease["expires_at"]) > now():
+                raise HttpError(409, "wait for the connector to confirm STOP and release its lease before removing this account")
             identity = mt5_identity_key(acc["server"], acc["login"])
-            lock = t.one("SELECT account_id FROM mt5_identity_locks WHERE identity_key=?", (identity,))
-            lease = t.one("SELECT expires_at FROM leases WHERE account_id=?", (acc_id,))
-            lease_active = bool(lease and float(lease["expires_at"]) > now())
-            tel = t.one("SELECT data,updated_at FROM telemetry WHERE account_id=?", (acc_id,))
-            try:
-                snapshot = json.loads(tel["data"]) if tel else {}
-            except Exception:
-                snapshot = {}
-            reported_open_count = snapshot.get("open_positions_count")
-            fresh_flat = bool(tel and 0 <= now() - float(tel["updated_at"]) <= 20
-                              and snapshot.get("mt5_connected") is True
-                              and snapshot.get("broker_reconciled") is True
-                              and isinstance(reported_open_count, int)
-                              and not isinstance(reported_open_count, bool)
-                              and reported_open_count == 0)
-            if (lock and lock["account_id"] == acc_id) or lease_active:
-                if fresh_flat:
-                    t.exec("DELETE FROM mt5_identity_locks WHERE identity_key=? AND account_id=?", (identity, acc_id))
-                    t.exec("DELETE FROM leases WHERE account_id=?", (acc_id,))
-                    t.exec("UPDATE accounts SET is_active=0,removal_pending=0 WHERE id=?", (acc_id,))
-                    pending = False
-                else:
-                    # Keep the account active internally so its assigned connector can
-                    # still receive credentials and report the broker-confirmed flat state.
-                    # It is hidden from the customer's list while reconciliation completes.
-                    t.exec("UPDATE accounts SET removal_pending=1 WHERE id=?", (acc_id,))
-                    pending = True
-            else:
-                t.exec("UPDATE accounts SET is_active=0,removal_pending=0 WHERE id=?", (acc_id,))
-                t.exec("DELETE FROM leases WHERE account_id=?", (acc_id,))
-                pending = False
-            self.audit(t, req.actor, "account_remove_requested", acc_id, {"reconciliation_pending": pending})
-            return {"removed": True, "reconciliation_pending": pending,
-                    "message": ("Account hidden from your saved list. The connector will finish broker reconciliation before the account is permanently deactivated." if pending else "Account removed.")}
+            identity_lock = t.one("SELECT account_id FROM mt5_identity_locks WHERE identity_key=?", (identity,))
+            if identity_lock and identity_lock["account_id"] == acc_id:
+                tel = t.one("SELECT data,updated_at FROM telemetry WHERE account_id=?", (acc_id,))
+                try:
+                    snapshot = json.loads(tel["data"]) if tel else {}
+                except Exception:
+                    snapshot = {}
+                fresh_flat = bool(tel and 0 <= now() - float(tel["updated_at"]) <= 20
+                                  and snapshot.get("mt5_connected") is True
+                                  and snapshot.get("broker_reconciled") is True
+                                  and int(snapshot.get("open_positions_count") or 0) == 0)
+                if not fresh_flat:
+                    raise HttpError(409, "account removal requires a fresh broker-connected, reconciled, flat snapshot")
+                t.exec("DELETE FROM mt5_identity_locks WHERE identity_key=? AND account_id=?", (identity, acc_id))
+            t.exec("UPDATE accounts SET is_active=0 WHERE id=?", (acc_id,))
+            t.exec("DELETE FROM leases WHERE account_id=?", (acc_id,))
+            self.audit(t, req.actor, "account_remove", acc_id)
+            return {"removed": True}
 
         @r("POST", "/api/v1/web/accounts/<acc_id>/commands", "web")
         def post_cmd(t, req, acc_id):
@@ -5037,81 +4695,6 @@ class Bot:
                     w["available_ram_gb"] = None
             return {"workers": ws, "active_count": sum(1 for w in ws if w["active"]), "inactive_count": sum(1 for w in ws if not w["active"]), "heartbeat_freshness_seconds": freshness}
 
-        @r("GET", "/api/v1/web/admin/uami/learning", "webadmin")
-        def a_uami_learning(t, req):
-            counts=t.all("SELECT account_mode,COUNT(*) AS sample_count,MIN(exit_at) AS first_exit_at,MAX(exit_at) AS last_exit_at FROM uami_learning_outcomes GROUP BY account_mode")
-            models=t.all("SELECT id,version,account_mode,model_type,status,sample_count,created_at,created_by,approved_at,approved_by,rolled_back_at,rolled_back_by FROM uami_learning_models ORDER BY created_at DESC LIMIT 50")
-            performance=t.all("""SELECT o.account_mode,c.market_regime,c.volatility_state,c.scheduled_news_status,
-                c.scheduled_news_phase,COUNT(*) AS trade_count,AVG(o.outcome) AS win_rate,
-                AVG(o.net_profit) AS mean_net_profit,SUM(o.net_profit) AS total_net_profit,
-                AVG(c.market_quality) AS mean_market_quality,AVG(c.spread_price) AS mean_spread_price,
-                AVG(c.entry_fill_deviation) AS mean_entry_fill_deviation,
-                AVG(c.exit_fill_deviation) AS mean_exit_fill_deviation
-                FROM uami_learning_outcomes o LEFT JOIN uami_learning_outcome_context c
-                ON c.account_id=o.account_id AND c.worker_id=o.worker_id AND c.lease_id=o.lease_id AND c.position_id=o.position_id
-                GROUP BY o.account_mode,c.market_regime,c.volatility_state,c.scheduled_news_status,c.scheduled_news_phase
-                ORDER BY o.account_mode,trade_count DESC LIMIT 200""")
-            approved={str(x.get("account_mode")):x for x in models if x.get("status")=="APPROVED_ADVISORY_ONLY"}
-            return {"outcomes_by_mode":counts,"regime_execution_performance":performance,
-                    "models":models,"approved_advisory_models":approved,
-                    "minimum_feature_matched_closed_trades":60,"learning_enabled_for_strategy":False,
-                    "entry_authorization":False,"broker_action_authorization":False}
-
-        @r("POST", "/api/v1/web/admin/uami/learning/evaluate", "webadmin")
-        def a_uami_learning_evaluate(t, req):
-            body=req.json if isinstance(req.json,dict) else {}
-            mode=str(body.get("mode") or "").lower()
-            if mode not in ("demo","live"):
-                raise HttpError(400,"mode must be demo or live; learning datasets are evaluated separately")
-            result=evaluate_uami_learning_candidate(t,mode,req.actor)
-            if isinstance(result.get("candidate"),dict):
-                self.audit(t,req.actor,"uami_learning_candidate_evaluated",result["candidate"]["id"],
-                           {"mode":mode,"status":result.get("status"),"sample_count":result.get("sample_count"),
-                            "mean_baseline_brier":result.get("mean_baseline_brier"),
-                            "mean_calibrated_brier":result.get("mean_calibrated_brier"),
-                            "advisory_only":True})
-            return result
-
-        @r("POST", "/api/v1/web/admin/uami/learning/models/<candidate_id>/approve", "webadmin")
-        def a_uami_learning_approve(t, req, candidate_id):
-            row=t.one("SELECT * FROM uami_learning_models WHERE id=?",(candidate_id,))
-            if not row: raise HttpError(404,"UAMI learning candidate not found")
-            if row.get("status")!="VALIDATED" or row.get("model_type")!="confidence_calibration":
-                raise HttpError(409,"only a walk-forward VALIDATED confidence candidate can be approved")
-            try: artifact=json.loads(row.get("artifact_json") or "{}")
-            except Exception: artifact={}
-            if (artifact.get("advisory_only") is not True or artifact.get("entry_authorization") is not False
-                    or artifact.get("execution_authorization") is not False
-                    or artifact.get("position_action_authorization") is not False
-                    or artifact.get("strategy_parameter_mutation") is not False):
-                raise HttpError(409,"candidate artifact violates the advisory-only safety contract")
-            ts=now()
-            t.exec("UPDATE uami_learning_models SET status='ROLLED_BACK',rolled_back_at=?,rolled_back_by=? WHERE account_mode=? AND status='APPROVED_ADVISORY_ONLY'",
-                   (ts,str(req.actor),row["account_mode"]))
-            changed=t.exec("UPDATE uami_learning_models SET status='APPROVED_ADVISORY_ONLY',approved_at=?,approved_by=? WHERE id=? AND status='VALIDATED'",
-                           (ts,str(req.actor),candidate_id))
-            if changed!=1: raise HttpError(409,"candidate changed during approval; refresh and retry")
-            self.audit(t,req.actor,"uami_learning_candidate_approved_advisory_only",candidate_id,
-                       {"mode":row["account_mode"],"version":row["version"],"strategy_mutation":False})
-            return {"candidate_id":candidate_id,"status":"APPROVED_ADVISORY_ONLY",
-                    "application_scope":"ADVISORY_ONLY","strategy_parameter_mutation":False,
-                    "entry_authorization":False,"broker_action_authorization":False}
-
-        @r("POST", "/api/v1/web/admin/uami/learning/models/<candidate_id>/rollback", "webadmin")
-        def a_uami_learning_rollback(t, req, candidate_id):
-            row=t.one("SELECT id,account_mode,version,status FROM uami_learning_models WHERE id=?",(candidate_id,))
-            if not row: raise HttpError(404,"UAMI learning model not found")
-            if row.get("status")!="APPROVED_ADVISORY_ONLY":
-                raise HttpError(409,"only an approved advisory model can be rolled back")
-            ts=now()
-            changed=t.exec("UPDATE uami_learning_models SET status='ROLLED_BACK',rolled_back_at=?,rolled_back_by=? WHERE id=? AND status='APPROVED_ADVISORY_ONLY'",
-                           (ts,str(req.actor),candidate_id))
-            if changed!=1: raise HttpError(409,"model changed during rollback; refresh and retry")
-            self.audit(t,req.actor,"uami_learning_candidate_rolled_back",candidate_id,
-                       {"mode":row["account_mode"],"version":row["version"],"strategy_mutation":False})
-            return {"candidate_id":candidate_id,"status":"ROLLED_BACK",
-                    "application_scope":"ADVISORY_ONLY","strategy_parameter_mutation":False}
-
         # STEP 2 SECTION 10: authenticated, read-only shadow pipeline observability.
         @r("GET", "/api/v1/web/admin/shadow-health", "webadmin")
         def a_shadow_health(t, req):
@@ -5231,28 +4814,29 @@ class Bot:
         def a_create_worker_enrollment_token(t, req):
             """Mint a short-lived, single-use connector enrollment token.
 
-            The long-lived WORKER_ENROLL_KEY remains server-side and is used
-            only as an HMAC pepper for the stored token digest. It is never
-            accepted from Windows as a registration credential.
+            The long-lived WORKER_ENROLL_KEY remains server-side in Render. The
+            owner receives only this scoped token, which is consumed atomically
+            by the first successful worker registration.
             """
             payload = req.json if isinstance(req.json, dict) else {}
-            if set(payload) - {"ttl_seconds"}:
-                raise HttpError(400, "only ttl_seconds may be supplied")
             ttl_raw = payload.get("ttl_seconds", 1800)
-            if isinstance(ttl_raw, bool) or not isinstance(ttl_raw, int) or not 60 <= ttl_raw <= 3600:
+            if isinstance(ttl_raw, bool):
                 raise HttpError(400, "ttl_seconds must be an integer between 60 and 3600")
-            if not self.rl.check("wenroll:" + str(req.actor), 10, 3600):
-                raise HttpError(429, "owner enrollment token issuance limit reached")
+            try:
+                ttl = int(ttl_raw)
+            except (TypeError, ValueError, OverflowError):
+                raise HttpError(400, "ttl_seconds must be an integer between 60 and 3600")
+            if ttl < 60 or ttl > 3600:
+                raise HttpError(400, "ttl_seconds must be an integer between 60 and 3600")
             token = secrets.token_urlsafe(36)
             created = now()
-            expires = created + ttl_raw
-            token_digest = worker_enrollment_token_hash(token, cfg.worker_enroll_key)
+            expires = created + ttl
             t.exec("INSERT INTO worker_enrollment_tokens(token_hash,created_by,created_at,expires_at,used_at,used_by) VALUES(?,?,?,?,NULL,NULL)",
-                   (token_digest, req.actor, created, expires))
+                   (sha(token), req.actor, created, expires))
             self.audit(t, req.actor, "worker_enrollment_token_create", None,
-                       {"expires_at": expires, "ttl_seconds": ttl_raw, "single_use": True})
+                       {"expires_at": expires, "ttl_seconds": ttl, "single_use": True})
             return 201, {"enrollment_token": token, "expires_at": expires,
-                         "expires_in_seconds": ttl_raw, "single_use": True,
+                         "expires_in_seconds": ttl, "single_use": True,
                          "instruction": "Enter this token once in the Windows connector. It cannot be reused after registration."}
 
         # ---- customer-owned connector enrollment is intentionally disabled.
@@ -5266,102 +4850,98 @@ class Bot:
         # ---- from the connector
         @r("POST", "/api/v1/workers/register", "none")
         def w_register(t, req):
-            """Register one connector using a one-use owner token or exact retry identity."""
+            # First-time enrollment is protected by an owner-configured, high-entropy
+            # secret. Existing installations still prove possession of their worker
+            # token, so a leaked enrollment key cannot take over a registered worker.
             if not self.rl.check("wreg:" + req.ip, 5, 3600):
                 raise HttpError(429, "registration limit reached; try again later")
-            if not isinstance(req.json, dict):
-                raise HttpError(400, "registration body must be an object")
-            allowed_fields = {"installation_id", "worker_token", "machine_id", "enrollment_key",
-                              "capacity", "version", "hostname"}
-            if set(req.json) - allowed_fields:
-                raise HttpError(400, "registration contains unsupported fields")
-            self.need(req, "installation_id", "worker_token", "machine_id")
-            inst = req.json.get("installation_id")
-            supplied_token = req.json.get("worker_token")
-            machine_id = req.json.get("machine_id")
-            if (not isinstance(inst, str) or not re.fullmatch(r"[A-Za-z0-9_-]{24,128}", inst)):
+            self.need(req, "installation_id")
+            inst = str(req.json["installation_id"]).strip()
+            if not inst or len(inst) > 256 or not re.fullmatch(r"[A-Za-z0-9_-]{24,128}", inst):
                 raise HttpError(400, "installation_id is invalid")
-            if (not isinstance(supplied_token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{40,256}", supplied_token)):
+            supplied_token = str(req.json.get("worker_token", "")).strip()
+            if supplied_token and (len(supplied_token) < 40 or len(supplied_token) > 256
+                                   or not re.fullmatch(r"[A-Za-z0-9_-]+", supplied_token)):
                 raise HttpError(400, "worker_token is invalid")
-            if not isinstance(machine_id, str) or not re.fullmatch(r"[0-9a-f]{32}", machine_id):
+            machine_id = str(req.json.get("machine_id", "")).strip()
+            if machine_id and not re.fullmatch(r"[0-9a-f]{32}", machine_id):
                 raise HttpError(400, "machine_id is invalid")
-            enrollment_key = req.json.get("enrollment_key", "")
-            if not isinstance(enrollment_key, str) or (enrollment_key and not re.fullmatch(r"[A-Za-z0-9_-]{32,256}", enrollment_key)):
-                raise HttpError(400, "owner enrollment token is invalid")
-            capacity_raw = req.json.get("capacity", 1)
-            if isinstance(capacity_raw, bool) or not isinstance(capacity_raw, int) or not 0 <= capacity_raw <= 32:
-                raise HttpError(400, "capacity must be an integer between 0 and 32")
-            version = req.json.get("version", "")
-            hostname = req.json.get("hostname", "")
-            if (not isinstance(version, str) or len(version) > 64 or any(ord(ch) < 32 for ch in version)
-                    or not isinstance(hostname, str) or len(hostname) > 128 or any(ord(ch) < 32 for ch in hostname)):
-                raise HttpError(400, "worker version or hostname is invalid")
-
             existing = t.one("SELECT * FROM workers WHERE installation_id=?", (inst,))
             if existing:
                 if existing["revoked"]:
                     raise HttpError(403, "this installation was revoked by an administrator")
-                if not hmac.compare_digest(existing["token_hash"], sha(supplied_token)):
+                # Idempotent retry: the connector created and persisted this token
+                # before sending the first registration request. A lost HTTP response
+                # therefore cannot strand an orphan worker record.
+                if not supplied_token or not hmac.compare_digest(existing["token_hash"], sha(supplied_token)):
                     raise HttpError(409, "installation already registered with different credentials")
-                try:
-                    existing_info = json.loads(existing.get("info") or "{}")
-                except Exception:
-                    existing_info = {}
+                existing_info = json.loads(existing.get("info") or "{}")
                 stored_machine_id = str(existing_info.get("machine_id") or "")
-                if stored_machine_id and not hmac.compare_digest(stored_machine_id, machine_id):
+                if stored_machine_id and machine_id and not hmac.compare_digest(stored_machine_id, machine_id):
                     raise HttpError(409, "installation machine identity does not match its registration")
-                if not stored_machine_id:
+                if machine_id and not stored_machine_id:
                     existing_info["machine_id"] = machine_id
                     t.exec("UPDATE workers SET info=? WHERE id=?", (json.dumps(existing_info, separators=(",", ":")), existing["id"]))
                 return {"worker_id": existing["id"], "worker_token": supplied_token,
                         "capacity": existing["capacity"], "lease_ttl_seconds": cfg.lease_ttl,
                         "idempotent": True}
-
-            # First registration requires a scoped, short-lived, owner-issued token.
-            # The permanent WORKER_ENROLL_KEY is only an HMAC pepper and is never
-            # accepted from Windows as a registration credential.
-            if not enrollment_key:
-                raise HttpError(403, "valid owner-issued enrollment authorization is required")
-            candidate_hash = worker_enrollment_token_hash(enrollment_key, cfg.worker_enroll_key)
-            token_sql = "SELECT token_hash,created_by,expires_at,used_at FROM worker_enrollment_tokens WHERE token_hash=?"
-            if t.pg:
-                token_sql += " FOR UPDATE"
-            token_row = t.one(token_sql, (candidate_hash,))
-            if (not token_row or token_row.get("used_at") is not None
-                    or float(token_row.get("expires_at") or 0) <= now()
-                    or not str(token_row.get("created_by") or "").strip()
-                    or str(token_row.get("created_by") or "").startswith("customer:")):
-                raise HttpError(403, "valid owner-issued enrollment authorization is required")
-
-            # Serialize registrations claiming the same physical machine.
-            if t.pg:
-                t.one("SELECT pg_advisory_xact_lock(hashtext(?)) AS locked", ("gold-scalper-machine:" + machine_id,))
-            for registered in t.all("SELECT id,info FROM workers WHERE revoked=0"):
-                try:
-                    registered_info = json.loads(registered.get("info") or "{}")
-                except Exception:
-                    registered_info = {}
-                registered_machine_id = str(registered_info.get("machine_id") or "")
-                if registered_machine_id and hmac.compare_digest(registered_machine_id, machine_id):
-                    raise HttpError(409, "this computer is already registered; use its existing installation")
-
-            consumed = t.exec("UPDATE worker_enrollment_tokens SET used_at=?,used_by=? WHERE token_hash=? AND used_at IS NULL AND expires_at>?",
-                              (now(), inst, candidate_hash, now()))
-            if consumed != 1:
-                raise HttpError(403, "owner enrollment authorization was already used or expired")
-
-            cap = max(1, min(32, capacity_raw))
+            enrollment_key = str(req.json.get("enrollment_key", "")).strip()
+            master_key_valid = bool(enrollment_key) and hmac.compare_digest(
+                enrollment_key, cfg.worker_enroll_key
+            )
+            enrollment_token_hash = None
+            if not master_key_valid:
+                # Short-lived, owner-issued tokens are single-use. Lock the row
+                # in PostgreSQL so two simultaneous first registrations cannot
+                # consume the same token. Existing worker-token retries are
+                # handled above and do not need to consume it again.
+                candidate_hash = sha(enrollment_key) if enrollment_key else ""
+                token_sql = "SELECT token_hash,created_by,expires_at,used_at FROM worker_enrollment_tokens WHERE token_hash=?"
+                if t.pg:
+                    token_sql += " FOR UPDATE"
+                token_row = t.one(token_sql, (candidate_hash,)) if candidate_hash else None
+                if (not token_row or token_row.get("used_at") is not None
+                        or float(token_row.get("expires_at") or 0) <= now()
+                        or str(token_row.get("created_by") or "").startswith("customer:")):
+                    raise HttpError(403, "valid owner-issued enrollment authorization is required")
+                enrollment_token_hash = candidate_hash
+            # STEP 5 TASK 9: one active installation identity per physical machine.
+            # A machine may re-enroll after its previous worker was explicitly revoked,
+            # but a second live installation cannot register the same machine_id.
+            # This prevents cloned connector installations from appearing as separate
+            # computers and bypassing account placement/capacity controls.
+            if machine_id:
+                # Serialize registrations claiming the same machine across concurrent
+                # PostgreSQL requests as well as SQLite's transaction lock.
+                if t.pg:
+                    t.one("SELECT pg_advisory_xact_lock(hashtext(?)) AS locked", ("gold-scalper-machine:" + machine_id,))
+                for registered in t.all("SELECT id,info FROM workers WHERE revoked=0"):
+                    try:
+                        registered_info = json.loads(registered.get("info") or "{}")
+                    except Exception:
+                        registered_info = {}
+                    registered_machine_id = str(registered_info.get("machine_id") or "")
+                    if registered_machine_id and hmac.compare_digest(registered_machine_id, machine_id):
+                        raise HttpError(409, "this computer is already registered; use its existing installation")
+            if enrollment_token_hash:
+                # Consume only after all pre-insert identity checks have passed.
+                t.exec("UPDATE worker_enrollment_tokens SET used_at=?,used_by=? WHERE token_hash=? AND used_at IS NULL",
+                       (now(), inst, enrollment_token_hash))
+            token = supplied_token or secrets.token_urlsafe(32)
+            try:
+                cap = max(1, min(32, int(req.json.get("capacity", 1))))
+            except (TypeError, ValueError):
+                cap = 1
             if cfg.max_accounts_per_worker > 0:
                 cap = min(cap, cfg.max_accounts_per_worker)
             wid = new_id()
-            worker_info_data = {"machine_id": machine_id, "registration_source": "owner_admin_single_use_token"}
+            worker_info_data = {"machine_id": machine_id} if machine_id else {}
+            worker_info_data["registration_source"] = "owner_admin_enrollment" if enrollment_token_hash else "existing_worker_identity"
             worker_info = json.dumps(worker_info_data, separators=(",", ":"))
             t.exec("INSERT INTO workers(id,installation_id,token_hash,version,hostname,capacity,info,created_at) VALUES(?,?,?,?,?,?,?,?)",
-                   (wid, inst, sha(supplied_token), version, hostname, cap, worker_info, now()))
-            self.audit(t, wid, "worker_register", wid, {"registration": "owner_admin_single_use_token"})
-            return 201, {"worker_id": wid, "worker_token": supplied_token,
-                         "capacity": cap, "lease_ttl_seconds": cfg.lease_ttl,
-                         "idempotent": False}
+                   (wid, inst, sha(token), str(req.json.get("version", ""))[:32], str(req.json.get("hostname", ""))[:128], cap, worker_info, now()))
+            self.audit(t, wid, "worker_register", wid, {"registration": "enrollment_key"})
+            return 201, {"worker_id": wid, "worker_token": token, "capacity": cap, "lease_ttl_seconds": cfg.lease_ttl}
 
         @r("GET", "/api/v1/engine/config", "worker")
         def w_config(t, req):
@@ -5440,29 +5020,8 @@ class Bot:
                 raise HttpError(409, "stream contains multiple worker identities")
             try:
                 replayed = replay_captured_tick_records(records)
-                uami_replayed = replay_uami_market_profiles(records,window=64)
             except (KeyError, TypeError, ValueError, OverflowError) as exc:
                 raise HttpError(409, "captured stream cannot be replayed: " + str(exc))
-            regime_rows={name:[] for name in ("slow","normal","fast","burst","extra_fast")}
-            for replay_row in uami_replayed:
-                profile=replay_row["profile"]
-                regime_rows.setdefault(profile.get("regime","unknown"),[]).append(profile)
-            uami_regime_metrics={}
-            for regime_name, profiles in regime_rows.items():
-                if not profiles: continue
-                def _avg_metric(key):
-                    vals=[float(x[key]) for x in profiles if isinstance(x.get(key),(int,float)) and not isinstance(x.get(key),bool) and math.isfinite(float(x[key]))]
-                    return sum(vals)/len(vals) if vals else None
-                uami_regime_metrics[regime_name]={"tick_count":len(profiles),
-                    "mean_market_quality":_avg_metric("market_quality"),
-                    "mean_directional_confidence":_avg_metric("directional_confidence"),
-                    "mean_spread_price":_avg_metric("spread"),
-                    "mean_shock_score":_avg_metric("shock_score"),
-                    "full_structure_horizon_count":sum(1 for x in profiles if x.get("horizons",{}).get("structure",{}).get("samples")==24)}
-            uami_replay_summary={"window":64,"profile_count":len(uami_replayed),
-                "regime_metrics":uami_regime_metrics,
-                "entry_authorization":False,"execution_authorization":False,
-                "position_action_authorization":False,"trading_state_modified":False}
             mismatches = []
             matched = 0
             for obs in replayed:
@@ -5486,9 +5045,8 @@ class Bot:
                     mismatches.append({"tick_sequence": obs["tick_sequence"], "status": status})
             result = {"deterministic": not mismatches, "tick_count": len(replayed),
                       "matched_count": matched, "mismatch_count": len(mismatches),
-                      "mismatches": mismatches[:500], "uami_replay":uami_replay_summary,
-                      "entry_authorized": False,"broker_actions_created": False,
-                      "trading_state_modified": False}
+                      "mismatches": mismatches[:500], "entry_authorized": False,
+                      "broker_actions_created": False, "trading_state_modified": False}
             run_id = new_id()
             t.exec("INSERT INTO bridge_shadow_replay_runs(id,account_id,lease_id,worker_id,stream_id,symbol,first_tick_sequence,last_tick_sequence,tick_count,mismatch_count,result_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                    (run_id, account_id, lease_id, next(iter(worker_ids)), stream_id, symbol,
@@ -5560,7 +5118,6 @@ class Bot:
             well as active ones so no customer account disappears from the
             transition scope. Credentials and password ciphertext are omitted.
             """
-            raise HttpError(410, "MetaApi provider handover is retired; Windows Connector is the sole execution provider")
             msg = req.json
             if not isinstance(msg, dict):
                 raise HttpError(400, "handover inventory request must be an object")
@@ -5615,7 +5172,6 @@ class Bot:
             authorize execution. Any unresolved command/action/intent, stale
             worker lease, or stale/incomplete broker snapshot blocks the ack.
             """
-            raise HttpError(410, "MetaApi provider handover is retired; Windows Connector is the sole execution provider")
             msg = req.json
             if not isinstance(msg, dict):
                 raise HttpError(400, "handover request must be an object")
@@ -5850,7 +5406,6 @@ class Bot:
             its own account, worker and lease; callers cannot choose those IDs.
             This endpoint records observations and never creates broker actions.
             """
-            raise HttpError(410, "MetaApi observations are retired; publish broker observations through the Windows Connector")
             msg = req.json
             if not isinstance(msg, dict):
                 raise HttpError(400, "snapshot body must be an object")
@@ -6163,13 +5718,6 @@ class Bot:
                    (msg["account_id"],msg["worker_id"],msg["lease_id"],msg["sequence"],now()))
             t.exec("INSERT INTO bridge_snapshots(account_id,kind,worker_id,lease_id,sequence,message_id,payload,updated_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(account_id,kind) DO UPDATE SET worker_id=excluded.worker_id,lease_id=excluded.lease_id,sequence=excluded.sequence,message_id=excluded.message_id,payload=excluded.payload,updated_at=excluded.updated_at",
                    (msg["account_id"],msg["kind"],msg["worker_id"],msg["lease_id"],msg["sequence"],msg["message_id"],raw,now()))
-            uami_market_saved = None
-            if msg["kind"] == "market_snapshot":
-                try:
-                    uami_market_saved = persist_uami_market_observation(t,msg)
-                except Exception as _uami_market_exc:
-                    uami_market_saved = {"stored":False,"reason":type(_uami_market_exc).__name__}
-                    log.warning("UAMI market observation persistence deferred: %s",type(_uami_market_exc).__name__)
             if msg["kind"] == "position_snapshot":
                 observation = msg["payload"]
                 t.exec("INSERT INTO broker_observations(id,account_id,worker_id,lease_id,sequence,message_id,observed_at,received_at,complete,position_count,payload) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
@@ -6257,20 +5805,8 @@ class Bot:
                     t.exec("INSERT INTO bridge_intent_reconciliations(action_id,account_id,worker_id,lease_id,evidence_message_id,status,reason,evidence_json,updated_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(action_id) DO UPDATE SET evidence_message_id=excluded.evidence_message_id,status=excluded.status,reason=excluded.reason,evidence_json=excluded.evidence_json,updated_at=excluded.updated_at WHERE bridge_intent_reconciliations.lease_id=excluded.lease_id AND (bridge_intent_reconciliations.status!='matched' OR excluded.status='matched')",
                         (intent_row["action_id"], msg["account_id"], msg["worker_id"], msg["lease_id"], msg["message_id"],
                          result["status"], result["reason"], evidence_json, now()))
-            learning_result = None
-            if msg["kind"] == "trade_history_snapshot":
-                try:
-                    learning_result = ingest_uami_learning_outcomes(
-                        t,msg["account_id"],msg["worker_id"],msg["lease_id"],msg["payload"],msg["message_id"])
-                except Exception as _learning_exc:
-                    # Learning evidence is ancillary; it must never break broker
-                    # snapshot acceptance, position protection or execution flow.
-                    learning_result = {"status":"DEFERRED_ERROR","ingested":0,
-                                       "reason":type(_learning_exc).__name__}
-                    log.warning("UAMI learning outcome ingestion deferred: %s",type(_learning_exc).__name__)
             return {"accepted": True, "idempotent": False, "message_id": msg["message_id"], "sequence": msg["sequence"],
-                    "tick_stream_watchdog": tick_watchdog, "uami_learning": learning_result,
-                    "uami_market_observation": uami_market_saved}
+                    "tick_stream_watchdog": tick_watchdog}
 
         @r("GET", "/api/v1/workers/bridge/margin-requests", "worker")
         def w_bridge_margin_requests(t, req):
@@ -6288,20 +5824,6 @@ class Bot:
                 requests.append(row)
             return {"requests": requests, "server_time": now(), "batch_limit": 16,
                     "entry_authorized": False, "broker_actions_created": False}
-
-        @r("GET", "/api/v1/workers/bridge/economic-calendar", "worker")
-        def w_bridge_economic_calendar(t, req):
-            account_id = str(req.query.get("account_id") or "").strip()
-            lease_id = str(req.query.get("lease_id") or "").strip()
-            if not account_id or not lease_id:
-                raise HttpError(400, "account_id and lease_id are required")
-            # Calendar delivery is authorized only to the worker holding this exact
-            # current account lease. Provider credentials never leave the BOT.
-            self._bridge_lease(t, req, account_id, lease_id)
-            payload = fetch_scheduled_economic_calendar()
-            return dict(payload, account_id=account_id, worker_id=req.worker["id"],
-                        lease_id=lease_id, delivered_at=now(),
-                        entry_authorization=False, position_action_authorization=False)
 
         @r("POST", "/api/v1/workers/bridge/margin-results", "worker")
         def w_bridge_margin_result(t, req):
@@ -7220,8 +6742,6 @@ class Bot:
                     and int(a.get("open_positions_count") or 0) == 0):
                 t.exec("DELETE FROM mt5_identity_locks WHERE identity_key=? AND account_id=?", (identity, acc["id"]))
                 t.exec("DELETE FROM leases WHERE account_id=? AND worker_id=?", (acc["id"], w["id"]))
-                if int(acc.get("removal_pending") or 0) == 1:
-                    t.exec("UPDATE accounts SET is_active=0,removal_pending=0 WHERE id=?", (acc["id"],))
 
         accepted_event_ids = []
         for ev in (req.json.get("events") or [])[:500]:
@@ -7284,10 +6804,11 @@ class Bot:
 
         if not draining and selected_candidate is not None:
             pending = t.all("""SELECT a.* FROM accounts a LEFT JOIN leases l ON l.account_id=a.id
-                              WHERE ((a.is_active=1 AND (a.removal_pending=1 OR a.desired_state='RUNNING'
+                              WHERE a.is_active=1
+                                AND (a.desired_state='RUNNING'
                                      OR EXISTS(SELECT 1 FROM positions p WHERE p.account_id=a.id AND p.is_open=1)
-                                     OR EXISTS(SELECT 1 FROM handover_reconciliations h WHERE h.account_id=a.id)))
-                                     OR EXISTS(SELECT 1 FROM mt5_identity_locks il WHERE il.account_id=a.id))
+                                     OR EXISTS(SELECT 1 FROM mt5_identity_locks il WHERE il.account_id=a.id)
+                                     OR EXISTS(SELECT 1 FROM handover_reconciliations h WHERE h.account_id=a.id))
                                 AND (l.account_id IS NULL OR l.expires_at<=?)
                               ORDER BY COALESCE(a.created_at,'') ASC,a.id ASC""", (ts,))
             for acc in pending:
@@ -7356,13 +6877,13 @@ class Bot:
                     self.audit(t, w["id"], "lease_assigned", acc["id"], {"placement": "resource_aware", "broker_reconciliation_required": True})
 
         queued = t.one("""SELECT COUNT(*) AS n FROM accounts a LEFT JOIN leases l ON l.account_id=a.id
-                          WHERE ((a.is_active=1 AND (a.removal_pending=1 OR a.desired_state='RUNNING'
+                          WHERE a.is_active=1
+                            AND (a.desired_state='RUNNING'
                                  OR EXISTS(SELECT 1 FROM positions p WHERE p.account_id=a.id AND p.is_open=1)
-                                 OR EXISTS(SELECT 1 FROM handover_reconciliations h WHERE h.account_id=a.id)))
-                                 OR EXISTS(SELECT 1 FROM mt5_identity_locks il WHERE il.account_id=a.id))
+                                 OR EXISTS(SELECT 1 FROM mt5_identity_locks il WHERE il.account_id=a.id)
+                                 OR EXISTS(SELECT 1 FROM handover_reconciliations h WHERE h.account_id=a.id))
                             AND (l.account_id IS NULL OR l.expires_at<=?)""", (ts,))["n"]
         assignments, commands = [], []
-        _global_risk_cache = {}
         for lease in t.all("SELECT * FROM leases WHERE worker_id=? AND expires_at>?", (w["id"], ts)):
             acc = t.one("SELECT * FROM accounts WHERE id=?", (lease["account_id"],))
             if not acc: continue
@@ -7377,20 +6898,6 @@ class Bot:
                 if not owner or owner["account_id"] != acc["id"]:
                     continue
             allowed, reason, code = self.entries_decision(t, acc)
-            _risk_key = (str(acc.get("user_id") or ""), str(acc.get("mode") or "").lower())
-            if _risk_key not in _global_risk_cache:
-                try:
-                    _global_risk_cache[_risk_key] = load_global_portfolio_risk_decision(
-                        t, _risk_key[0], _risk_key[1], now_ts=ts)
-                except Exception as _risk_exc:
-                    _global_risk_cache[_risk_key] = {
-                        "state": "UNKNOWN", "entry_allowed": False,
-                        "reason": "global_portfolio_governor_error:" + type(_risk_exc).__name__,
-                        "policy": global_portfolio_risk_policy(), "observed_at": ts,
-                        "new_entries_only": True}
-            _portfolio_risk = _global_risk_cache[_risk_key]
-            if allowed and _portfolio_risk.get("entry_allowed") is not True:
-                allowed, reason = False, "global_portfolio:" + str(_portfolio_risk.get("reason") or "risk_state_unknown")
             pending_handover = t.one("SELECT worker_id FROM handover_reconciliations WHERE account_id=?", (acc["id"],))
             if pending_handover and pending_handover["worker_id"] == w["id"]:
                 allowed, reason = False, "broker_reconciliation_required"
@@ -7398,13 +6905,7 @@ class Bot:
                           "symbol_hint": acc["symbol_hint"], "licence_key": code, "desired_state": acc["desired_state"],
                           "entries_allowed": allowed, "entries_reason": reason, "lease_expires_at": lease["expires_at"],
                           "worker_id": w["id"], "lease_id": lease["lease_id"],
-                          "lease_issued_at": float(lease["assigned_at"]),
-                          "portfolio_risk": {"state": str(_portfolio_risk.get("state") or "UNKNOWN"),
-                              "reason": str(_portfolio_risk.get("reason") or "risk_state_unknown")[:180],
-                              "observed_at": float(_portfolio_risk.get("observed_at") or ts),
-                              "policy_version": int((_portfolio_risk.get("policy") or {}).get("policy_version", 1)),
-                              "entry_allowed": _portfolio_risk.get("entry_allowed") is True,
-                              "new_entries_only": True}}
+                          "lease_issued_at": float(lease["assigned_at"])}
             assignments.append(_sign_account_assignment(assignment))
             # Re-deliver acknowledged commands if the worker crashed after ACK but
             # before persisting/sending the result. START/STOP/RESET/CLOSE_ALL are
@@ -7431,287 +6932,6 @@ class UnknownOutcome(Exception):
     pass
 
 MAGIC = 9924102
-
-
-def build_uami_closed_strategy_round_trip(deals, *, expected_magic=MAGIC):
-    """Return one fully closed, exact-magic MT5 round trip or None.
-
-    Partial closes, INOUT/OUT_BY reversals, mixed magic/symbol/side, incomplete
-    volume, malformed identifiers and non-finite broker values are excluded.
-    Net outcome is the sum of broker deal profit + commission + swap.
-    """
-    if not isinstance(deals, list) or not deals:
-        return None
-    rows=[]
-    for deal in deals:
-        if not isinstance(deal, dict): return None
-        magic, deal_type, entry = deal.get("magic"), deal.get("type"), deal.get("entry")
-        if (isinstance(magic, bool) or not isinstance(magic, int) or magic != int(expected_magic)
-                or isinstance(deal_type, bool) or not isinstance(deal_type, int) or deal_type not in (0,1)
-                or isinstance(entry, bool) or not isinstance(entry, int) or entry not in (0,1)):
-            return None
-        for key in ("volume", "price", "profit", "commission", "swap", "time"):
-            value=deal.get(key)
-            if isinstance(value,bool) or not isinstance(value,(int,float)) or not math.isfinite(float(value)):
-                return None
-        if float(deal["volume"]) <= 0 or float(deal["price"]) <= 0 or float(deal["time"]) <= 0:
-            return None
-        if not str(deal.get("deal_ticket") or "").strip() or not str(deal.get("order_ticket") or "").strip():
-            return None
-        rows.append(deal)
-    position_ids={str(x.get("position_id") or "") for x in rows}
-    symbols={str(x.get("symbol") or "") for x in rows}
-    if len(position_ids)!=1 or "" in position_ids or len(symbols)!=1 or "" in symbols:
-        return None
-    entries=[x for x in rows if x["entry"]==0]
-    exits=[x for x in rows if x["entry"]==1]
-    if not entries or not exits:
-        return None
-    entry_types={int(x["type"]) for x in entries}
-    if len(entry_types)!=1:
-        return None
-    entry_type=next(iter(entry_types))
-    if any(int(x["type"]) == entry_type for x in exits):
-        return None
-    entry_volume=sum(float(x["volume"]) for x in entries)
-    exit_volume=sum(float(x["volume"]) for x in exits)
-    tolerance=max(1e-8, max(entry_volume,exit_volume)*1e-6)
-    if entry_volume <= 0 or exit_volume <= 0 or abs(entry_volume-exit_volume)>tolerance:
-        return None
-    entry_at=min(float(x["time"]) for x in entries)
-    exit_at=max(float(x["time"]) for x in exits)
-    if exit_at <= entry_at:
-        return None
-    net_profit=sum(float(x["profit"])+float(x["commission"])+float(x["swap"]) for x in rows)
-    if not math.isfinite(net_profit) or abs(net_profit) < 1e-9:
-        return None
-    return {"position_id":next(iter(position_ids)),"symbol":next(iter(symbols)),
-            "magic":int(expected_magic),"entry_side":"BUY" if entry_type==0 else "SELL",
-            "entry_at":entry_at,"exit_at":exit_at,"entry_volume":entry_volume,
-            "exit_volume":exit_volume,"net_profit":net_profit,"outcome":1 if net_profit>0 else 0,
-            "deal_count":len(rows)}
-
-
-def ingest_uami_learning_outcomes(tx, account_id, worker_id, lease_id, evidence, source_message_id,
-                                  *, now_ts=None, max_shadow_age_seconds=60.0):
-    """Persist closed strategy outcomes only when exact pre-entry shadow evidence matches."""
-    if not isinstance(evidence,dict) or evidence.get("scope")!="account_trade_deals" or evidence.get("complete") is not True:
-        return {"ingested":0,"unmatched":0,"excluded":0,"status":"INCOMPLETE_HISTORY"}
-    deals=evidence.get("deals")
-    if not isinstance(deals,list) or len(deals)>2000:
-        return {"ingested":0,"unmatched":0,"excluded":0,"status":"INVALID_HISTORY"}
-    account=tx.one("SELECT user_id,mode FROM accounts WHERE id=?",(str(account_id),))
-    if not account or str(account.get("mode") or "").lower() not in ("demo","live"):
-        return {"ingested":0,"unmatched":0,"excluded":0,"status":"ACCOUNT_MODE_UNKNOWN"}
-    grouped={}
-    for deal in deals:
-        if isinstance(deal,dict):
-            position_id=str(deal.get("position_id") or "")
-            if position_id: grouped.setdefault(position_id,[]).append(deal)
-    ingested=unmatched=excluded=0
-    for position_id, group in grouped.items():
-        outcome=build_uami_closed_strategy_round_trip(group)
-        if outcome is None:
-            excluded+=1; continue
-        shadow=tx.one("""SELECT stream_id,tick_sequence,tick_ts,signal,confidence,tick_window_count
-            FROM bridge_shadow_observations WHERE account_id=? AND worker_id=? AND lease_id=?
-            AND symbol=? AND signal=? AND tick_ts<=? AND tick_ts>=?
-            ORDER BY tick_ts DESC,tick_sequence DESC LIMIT 1""",
-            (str(account_id),str(worker_id),str(lease_id),outcome["symbol"],outcome["entry_side"],
-             outcome["entry_at"],outcome["entry_at"]-float(max_shadow_age_seconds)))
-        if not shadow:
-            unmatched+=1; continue
-        try:
-            confidence=float(shadow.get("confidence"))
-            window_count=int(shadow.get("tick_window_count"))
-            tick_ts=float(shadow.get("tick_ts")); tick_sequence=int(shadow.get("tick_sequence"))
-            stream_id=str(shadow.get("stream_id") or "")
-            if (not math.isfinite(confidence) or not 0.0<=confidence<=10.0
-                    or not 1<=window_count<=20 or not math.isfinite(tick_ts)
-                    or tick_ts>outcome["entry_at"] or not stream_id or tick_sequence<1):
-                raise ValueError("matched shadow feature is invalid")
-        except (TypeError,ValueError,OverflowError):
-            unmatched+=1; continue
-        probability=max(0.0,min(1.0,confidence/10.0))
-        changed=tx.exec("""INSERT INTO uami_learning_outcomes(
-            account_id,user_id,account_mode,worker_id,lease_id,position_id,symbol,magic,entry_side,
-            entry_at,exit_at,entry_volume,exit_volume,net_profit,outcome,shadow_stream_id,
-            shadow_tick_sequence,shadow_tick_ts,shadow_signal,shadow_confidence,confidence_probability,
-            source_message_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-            ON CONFLICT(account_id,worker_id,lease_id,position_id) DO NOTHING""",
-            (str(account_id),str(account.get("user_id") or ""),str(account["mode"]).lower(),
-             str(worker_id),str(lease_id),outcome["position_id"],outcome["symbol"],outcome["magic"],
-             outcome["entry_side"],outcome["entry_at"],outcome["exit_at"],outcome["entry_volume"],
-             outcome["exit_volume"],outcome["net_profit"],outcome["outcome"],stream_id,tick_sequence,
-             tick_ts,outcome["entry_side"],confidence,probability,str(source_message_id),
-             float(time.time() if now_ts is None else now_ts)))
-        if changed: ingested+=1
-        entry_quote=tx.one("""SELECT * FROM uami_market_observations WHERE account_id=? AND worker_id=? AND lease_id=?
-            AND symbol=? AND observed_at<=? AND observed_at>=? ORDER BY observed_at DESC LIMIT 1""",
-            (str(account_id),str(worker_id),str(lease_id),outcome["symbol"],outcome["entry_at"],outcome["entry_at"]-10.0))
-        exit_quote=tx.one("""SELECT * FROM uami_market_observations WHERE account_id=? AND worker_id=? AND lease_id=?
-            AND symbol=? AND observed_at<=? AND observed_at>=? ORDER BY observed_at DESC LIMIT 1""",
-            (str(account_id),str(worker_id),str(lease_id),outcome["symbol"],outcome["exit_at"],outcome["exit_at"]-10.0))
-        entry_bid=entry_quote.get("quote_bid") if entry_quote else None
-        entry_ask=entry_quote.get("quote_ask") if entry_quote else None
-        exit_bid=exit_quote.get("quote_bid") if exit_quote else None
-        exit_ask=exit_quote.get("quote_ask") if exit_quote else None
-        entry_price=sum(float(x["volume"])*float(x["price"]) for x in group if int(x["entry"])==0)/outcome["entry_volume"]
-        exit_price=sum(float(x["volume"])*float(x["price"]) for x in group if int(x["entry"])==1)/outcome["exit_volume"]
-        entry_deviation=(max(0.0,entry_price-float(entry_ask)) if outcome["entry_side"]=="BUY" else
-                         max(0.0,float(entry_bid)-entry_price)) if entry_bid is not None and entry_ask is not None else None
-        exit_deviation=(max(0.0,float(exit_bid)-exit_price) if outcome["entry_side"]=="BUY" else
-                        max(0.0,exit_price-float(exit_ask))) if exit_bid is not None and exit_ask is not None else None
-        tx.exec("""INSERT INTO uami_learning_outcome_context(account_id,worker_id,lease_id,position_id,
-            market_regime,market_state,volatility_state,directional_confidence,market_quality,shock_score,
-            spread_price,spread_expansion_ratio,scheduled_news_status,scheduled_news_phase,scheduled_news_max_impact,
-            entry_quote_bid,entry_quote_ask,exit_quote_bid,exit_quote_ask,entry_quote_age_seconds,exit_quote_age_seconds,
-            entry_fill_deviation,exit_fill_deviation,context_observed_at,updated_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-            ON CONFLICT(account_id,worker_id,lease_id,position_id) DO UPDATE SET
-            market_regime=excluded.market_regime,market_state=excluded.market_state,
-            volatility_state=excluded.volatility_state,directional_confidence=excluded.directional_confidence,
-            market_quality=excluded.market_quality,shock_score=excluded.shock_score,spread_price=excluded.spread_price,
-            spread_expansion_ratio=excluded.spread_expansion_ratio,scheduled_news_status=excluded.scheduled_news_status,
-            scheduled_news_phase=excluded.scheduled_news_phase,scheduled_news_max_impact=excluded.scheduled_news_max_impact,
-            entry_quote_bid=excluded.entry_quote_bid,entry_quote_ask=excluded.entry_quote_ask,
-            exit_quote_bid=excluded.exit_quote_bid,exit_quote_ask=excluded.exit_quote_ask,
-            entry_quote_age_seconds=excluded.entry_quote_age_seconds,exit_quote_age_seconds=excluded.exit_quote_age_seconds,
-            entry_fill_deviation=excluded.entry_fill_deviation,exit_fill_deviation=excluded.exit_fill_deviation,
-            context_observed_at=excluded.context_observed_at,updated_at=excluded.updated_at""",
-            (str(account_id),str(worker_id),str(lease_id),outcome["position_id"],
-             str(entry_quote.get("regime") if entry_quote else "UNKNOWN"),
-             str(entry_quote.get("market_state") if entry_quote else "UNKNOWN"),
-             str(entry_quote.get("volatility_state") if entry_quote else "UNKNOWN"),
-             entry_quote.get("directional_confidence") if entry_quote else None,
-             entry_quote.get("market_quality") if entry_quote else None,
-             entry_quote.get("shock_score") if entry_quote else None,
-             entry_quote.get("spread_price") if entry_quote else None,
-             entry_quote.get("spread_expansion_ratio") if entry_quote else None,
-             str(entry_quote.get("scheduled_news_status") if entry_quote else "UNAVAILABLE_NOT_CONFIRMED"),
-             str(entry_quote.get("scheduled_news_phase") if entry_quote else "UNKNOWN"),
-             str(entry_quote.get("scheduled_news_max_impact") if entry_quote else "unknown"),
-             entry_bid,entry_ask,exit_bid,exit_ask,
-             max(0.0,outcome["entry_at"]-float(entry_quote["observed_at"])) if entry_quote else None,
-             max(0.0,outcome["exit_at"]-float(exit_quote["observed_at"])) if exit_quote else None,
-             entry_deviation,exit_deviation,
-             float(entry_quote["observed_at"]) if entry_quote else None,
-             float(time.time() if now_ts is None else now_ts)))
-    return {"ingested":ingested,"unmatched":unmatched,"excluded":excluded,
-            "status":"PROCESSED","strategy_magic":int(MAGIC),"same_lease_only":True,
-            "entry_authorization":False,"model_update":False}
-
-
-def _uami_confidence_bin(probability):
-    return min(4,max(0,int(max(0.0,min(1.0,float(probability)))*5.0)))
-
-
-def _uami_calibration_artifact(training_rows, account_mode):
-    labels=[int(row["outcome"]) for row in training_rows]
-    base_rate=(sum(labels)/len(labels)) if labels else 0.5
-    bins=[]
-    for index in range(5):
-        selected=[row for row in training_rows if _uami_confidence_bin(row["confidence_probability"])==index]
-        wins=sum(int(row["outcome"]) for row in selected)
-        # A five-observation prior shrinks sparse bins toward the training base rate.
-        probability=(wins+5.0*base_rate)/(len(selected)+5.0) if selected else base_rate
-        bins.append({"bin":index,"lower":index/5.0,"upper":(index+1)/5.0,
-                     "sample_count":len(selected),"wins":wins,
-                     "calibrated_probability":max(0.0,min(1.0,probability))})
-    return {"schema":"gold_scalper_uami_confidence_calibration_v1",
-            "model_type":"confidence_calibration","account_mode":str(account_mode),
-            "confidence_input":"original_tick_momentum_confidence_0_to_10_normalized",
-            "outcome_label":"broker_confirmed_net_profit_positive",
-            "bins":bins,"training_sample_count":len(training_rows),
-            "advisory_only":True,"entry_authorization":False,
-            "execution_authorization":False,"position_action_authorization":False,
-            "strategy_parameter_mutation":False}
-
-
-def _uami_brier_score(rows, artifact=None):
-    if not rows: return None
-    total=0.0
-    bins={int(x["bin"]):float(x["calibrated_probability"]) for x in (artifact or {}).get("bins",[])}
-    for row in rows:
-        p=float(row["confidence_probability"])
-        if artifact is not None: p=bins.get(_uami_confidence_bin(p),p)
-        y=float(int(row["outcome"]))
-        total+=(p-y)**2
-    return total/len(rows)
-
-
-def evaluate_uami_learning_rows(rows, account_mode):
-    """Chronological two-fold walk-forward confidence calibration; no live strategy use."""
-    if account_mode not in ("demo","live"):
-        raise ValueError("learning account mode must be demo or live")
-    clean=[]
-    for row in rows:
-        if not isinstance(row,dict): continue
-        try:
-            confidence=float(row["confidence_probability"])
-            outcome=int(row["outcome"])
-            exit_at=float(row["exit_at"])
-            if (not math.isfinite(confidence) or not 0<=confidence<=1
-                    or outcome not in (0,1) or not math.isfinite(exit_at)):
-                continue
-            clean.append({"confidence_probability":confidence,"outcome":outcome,"exit_at":exit_at})
-        except (KeyError,TypeError,ValueError,OverflowError):
-            continue
-    clean.sort(key=lambda x:x["exit_at"])
-    n=len(clean)
-    if n<60:
-        return {"status":"INSUFFICIENT_DATA","account_mode":account_mode,
-                "sample_count":n,"minimum_required":60,"candidate":None,
-                "advisory_only":True,"strategy_parameter_mutation":False}
-    split1=max(30,int(n*0.50)); val1_end=max(split1+15,int(n*0.75))
-    split2=max(45,int(n*0.75))
-    folds=[]
-    for name,train,val in (("walk_forward_1",clean[:split1],clean[split1:val1_end]),
-                           ("walk_forward_2",clean[:split2],clean[split2:])):
-        if len(train)<30 or len(val)<15:
-            return {"status":"INSUFFICIENT_FOLD_DATA","account_mode":account_mode,
-                    "sample_count":n,"minimum_required":60,"candidate":None,
-                    "advisory_only":True,"strategy_parameter_mutation":False}
-        artifact=_uami_calibration_artifact(train,account_mode)
-        baseline=_uami_brier_score(val)
-        calibrated=_uami_brier_score(val,artifact)
-        folds.append({"name":name,"training_count":len(train),"validation_count":len(val),
-                      "baseline_brier":baseline,"calibrated_brier":calibrated,
-                      "improvement":baseline-calibrated,
-                      "improved":bool(calibrated+1e-9<baseline)})
-    final_artifact=_uami_calibration_artifact(clean,account_mode)
-    validated=all(f["improved"] for f in folds)
-    return {"status":"VALIDATED" if validated else "REJECTED",
-            "account_mode":account_mode,"sample_count":n,"minimum_required":60,
-            "folds":folds,"mean_baseline_brier":sum(f["baseline_brier"] for f in folds)/len(folds),
-            "mean_calibrated_brier":sum(f["calibrated_brier"] for f in folds)/len(folds),
-            "artifact":final_artifact,"advisory_only":True,
-            "entry_authorization":False,"execution_authorization":False,
-            "position_action_authorization":False,"strategy_parameter_mutation":False}
-
-
-def evaluate_uami_learning_candidate(tx, account_mode, created_by, *, now_ts=None):
-    rows=tx.all("SELECT confidence_probability,outcome,exit_at FROM uami_learning_outcomes WHERE account_mode=? ORDER BY exit_at,account_id,position_id LIMIT 10000",
-                (str(account_mode),))
-    result=evaluate_uami_learning_rows(rows,str(account_mode))
-    if result.get("candidate") is not None or result.get("status") in ("INSUFFICIENT_DATA","INSUFFICIENT_FOLD_DATA"):
-        return result
-    version_row=tx.one("SELECT MAX(version) AS version FROM uami_learning_models WHERE account_mode=?",(str(account_mode),)) or {}
-    version=int(version_row.get("version") or 0)+1
-    candidate_id=new_id()
-    artifact=result.pop("artifact")
-    evaluation={k:v for k,v in result.items() if k!="candidate"}
-    current=float(time.time() if now_ts is None else now_ts)
-    tx.exec("""INSERT INTO uami_learning_models(id,version,account_mode,model_type,status,sample_count,
-        artifact_json,evaluation_json,created_at,created_by) VALUES(?,?,?,?,?,?,?,?,?,?)""",
-        (candidate_id,version,str(account_mode),"confidence_calibration",result["status"],
-         int(result["sample_count"]),json.dumps(artifact,separators=(",",":"),allow_nan=False),
-         json.dumps(evaluation,separators=(",",":"),allow_nan=False),current,str(created_by or "")))
-    return {**result,"candidate":{"id":candidate_id,"version":version,"status":result["status"],
-            "account_mode":str(account_mode),"sample_count":int(result["sample_count"]),
-            "application_scope":"ADVISORY_ONLY"}}
-
-
 SIGNATURE = "BALANCED-SCALP-{n} [{key}]"
 HARD_MAX_POSITIONS = 18
 ADD_POSITION_MOVE_USD = 0.15
@@ -7749,231 +6969,6 @@ def _capital(equity, balance=None):
     if not math.isfinite(e) or not math.isfinite(b) or e < 0 or b < 0:
         raise ValueError("equity and balance must be finite non-negative numbers")
     return max(e, b)
-
-
-
-def build_uami_market_assessment(rows, regime, tick_rate, movement3, movement20, raw_pressure):
-    """Descriptive multi-horizon market assessment; never authorises entries or actions."""
-    deltas = [float(rows[i][1] - rows[i-1][1]) for i in range(1, len(rows))]
-    def horizon(window):
-        part = deltas[-window:]
-        path = sum(abs(x) for x in part)
-        net = sum(part)
-        efficiency = abs(net) / path if path > 1e-12 else 0.0
-        nonzero = [x for x in part if abs(x) > 1e-12]
-        pos = sum(x > 0 for x in nonzero)
-        neg = len(nonzero) - pos
-        persistence = max(pos, neg) / len(nonzero) if nonzero else 0.0
-        return {"samples": len(part), "net": net, "path": path,
-                "efficiency": max(0.0, min(1.0, efficiency)),
-                "persistence": persistence,
-                "direction": 1 if net > 1e-12 else (-1 if net < -1e-12 else 0),
-                "mean_abs": path / len(part) if part else 0.0}
-    very_short, short, medium, structure = (horizon(3), horizon(6), horizon(12), horizon(24))
-    recent = deltas[-6:]
-    prior = deltas[-12:-6]
-    recent_abs = sum(abs(x) for x in recent) / len(recent) if recent else 0.0
-    prior_abs = sum(abs(x) for x in prior) / len(prior) if prior else 0.0
-    acceleration = recent_abs / max(prior_abs, 0.01) if prior else 1.0
-    path, net = short["path"], short["net"]
-    efficiency = abs(net) / path if path > 1e-12 else 0.0
-    persistence = short["persistence"]
-    noise = max(0.0, min(1.0, 1.0 - efficiency))
-    quality = max(0.0, min(1.0, 0.60 * efficiency + 0.40 * persistence))
-    sample_factor = max(0.0, min(1.0, len(rows) / 24.0))
-    confidence = max(0.0, min(1.0, sample_factor * (0.50 + 0.50 * quality)))
-    shock_score = max(0.0, min(1.0, 0.55 * min(acceleration / 4.0, 1.0) +
-                               0.25 * min(float(tick_rate) / 12.0, 1.0) +
-                               0.20 * min(float(movement3) / 0.60, 1.0)))
-    # A shock is not a scheduled-news event.
-    news_impulse = bool(len(rows) >= 8 and
-                        ((acceleration >= 3.0 and recent_abs >= 0.08 and tick_rate >= 4.0 and movement3 >= 0.20) or
-                         (tick_rate >= 12.0 and movement3 >= 0.45 and abs(raw_pressure) >= 0.45)))
-    dirs = [h["direction"] for h in (very_short, short, medium, structure) if h["direction"]]
-    direction_agreement = (max(dirs.count(1), dirs.count(-1)) / len(dirs)) if dirs else 0.0
-    direction = 1 if sum(dirs) > 0 else (-1 if sum(dirs) < 0 else 0)
-    buy_pressure = max(0.0, min(1.0, 0.5 + 0.5 * float(raw_pressure)))
-    sell_pressure = max(0.0, min(1.0, 0.5 - 0.5 * float(raw_pressure)))
-    reversal_pressure = max(0.0, min(1.0, 1.0 - direction_agreement))
-    exhaustion = max(0.0, min(1.0, (1.0 - short["efficiency"]) * 0.55 +
-                               (1.0 - min(acceleration, 1.0)) * 0.45))
-    if quality < 0.42:
-        market_state = "FAST_CHOPPY" if regime in ("fast", "burst", "extra_fast") else "CHOPPY_OR_UNCLEAR"
-    elif abs(raw_pressure) >= 0.55:
-        market_state = "DIRECTIONAL_ACCELERATION" if acceleration >= 1.35 else "DIRECTIONAL_PERSISTENCE"
-    else:
-        market_state = "MIXED_TRANSITION"
-    return {
-        "uami_version": "1.2", "market_state": market_state,
-        "horizons": {"very_short": very_short, "short": short, "medium": medium, "structure": structure},
-        "horizon_direction_agreement": round(direction_agreement, 6),
-        "horizon_direction": direction, "horizon_disagreement": round(1.0 - direction_agreement, 6),
-        "directional_efficiency": round(efficiency, 6), "noise_ratio": round(noise, 6),
-        "persistence": round(persistence, 6), "acceleration_ratio": round(min(acceleration, 100.0), 6),
-        "deceleration": acceleration < 0.75,
-        "direction_change": bool(very_short["direction"] and medium["direction"] and very_short["direction"] != medium["direction"]),
-        "buy_pressure": round(buy_pressure, 6), "sell_pressure": round(sell_pressure, 6),
-        "directional_dominance": "BUY" if buy_pressure > sell_pressure else ("SELL" if sell_pressure > buy_pressure else "BALANCED"),
-        "directional_confidence": round(max(buy_pressure, sell_pressure) * direction_agreement, 6),
-        "reversal_pressure": round(reversal_pressure, 6), "directional_exhaustion": round(exhaustion, 6),
-        "market_quality": round(quality, 6), "regime_confidence": round(confidence, 6),
-        "shock_score": round(shock_score, 6), "news_impulse": news_impulse,
-        "news_impulse_kind": "price_tick_shock_heuristic" if news_impulse else "none",
-        "scheduled_news_status": "UNAVAILABLE_NOT_CONFIRMED",
-        "tick_momentum_primary": True, "entry_authorization": False,
-        "execution_authorization": False, "position_action_authorization": False,
-    }
-
-
-def uami_market_profile(ticks, window=TICK_WINDOW):
-    """Five-regime descriptive UAMI profile; default 20-tick strategy context is unchanged."""
-    try:
-        profile_window=int(window)
-    except (TypeError,ValueError,OverflowError):
-        raise ValueError("UAMI profile window must be an integer")
-    if profile_window<TICK_WINDOW or profile_window>256:
-        raise ValueError("UAMI profile window is outside the permitted range")
-    selected=list(ticks or [])[-profile_window:]
-    rows = []
-    for item in selected:
-        try:
-            ts, bid, ask = float(item["ts"]), float(item["bid"]), float(item["ask"])
-            mid = (bid + ask) / 2.0
-            if all(math.isfinite(x) for x in (ts, bid, ask, mid)) and ts > 0 and bid > 0 and ask >= bid and (not rows or ts > rows[-1][0]):
-                rows.append((ts, mid))
-        except (KeyError, TypeError, ValueError, OverflowError):
-            continue
-    if len(rows) < 2:
-        base = {"regime": "slow", "regime_id": 0, "tick_rate": 0.0, "movement3": 0.0,
-                "movement20": 0.0, "raw_pressure": 0.0, "samples": len(rows),
-                "spread": None, "spread_mean": None, "tick_interval_mean": None,
-                "profile_window":profile_window}
-        base.update(build_uami_market_assessment(rows, "slow", 0.0, 0.0, 0.0, 0.0))
-        return base
-    elapsed = max(0.001, rows[-1][0] - rows[0][0])
-    rate = (len(rows) - 1) / elapsed
-    move3 = abs(rows[-1][1] - rows[-3][1]) if len(rows) >= 3 else 0.0
-    movement_start=max(0,len(rows)-TICK_WINDOW)
-    move20 = abs(rows[-1][1] - rows[movement_start][1])
-    movement_elapsed=max(0.001,rows[-1][0]-rows[movement_start][0])
-    recent = [rows[i][1] - rows[i-1][1] for i in range(max(1, len(rows)-5), len(rows))]
-    path = sum(abs(x) for x in recent)
-    raw = max(-1.0, min(1.0, sum(recent) / max(path, 1e-12))) if recent else 0.0
-    if rate >= 12.0 or move3 >= 0.65:
-        regime = "extra_fast"
-    elif rate > 8.0 or move3 > 0.50:
-        regime = "burst"
-    elif rate > 4.0 or move20 > 0.30:
-        regime = "fast"
-    elif rate < 1.5 or move20 < 0.10:
-        regime = "slow"
-    else:
-        regime = "normal"
-    moves = [abs(rows[i][1] - rows[i-1][1]) for i in range(1, len(rows))]
-    churn = sum(moves) / elapsed
-    velocity = move20 / movement_elapsed
-    tempo = max(min(churn / 0.30, 1.0), min(velocity / 0.18, 1.0)) * (0.50 + 0.50 * min(rate / 4.0, 1.0))
-    result = {"regime": regime, "regime_id": {"slow": 0, "normal": 1, "fast": 2, "burst": 3, "extra_fast": 4}[regime],
-              "tick_rate": rate, "movement3": move3, "movement20": move20, "raw_pressure": raw,
-              "pressure": raw, "samples": len(rows), "tempo": max(0.0, min(1.0, tempo)),
-              "churn_usd_s": churn, "velocity_usd_s": velocity,"profile_window":profile_window}
-    result.update(build_uami_market_assessment(rows, regime, rate, move3, move20, raw))
-    quote_rows = []
-    for item in selected:
-        try:
-            bid, ask, ts = float(item["bid"]), float(item["ask"]), float(item["ts"])
-            if bid > 0 and ask >= bid and math.isfinite(ts):
-                quote_rows.append((ts, ask-bid))
-        except (KeyError, TypeError, ValueError, OverflowError):
-            continue
-    spreads = [x[1] for x in quote_rows]
-    intervals = [quote_rows[i][0]-quote_rows[i-1][0] for i in range(1, len(quote_rows))
-                 if quote_rows[i][0] > quote_rows[i-1][0]]
-    result.update({"spread": spreads[-1] if spreads else None,
-                   "spread_mean": sum(spreads)/len(spreads) if spreads else None,
-                   "tick_interval_mean": sum(intervals)/len(intervals) if intervals else None})
-    return result
-
-
-def replay_uami_market_profiles(records, window=64):
-    """Replay descriptive UAMI regimes over a persisted ordered tick stream."""
-    if not isinstance(records,list) or not records or len(records)>50000:
-        raise ValueError("UAMI replay requires 1 to 50000 ordered tick records")
-    try: profile_window=int(window)
-    except (TypeError,ValueError,OverflowError): raise ValueError("UAMI replay window is invalid")
-    if profile_window<TICK_WINDOW or profile_window>256:
-        raise ValueError("UAMI replay window is outside the permitted range")
-    history=[]; output=[]; prior_seq=None; prior_ts=None
-    for row in records:
-        if not isinstance(row,dict): raise ValueError("UAMI replay tick is malformed")
-        seq,stamp=row.get("tick_sequence"),row.get("ts")
-        if isinstance(seq,bool) or not isinstance(seq,int) or seq<1:
-            raise ValueError("UAMI replay tick sequence is invalid")
-        if prior_seq is not None and seq!=prior_seq+1:
-            raise ValueError("UAMI replay stream contains a sequence gap or duplicate")
-        if isinstance(stamp,bool) or not isinstance(stamp,(int,float)) or not math.isfinite(float(stamp)):
-            raise ValueError("UAMI replay timestamp is invalid")
-        if prior_ts is not None and float(stamp)<prior_ts:
-            raise ValueError("UAMI replay timestamps are reordered")
-        try:
-            bid,ask=float(row["bid"]),float(row["ask"])
-        except (KeyError,TypeError,ValueError,OverflowError):
-            raise ValueError("UAMI replay quote is invalid")
-        if not math.isfinite(bid) or not math.isfinite(ask) or bid<=0 or ask<bid:
-            raise ValueError("UAMI replay quote is outside valid bounds")
-        history.append({"ts":float(stamp),"bid":bid,"ask":ask})
-        history=history[-profile_window:]
-        profile=uami_market_profile(history,window=profile_window)
-        output.append({"tick_sequence":seq,"ts":float(stamp),"profile":profile,
-                       "entry_authorization":False,"execution_authorization":False,
-                       "position_action_authorization":False})
-        prior_seq,prior_ts=seq,float(stamp)
-    return output
-
-
-def persist_uami_market_observation(tx, message, *, now_ts=None, min_interval_seconds=4.0):
-    """Persist bounded, lease-bound UAMI + quote/news context for later trade analysis."""
-    if not isinstance(message,dict) or message.get("kind")!="market_snapshot":
-        return {"stored":False,"reason":"not_market_snapshot"}
-    payload=message.get("payload") if isinstance(message.get("payload"),dict) else {}
-    try:
-        uami=validate_connector_uami_perception(payload.get("uami"))
-        observed=float(payload.get("observed_at"))
-        tick=payload.get("tick") if isinstance(payload.get("tick"),dict) else {}
-        bid,ask=float(tick.get("bid")),float(tick.get("ask"))
-        symbol=str(payload.get("symbol") or "")
-        current=float(time.time() if now_ts is None else now_ts)
-        if (not symbol or len(symbol)>32 or not math.isfinite(observed) or observed<=0
-                or observed>current+5 or current-observed>15 or not math.isfinite(bid)
-                or not math.isfinite(ask) or bid<=0 or ask<bid):
-            raise ValueError("market observation quote or timestamp is invalid")
-    except (TypeError,ValueError,OverflowError):
-        return {"stored":False,"reason":"invalid_or_incomplete_uami_market_context"}
-    aid,wid,lid=str(message.get("account_id") or ""),str(message.get("worker_id") or ""),str(message.get("lease_id") or "")
-    if not aid or not wid or not lid:
-        return {"stored":False,"reason":"market_observation_identity_missing"}
-    latest=tx.one("SELECT observed_at FROM uami_market_observations WHERE account_id=? AND worker_id=? AND lease_id=? AND symbol=? ORDER BY observed_at DESC LIMIT 1",
-                  (aid,wid,lid,symbol))
-    if latest and observed-float(latest.get("observed_at") or 0)<float(min_interval_seconds):
-        return {"stored":False,"reason":"throttled"}
-    news=payload.get("scheduled_news") if isinstance(payload.get("scheduled_news"),dict) else {}
-    packed={"uami":uami,"scheduled_news":{"status":str(news.get("status") or uami.get("scheduled_news_status") or "UNAVAILABLE_NOT_CONFIRMED")[:48],
-        "phase":str(news.get("phase") or "UNKNOWN")[:32],"max_impact":str(news.get("max_impact") or "unknown")[:16]}}
-    obs_id=new_id()
-    tx.exec("""INSERT INTO uami_market_observations(id,account_id,worker_id,lease_id,symbol,observed_at,
-        regime,market_state,direction,directional_confidence,market_quality,volatility_state,shock_score,
-        spread_price,spread_expansion_ratio,tick_interval_irregularity,scheduled_news_status,
-        scheduled_news_phase,scheduled_news_max_impact,quote_bid,quote_ask,payload_json)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (obs_id,aid,wid,lid,symbol,observed,uami["regime"],uami.get("market_state","UNKNOWN"),
-         int(uami.get("horizon_direction",0)),uami.get("directional_confidence"),uami.get("market_quality"),
-         uami.get("volatility_state"),uami.get("shock_score"),uami.get("spread_price"),
-         uami.get("spread_expansion_ratio"),uami.get("tick_interval_irregularity"),
-         packed["scheduled_news"]["status"],packed["scheduled_news"]["phase"],
-         packed["scheduled_news"]["max_impact"],bid,ask,json.dumps(packed,separators=(",",":"),allow_nan=False)))
-    tx.exec("DELETE FROM uami_market_observations WHERE account_id=? AND observed_at<?",(aid,current-30*86400))
-    return {"stored":True,"observation_id":obs_id,"observed_at":observed,
-            "lease_bound":True,"entry_authorization":False,"broker_action_created":False}
 
 
 def market_speed_profile(ticks, side=None):
@@ -8500,452 +7495,6 @@ def validate_central_margin_request(request, now_ts=None):
 
 
 
-
-def build_central_portfolio_summary(account_rows, now_ts=None, max_age_seconds=20.0):
-    """Aggregate only complete, fresh, current-lease broker evidence for one user.
-
-    Validation is atomic per account: no equity, position count or exposure from an
-    account is added until every required field and every position record validates.
-    This report is descriptive only and never authorizes trading or risk actions.
-    """
-    current = float(time.time() if now_ts is None else now_ts)
-    max_age = float(max_age_seconds)
-    if not math.isfinite(current) or not math.isfinite(max_age) or max_age < 1.0:
-        raise ValueError("invalid portfolio time bounds")
-    accounts, unknown, not_leased = [], [], []
-    currency_totals, symbol_exposure = {}, {}
-    total_positions = buy_positions = sell_positions = 0
-    all_rows = [row for row in list(account_rows or []) if isinstance(row, dict) and str(row.get("account_id") or "")]
-
-    def finite_number(value, *, nonnegative=False):
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            return None
-        number = float(value)
-        if not math.isfinite(number) or (nonnegative and number < 0):
-            return None
-        return number
-
-    for row in all_rows:
-        account_id = str(row.get("account_id") or "")
-        try:
-            lease_expiry = float(row.get("lease_expires_at") or 0)
-        except (TypeError, ValueError, OverflowError):
-            lease_expiry = 0.0
-        worker_id, lease_id = str(row.get("worker_id") or ""), str(row.get("lease_id") or "")
-        if not math.isfinite(lease_expiry) or lease_expiry <= current or not worker_id or not lease_id:
-            not_leased.append({"account_id": account_id, "reason": "no_current_worker_lease"})
-            continue
-
-        account_snapshot = row.get("account_snapshot")
-        position_snapshot = row.get("position_snapshot")
-        reason = None
-        if not isinstance(account_snapshot, dict) or not isinstance(position_snapshot, dict):
-            reason = "required_snapshot_missing"
-        else:
-            expected_identity = {"account_id": account_id, "worker_id": worker_id, "lease_id": lease_id}
-            for label, payload in (("account", account_snapshot), ("position", position_snapshot)):
-                for key, expected in expected_identity.items():
-                    if payload.get(key) != expected:
-                        reason = label + "_snapshot_lease_identity_mismatch"
-                        break
-                if reason:
-                    break
-                stamp = payload.get("observed_at")
-                if (isinstance(stamp, bool) or not isinstance(stamp, (int, float))
-                        or not math.isfinite(float(stamp)) or float(stamp) > current + 5.0
-                        or current - float(stamp) > max_age):
-                    reason = label + "_snapshot_stale_or_invalid"
-                    break
-            if reason is None:
-                if position_snapshot.get("scope") != "entire_mt5_account" or position_snapshot.get("complete") is not True:
-                    reason = "position_snapshot_incomplete"
-                elif not isinstance(position_snapshot.get("positions"), list) or position_snapshot.get("count") != len(position_snapshot.get("positions")):
-                    reason = "position_snapshot_count_mismatch"
-
-        # Validate all account financial fields before touching any aggregate.
-        currency = str(account_snapshot.get("currency") or "").strip().upper() if isinstance(account_snapshot, dict) else ""
-        financial = {}
-        if reason is None:
-            for field in ("equity", "balance", "margin_free"):
-                value = finite_number(account_snapshot.get(field), nonnegative=True)
-                if value is None:
-                    reason = "account_" + field + "_invalid"
-                    break
-                financial[field] = value
-            margin_level_raw = account_snapshot.get("margin_level")
-            margin_level = finite_number(margin_level_raw, nonnegative=True)
-            if reason is None:
-                if margin_level is not None and margin_level > 0:
-                    financial["margin_used"] = financial["equity"] * 100.0 / margin_level
-                elif margin_level_raw is None:
-                    # Older snapshot producers may omit margin_level. Free margin
-                    # remains broker-reported; derive used margin as equity-free.
-                    financial["margin_used"] = max(0.0, financial["equity"] - financial["margin_free"])
-                elif margin_level == 0 and financial["margin_free"] >= financial["equity"] * 0.999:
-                    financial["margin_used"] = 0.0
-                else:
-                    reason = "account_margin_level_invalid"
-            floating = finite_number(account_snapshot.get("floating_profit"))
-            if reason is None and floating is None:
-                reason = "account_floating_profit_invalid"
-            elif reason is None:
-                financial["floating_profit"] = floating
-            if reason is None and (not currency or len(currency) > 12):
-                reason = "account_currency_invalid"
-            if reason is None and account_snapshot.get("connected") is False:
-                reason = "account_not_connected"
-
-        # Stage each position locally. Malformed later records must not leave
-        # partial exposure/counts in the portfolio result.
-        staged_positions = []
-        if reason is None:
-            for index, position in enumerate(position_snapshot["positions"]):
-                if not isinstance(position, dict):
-                    reason = "position_record_%d_malformed" % index
-                    break
-                side = str(position.get("side") or "").upper()
-                symbol = str(position.get("symbol") or "").strip()[:32]
-                volume = finite_number(position.get("volume"), nonnegative=True)
-                profit = finite_number(position.get("profit"))
-                if side not in ("BUY", "SELL"):
-                    reason = "position_record_%d_side_invalid" % index
-                    break
-                if not symbol:
-                    reason = "position_record_%d_symbol_invalid" % index
-                    break
-                if volume is None or volume <= 0:
-                    reason = "position_record_%d_volume_invalid" % index
-                    break
-                if profit is None:
-                    reason = "position_record_%d_profit_invalid" % index
-                    break
-                staged_positions.append({"side": side, "symbol": symbol, "volume": volume, "profit": profit})
-
-        if reason is not None:
-            unknown.append({"account_id": account_id, "reason": reason})
-            accounts.append({"account_id": account_id, "status": "unknown", "reason": reason})
-            continue
-
-        # Commit this account's totals only after all of its evidence passed.
-        totals = currency_totals.setdefault(currency, {"account_count": 0, "equity": 0.0,
-                                                         "balance": 0.0, "margin_free": 0.0,
-                                                         "margin_used": 0.0, "floating_profit": 0.0})
-        totals["account_count"] += 1
-        for field, value in financial.items():
-            totals[field] += value
-        total_positions += len(staged_positions)
-        for position in staged_positions:
-            side, symbol = position["side"], position["symbol"]
-            buy_positions += int(side == "BUY")
-            sell_positions += int(side == "SELL")
-            bucket = symbol_exposure.setdefault(symbol, {"positions": 0, "buy_positions": 0,
-                                                          "sell_positions": 0, "volume": 0.0,
-                                                          "floating_profit_by_currency": {}})
-            bucket["positions"] += 1
-            bucket["buy_positions"] += int(side == "BUY")
-            bucket["sell_positions"] += int(side == "SELL")
-            bucket["volume"] += position["volume"]
-            profits = bucket["floating_profit_by_currency"]
-            profits[currency] = profits.get(currency, 0.0) + position["profit"]
-        accounts.append({"account_id": account_id, "status": "fresh", "currency": currency,
-                         "position_count": len(staged_positions),
-                         "observed_at": min(float(account_snapshot["observed_at"]),
-                                            float(position_snapshot["observed_at"]))})
-
-    fresh_count = sum(1 for item in accounts if item["status"] == "fresh")
-    leased_count = len(accounts)
-    status = "complete" if leased_count and not unknown and fresh_count == leased_count else ("partial" if fresh_count else "unknown")
-    return {
-        "schema": 2, "status": status, "scope": "one_user_current_leases",
-        "observed_at": current, "max_snapshot_age_seconds": max_age,
-        "account_count": len(all_rows), "leased_account_count": leased_count,
-        "fresh_account_count": fresh_count, "unknown_accounts": unknown,
-        "not_currently_leased_accounts": not_leased, "accounts": accounts,
-        "coverage": {"user_active_account_rows": len(all_rows),
-                     "current_leases": leased_count, "fresh_current_leases": fresh_count,
-                     "unleased_or_expired": len(not_leased), "unknown_current_leases": len(unknown),
-                     "all_user_accounts_currently_leased": bool(all_rows) and not not_leased},
-        "total_open_positions": total_positions, "buy_positions": buy_positions,
-        "sell_positions": sell_positions, "currency_totals": currency_totals,
-        "symbol_exposure": symbol_exposure,
-        "descriptive_only": True, "entry_authorization": False,
-        "execution_authorization": False, "position_action_authorization": False,
-        "portfolio_risk_gate_enabled": False,
-    }
-
-
-
-# Scheduled economic calendar integration. The API key remains on the central BOT;
-# Windows connectors receive only normalized, lease-authorized event data.
-_ECONOMIC_CALENDAR_LOCK = threading.RLock()
-_ECONOMIC_CALENDAR_CACHE = {"fetched_at": 0.0, "payload": None}
-_ECONOMIC_CALENDAR_CACHE_TTL = 60.0
-_ECONOMIC_CALENDAR_PROVIDER = "finnhub_economic_calendar"
-
-
-def normalize_finnhub_economic_calendar(raw, now_ts=None, timezone_name=None):
-    """Validate and normalize Finnhub calendar records without inventing timestamps.
-
-    Finnhub documents a naive `YYYY-MM-DD HH:MM:SS` event-time string. We only
-    convert that string to UTC when the operator explicitly configures the
-    provider's timezone as UTC. Otherwise event metadata is retained but timing
-    phases remain unavailable.
-    """
-    current = float(time.time() if now_ts is None else now_ts)
-    if not isinstance(raw, dict) or not isinstance(raw.get("economicCalendar"), list):
-        raise ValueError("Finnhub response is missing economicCalendar array")
-    timezone_name = str(timezone_name or "").strip()
-    provider_tz = None
-    if timezone_name:
-        try:
-            provider_tz = zoneinfo.ZoneInfo(timezone_name)
-        except Exception as exc:
-            raise ValueError("configured economic-calendar timezone is not a valid IANA timezone") from exc
-    source_rows = raw["economicCalendar"]
-    if len(source_rows) > 1000:
-        raise ValueError("economic calendar response exceeds 1000 events")
-    country_currency = {"US":"USD", "USA":"USD", "GB":"GBP", "UK":"GBP", "EU":"EUR",
-        "DE":"EUR", "FR":"EUR", "IT":"EUR", "ES":"EUR", "AU":"AUD", "NZ":"NZD",
-        "CA":"CAD", "JP":"JPY", "CH":"CHF", "CN":"CNY", "HK":"HKD", "SG":"SGD"}
-    events, seen = [], set()
-    for row in source_rows:
-        if not isinstance(row, dict):
-            continue
-        name = str(row.get("event") or "").strip()[:240]
-        country = str(row.get("country") or "").strip().upper()[:8]
-        raw_time = str(row.get("time") or "").strip()[:40]
-        impact = str(row.get("impact") or "unknown").strip().lower()
-        if not name or not country or not raw_time or impact not in ("high", "medium", "low"):
-            continue
-        event_id = str(row.get("code") or "").strip()[:120]
-        dedupe = (event_id or name.casefold(), country, raw_time)
-        if dedupe in seen:
-            continue
-        seen.add(dedupe)
-        event = {"event_id": event_id or hashlib.sha256((name+"|"+country+"|"+raw_time).encode()).hexdigest()[:24],
-                 "event": name, "country": country, "currency": country_currency.get(country),
-                 "impact": impact, "provider_time": raw_time,
-                 "unit": str(row.get("unit") or "")[:24],
-                 "actual": row.get("actual"), "estimate": row.get("estimate"), "previous": row.get("prev")}
-        if provider_tz is not None:
-            try:
-                parsed = datetime.datetime.strptime(raw_time, "%Y-%m-%d %H:%M:%S").replace(tzinfo=provider_tz)
-                epoch = float(parsed.timestamp())
-                if not math.isfinite(epoch) or epoch < current - 86400 * 30 or epoch > current + 86400 * 90:
-                    continue
-                event["event_time_utc"] = epoch
-            except (ValueError, OverflowError, TypeError):
-                continue
-        events.append(event)
-    events.sort(key=lambda item: (item.get("event_time_utc", float("inf")), item["event_id"]))
-    return {"schema":"gold_scalper_economic_calendar_v1", "status":"AVAILABLE" if provider_tz is not None else "TIMEZONE_UNCONFIRMED",
-            "provider":_ECONOMIC_CALENDAR_PROVIDER, "timezone":"UTC" if provider_tz is not None else None,
-            "provider_timezone":timezone_name or None,
-            "fetched_at":current, "event_count":len(events), "events":events[:500],
-            "entry_authorization":False, "position_action_authorization":False}
-
-
-def fetch_scheduled_economic_calendar(now_ts=None, force_refresh=False):
-    """Fetch Finnhub's premium calendar through the BOT-only secret and cache safely."""
-    current = float(time.time() if now_ts is None else now_ts)
-    api_key = str(os.environ.get("FINNHUB_API_KEY", "")).strip()
-    if not api_key:
-        return {"schema":"gold_scalper_economic_calendar_v1", "status":"UNAVAILABLE_NOT_CONFIGURED",
-                "provider":_ECONOMIC_CALENDAR_PROVIDER, "fetched_at":current, "event_count":0,
-                "events":[], "reason":"FINNHUB_API_KEY_missing", "entry_authorization":False,
-                "position_action_authorization":False}
-    timezone_name = str(os.environ.get("GS_ECONOMIC_CALENDAR_TIMEZONE", "")).strip()
-    with _ECONOMIC_CALENDAR_LOCK:
-        cached = _ECONOMIC_CALENDAR_CACHE.get("payload")
-        cached_at = float(_ECONOMIC_CALENDAR_CACHE.get("fetched_at") or 0.0)
-        if (not force_refresh and isinstance(cached, dict) and 0 <= current - cached_at
-                <= _ECONOMIC_CALENDAR_CACHE_TTL):
-            return dict(cached)
-        from_date = time.strftime("%Y-%m-%d", time.gmtime(current - 86400))
-        to_date = time.strftime("%Y-%m-%d", time.gmtime(current + 86400 * 7))
-        url = "https://finnhub.io/api/v1/calendar/economic?from=%s&to=%s" % (from_date, to_date)
-        request = urllib.request.Request(url, headers={"X-Finnhub-Token":api_key,
-            "Accept":"application/json", "User-Agent":"GoldScalperAI-BOT/" + VERSION})
-        try:
-            with urllib.request.urlopen(request, timeout=8) as response:
-                status_code = int(getattr(response, "status", 200))
-                if status_code != 200:
-                    raise RuntimeError("calendar provider returned HTTP %d" % status_code)
-                raw_bytes = response.read(2_000_001)
-            if len(raw_bytes) > 2_000_000:
-                raise ValueError("calendar provider response exceeds size limit")
-            raw = strict_json_loads(raw_bytes.decode("utf-8"))
-            normalized = normalize_finnhub_economic_calendar(raw, current, timezone_name)
-            normalized["provider_status"] = "OK"
-            normalized["cache_ttl_seconds"] = _ECONOMIC_CALENDAR_CACHE_TTL
-            _ECONOMIC_CALENDAR_CACHE.update({"fetched_at":current, "payload":dict(normalized)})
-            return normalized
-        except urllib.error.HTTPError as exc:
-            status = "UNAVAILABLE_PROVIDER_AUTH_OR_PLAN" if exc.code in (401, 403, 429) else "UNAVAILABLE_PROVIDER_HTTP_ERROR"
-            unavailable = {"schema":"gold_scalper_economic_calendar_v1", "status":status,
-                    "provider":_ECONOMIC_CALENDAR_PROVIDER, "fetched_at":current, "event_count":0,
-                    "events":[], "reason":"provider_http_%d" % exc.code,
-                    "entry_authorization":False, "position_action_authorization":False}
-            _ECONOMIC_CALENDAR_CACHE.update({"fetched_at":current, "payload":dict(unavailable)})
-            return unavailable
-        except Exception as exc:
-            unavailable = {"schema":"gold_scalper_economic_calendar_v1", "status":"UNAVAILABLE_PROVIDER_ERROR",
-                    "provider":_ECONOMIC_CALENDAR_PROVIDER, "fetched_at":current, "event_count":0,
-                    "events":[], "reason":"provider_fetch_or_validation_failed:%s" % type(exc).__name__,
-                    "entry_authorization":False, "position_action_authorization":False}
-            _ECONOMIC_CALENDAR_CACHE.update({"fetched_at":current, "payload":dict(unavailable)})
-            return unavailable
-
-
-# Global portfolio governor policy. Defaults deliberately reuse the existing
-# supervisor basket thresholds; no new position-count cap is inferred.
-def global_portfolio_risk_policy():
-    def bounded_env(name, default, low, high):
-        raw = os.environ.get(name, str(default))
-        try:
-            value = float(raw)
-        except (TypeError, ValueError, OverflowError):
-            raise RuntimeError(name + " must be a finite number")
-        if not math.isfinite(value) or value < low or value > high:
-            raise RuntimeError(name + " is outside its permitted bounds")
-        return value
-    enabled_raw = os.environ.get("GS_GLOBAL_PORTFOLIO_RISK_ENABLED", "true").strip().lower()
-    if enabled_raw not in ("true", "false", "1", "0", "yes", "no"):
-        raise RuntimeError("GS_GLOBAL_PORTFOLIO_RISK_ENABLED must be boolean")
-    enabled = enabled_raw in ("true", "1", "yes")
-    if not enabled:
-        raise RuntimeError("global portfolio risk governor cannot be disabled in this release")
-    # These defaults match supervisor_defaults(): basket_loss_pct=0.05 and
-    # basket_margin_level_floor=200.0. Drawdown uses the same established loss threshold.
-    return {
-        "policy_version": 1,
-        "enabled": enabled,
-        "max_floating_loss_pct": bounded_env("GS_GLOBAL_PORTFOLIO_MAX_FLOATING_LOSS_PCT", 0.05, 0.001, 0.50),
-        "max_drawdown_pct": bounded_env("GS_GLOBAL_PORTFOLIO_MAX_DRAWDOWN_PCT", 0.05, 0.001, 0.50),
-        "minimum_margin_level_pct": bounded_env("GS_GLOBAL_PORTFOLIO_MIN_MARGIN_LEVEL", 200.0, 100.0, 1000.0),
-        "max_snapshot_age_seconds": bounded_env("GS_GLOBAL_PORTFOLIO_MAX_SNAPSHOT_AGE_SECONDS", 20.0, 5.0, 60.0),
-        "position_count_limit": None,
-        "position_count_limit_source": "not_configured_no_global_cap_inferred",
-    }
-
-
-def evaluate_global_portfolio_risk(summary, policy=None):
-    """Return a fail-closed, per-currency portfolio risk decision.
-
-    This blocks only NEW entries. It never requests closes/modifications and never
-    changes the tick-momentum signal. Currency buckets are evaluated separately;
-    values from unlike currencies are never added together.
-    """
-    policy = dict(policy or global_portfolio_risk_policy())
-    if policy.get("enabled") is not True:
-        return {"state": "CLEAR", "entry_allowed": True, "reason": "global_portfolio_governor_disabled_by_explicit_policy",
-                "policy": policy, "metrics_by_currency": {}, "new_entries_only": True}
-    if not isinstance(summary, dict) or summary.get("status") != "complete":
-        return {"state": "UNKNOWN", "entry_allowed": False, "reason": "global_portfolio_evidence_incomplete",
-                "policy": policy, "metrics_by_currency": {}, "new_entries_only": True,
-                "coverage": (summary.get("coverage") if isinstance(summary, dict) else None)}
-    coverage = summary.get("coverage")
-    if not isinstance(coverage, dict) or coverage.get("all_user_accounts_currently_leased") is not True:
-        return {"state": "UNKNOWN", "entry_allowed": False, "reason": "global_portfolio_account_coverage_incomplete",
-                "policy": policy, "metrics_by_currency": {}, "new_entries_only": True,
-                "coverage": coverage}
-    totals = summary.get("currency_totals")
-    if not isinstance(totals, dict) or not totals:
-        return {"state": "UNKNOWN", "entry_allowed": False, "reason": "global_portfolio_currency_totals_unavailable",
-                "policy": policy, "metrics_by_currency": {}, "new_entries_only": True}
-    metrics, breaches = {}, []
-    for currency, row in totals.items():
-        try:
-            equity = float(row["equity"])
-            balance = float(row["balance"])
-            free = float(row["margin_free"])
-            floating = float(row["floating_profit"])
-            margin_used = float(row.get("margin_used", max(0.0, equity - free)))
-            if not all(math.isfinite(x) for x in (equity, balance, free, floating, margin_used)) or equity <= 0 or balance <= 0 or free < 0 or margin_used < 0:
-                raise ValueError("invalid_currency_aggregate")
-        except (KeyError, TypeError, ValueError, OverflowError):
-            return {"state": "UNKNOWN", "entry_allowed": False, "reason": "global_portfolio_financial_evidence_invalid",
-                    "policy": policy, "metrics_by_currency": metrics, "new_entries_only": True}
-        floating_loss_pct = max(0.0, -floating) / equity
-        drawdown_pct = max(0.0, balance - equity) / balance
-        margin_level = (equity / margin_used * 100.0) if margin_used > 1e-12 else None
-        item = {"equity": equity, "balance": balance, "margin_free": free,
-                "floating_profit": floating, "floating_loss_pct": floating_loss_pct,
-                "drawdown_pct": drawdown_pct, "margin_used": margin_used,
-                "margin_level_pct": margin_level}
-        metrics[str(currency)] = item
-        if floating_loss_pct >= float(policy["max_floating_loss_pct"]):
-            breaches.append("global_portfolio_floating_loss_limit:" + str(currency))
-        if drawdown_pct >= float(policy["max_drawdown_pct"]):
-            breaches.append("global_portfolio_drawdown_limit:" + str(currency))
-        if margin_level is not None and margin_level < float(policy["minimum_margin_level_pct"]):
-            breaches.append("global_portfolio_margin_floor:" + str(currency))
-    if breaches:
-        return {"state": "BLOCKED", "entry_allowed": False, "reason": breaches[0],
-                "breaches": breaches, "policy": policy, "metrics_by_currency": metrics,
-                "new_entries_only": True, "position_actions_authorized": False}
-    return {"state": "CLEAR", "entry_allowed": True, "reason": "global_portfolio_within_configured_limits",
-            "policy": policy, "metrics_by_currency": metrics,
-            "new_entries_only": True, "position_actions_authorized": False}
-
-
-def load_global_portfolio_risk_decision(tx, user_id, account_mode, now_ts=None):
-    """Load every active/running account in a customer's mode and evaluate current leases.
-
-    Accounts with a RUNNING desired state, a live lease, or broker-recorded open
-    positions are in scope. Missing leases/snapshots remain UNKNOWN and block new
-    entries. Existing positions continue their local broker-side protection.
-    """
-    current = float(time.time() if now_ts is None else now_ts)
-    if not isinstance(user_id, str) or not user_id.strip() or str(account_mode or "").lower() not in ("demo", "live"):
-        return {"state": "UNKNOWN", "entry_allowed": False, "reason": "global_portfolio_scope_identity_invalid",
-                "policy": global_portfolio_risk_policy(), "new_entries_only": True}
-    policy = global_portfolio_risk_policy()
-    rows = tx.all(
-        "SELECT a.id AS account_id,a.user_id,a.mode,a.desired_state,l.worker_id,l.lease_id,l.expires_at AS lease_expires_at "
-        "FROM accounts a LEFT JOIN leases l ON l.account_id=a.id AND l.expires_at>? "
-        "WHERE a.user_id=? AND a.mode=? AND a.is_active=1 AND "
-        "(a.desired_state='RUNNING' OR l.account_id IS NOT NULL OR EXISTS "
-        "(SELECT 1 FROM positions p WHERE p.account_id=a.id AND p.is_open=1)) ORDER BY a.created_at,a.id",
-        (current, user_id, str(account_mode).lower()))
-    prepared = []
-    for source in rows:
-        row = dict(source)
-        if row.get("worker_id") and row.get("lease_id"):
-            snaps = tx.all("SELECT kind,worker_id,lease_id,payload FROM bridge_snapshots "
-                           "WHERE account_id=? AND kind IN (?,?)", (row["account_id"], "account_snapshot", "position_snapshot"))
-            by_kind = {item.get("kind"): item for item in snaps}
-            for kind, field in (("account_snapshot", "account_snapshot"), ("position_snapshot", "position_snapshot")):
-                item = by_kind.get(kind)
-                if item and item.get("worker_id") == row.get("worker_id") and item.get("lease_id") == row.get("lease_id"):
-                    try:
-                        payload = json.loads(item.get("payload") or "{}")
-                    except (TypeError, ValueError):
-                        payload = None
-                    if isinstance(payload, dict):
-                        payload.update({"account_id": row["account_id"], "worker_id": row["worker_id"], "lease_id": row["lease_id"]})
-                        if field == "account_snapshot":
-                            try:
-                                validate_broker_identity_snapshot(payload, row)
-                            except (TypeError, ValueError, OverflowError):
-                                payload = None
-                    row[field] = payload
-                else:
-                    row[field] = None
-        else:
-            row["account_snapshot"] = None
-            row["position_snapshot"] = None
-        prepared.append(row)
-    summary = build_central_portfolio_summary(prepared, now_ts=current,
-                                               max_age_seconds=float(policy["max_snapshot_age_seconds"]))
-    decision = evaluate_global_portfolio_risk(summary, policy)
-    decision["scope"] = "one_customer_one_account_mode_all_active_leases"
-    decision["user_account_count"] = len(prepared)
-    decision["portfolio_summary_status"] = summary.get("status")
-    decision["coverage"] = summary.get("coverage")
-    decision["observed_at"] = current
-    return decision
-
 def validate_broker_identity_snapshot(account_snapshot, registered_account):
     """Require the connector's authenticated MT5 identity to match registration.
 
@@ -8977,82 +7526,6 @@ def validate_broker_identity_snapshot(account_snapshot, registered_account):
             or not math.isfinite(float(observed_at)) or float(verified_at) > float(observed_at) + 5.0):
         raise ValueError("broker identity verification timestamp is invalid")
     return True
-
-
-def validate_connector_uami_perception(value):
-    """Validate extended Windows UAMI telemetry without granting strategy authority."""
-    if not isinstance(value, dict):
-        return {"status": "UNAVAILABLE_NOT_CONFIRMED", "source": "windows_connector_uami"}
-    if (value.get("tick_momentum_primary") is not True
-            or value.get("entry_authorization") is not False
-            or value.get("execution_authorization") is not False
-            or value.get("position_action_authorization") is not False):
-        raise ValueError("connector UAMI perception violates the descriptive-only authority contract")
-    regime = value.get("regime")
-    if regime not in ("slow", "normal", "fast", "burst", "extra_fast"):
-        raise ValueError("connector UAMI regime is invalid")
-    horizons = value.get("horizons")
-    expected_horizons = {"very_short", "short", "medium", "structure"}
-    if not isinstance(horizons, dict) or set(horizons) != expected_horizons:
-        raise ValueError("connector UAMI horizons are incomplete")
-    clean_horizons = {}
-    for name in sorted(expected_horizons):
-        row = horizons.get(name)
-        if not isinstance(row, dict):
-            raise ValueError("connector UAMI horizon record is invalid")
-        samples, direction = row.get("samples"), row.get("direction")
-        if (isinstance(samples, bool) or not isinstance(samples, int) or not 0 <= samples <= 64
-                or isinstance(direction, bool) or direction not in (-1, 0, 1)):
-            raise ValueError("connector UAMI horizon identity is invalid")
-        numeric = {}
-        for key in ("net", "path", "efficiency", "persistence", "mean_abs"):
-            number = row.get(key)
-            if isinstance(number, bool) or not isinstance(number, (int, float)) or not math.isfinite(float(number)):
-                raise ValueError("connector UAMI horizon contains invalid numeric evidence")
-            numeric[key] = float(number)
-        if (numeric["path"] < 0 or numeric["mean_abs"] < 0
-                or not 0 <= numeric["efficiency"] <= 1
-                or not 0 <= numeric["persistence"] <= 1):
-            raise ValueError("connector UAMI horizon values are outside bounds")
-        clean_horizons[name] = {"samples": samples, "direction": direction, **numeric}
-    numeric_fields = ("tick_rate", "movement3", "movement20", "raw_pressure",
-        "horizon_direction_agreement", "horizon_direction", "horizon_disagreement",
-        "directional_efficiency", "noise_ratio", "persistence", "acceleration_ratio",
-        "buy_pressure", "sell_pressure", "directional_confidence", "reversal_pressure",
-        "directional_exhaustion", "market_quality", "regime_confidence", "shock_score",
-        "spread_price", "spread_expansion_ratio", "tick_interval_irregularity")
-    clean = {"status": str(value.get("status") or "AVAILABLE")[:48],
-             "source": "windows_connector_uami", "regime": regime,
-             "regime_id": value.get("regime_id"), "horizons": clean_horizons,
-             "market_state": str(value.get("market_state") or "UNKNOWN")[:48],
-             "volatility_state": str(value.get("volatility_state") or "UNKNOWN")[:32],
-             "market_instability": bool(value.get("market_instability")),
-             "directional_dominance": str(value.get("directional_dominance") or "UNKNOWN")[:16],
-             "news_impulse_kind": str(value.get("news_impulse_kind") or "none")[:48],
-             "scheduled_news_status": str(value.get("scheduled_news_status") or "UNAVAILABLE_NOT_CONFIRMED")[:48],
-             "tick_momentum_primary": True, "entry_authorization": False,
-             "execution_authorization": False, "position_action_authorization": False}
-    for key in numeric_fields:
-        number = value.get(key)
-        if number is None and key in ("spread_price", "spread_expansion_ratio"):
-            clean[key] = None
-            continue
-        if isinstance(number, bool) or not isinstance(number, (int, float)) or not math.isfinite(float(number)):
-            raise ValueError("connector UAMI field %s is invalid" % key)
-        clean[key] = float(number)
-    if clean["horizon_direction"] not in (-1.0, 0.0, 1.0):
-        raise ValueError("connector UAMI aggregate direction is invalid")
-    for key in ("horizon_direction_agreement", "horizon_disagreement", "directional_efficiency",
-                "noise_ratio", "persistence", "buy_pressure", "sell_pressure",
-                "directional_confidence", "reversal_pressure", "directional_exhaustion",
-                "market_quality", "regime_confidence", "shock_score"):
-        if not 0 <= clean[key] <= 1:
-            raise ValueError("connector UAMI field %s is outside bounds" % key)
-    clean["profile_window"] = int(value.get("profile_window") or 20)
-    clean["strategy_window_unchanged"] = int(value.get("strategy_window_unchanged") or 20)
-    if clean["profile_window"] not in (20, 64) or clean["strategy_window_unchanged"] != 20:
-        raise ValueError("connector UAMI profile window contract is invalid")
-    return clean
 
 
 def assemble_central_planning_observation(account_id, worker_id, lease_id, tick_batches,
@@ -9161,38 +7634,8 @@ def assemble_central_planning_observation(account_id, worker_id, lease_id, tick_
         raise ValueError("market snapshot quote is missing")
     # Use the latest tick from the ordered original engine stream as the planner
     # quote; market snapshot contributes broker specifications, not a substitute.
-    uami_context = uami_market_profile(ticks)
-    try:
-        connector_uami = validate_connector_uami_perception(market_snapshot.get("uami"))
-    except (TypeError, ValueError, OverflowError):
-        connector_uami = {"status": "UNAVAILABLE_INVALID_CONNECTOR_PERCEPTION",
-                          "source": "windows_connector_uami"}
-    uami_context["connector_perception"] = connector_uami
-    scheduled_news = market_snapshot.get("scheduled_news")
-    supplied_news_status = str((scheduled_news.get("status") if isinstance(scheduled_news, dict) else
-                                market_snapshot.get("scheduled_news_status")) or "").upper()
-    allowed_news_statuses = ("AVAILABLE", "TIMEZONE_UNCONFIRMED", "UNAVAILABLE_NOT_CONFIGURED",
-        "UNAVAILABLE_PROVIDER_AUTH_OR_PLAN", "UNAVAILABLE_PROVIDER_HTTP_ERROR",
-        "UNAVAILABLE_PROVIDER_ERROR", "UNAVAILABLE_STALE", "UNAVAILABLE_NOT_CONFIRMED")
-    uami_context["scheduled_news_status"] = (supplied_news_status if supplied_news_status in allowed_news_statuses
-                                                else "UNAVAILABLE_NOT_CONFIRMED")
-    if isinstance(scheduled_news, dict):
-        try:
-            _news_count = int(scheduled_news.get("event_count") or 0)
-        except (TypeError, ValueError, OverflowError):
-            _news_count = 0
-        _news_events = scheduled_news.get("relevant_events") or scheduled_news.get("events") or []
-        if not isinstance(_news_events, list):
-            _news_events = []
-        uami_context["scheduled_news"] = {"status":uami_context["scheduled_news_status"],
-            "provider":str(scheduled_news.get("provider") or "")[:80],
-            "event_count":max(0,min(500,_news_count)), "events":_news_events[:20],
-            "phase":str(scheduled_news.get("phase") or "UNKNOWN")[:32],
-            "max_impact":str(scheduled_news.get("max_impact") or "unknown")[:16],
-            "entry_authorization":False,"position_action_authorization":False}
     observation = {
         **identity,
-        "uami": uami_context,
         "symbol": market_symbol,
         "tick": {"ts": float(latest["ts"]), "bid": float(latest["bid"]), "ask": float(latest["ask"])},
         "ticks": [{"ts": float(row["ts"]), "bid": float(row["bid"]), "ask": float(row["ask"])} for row in ticks],
@@ -12209,7 +10652,6 @@ class CentralShadowWorker:
         a fill/position confirmation. Later reconciliation proportions consume
         MetaApi terminal observations before management resumes.
         """
-        return 0  # Retired provider: no MetaApi action can be dispatched.
         enabled = str(os.environ.get("METAAPI_BOT_DISPATCH_ENABLED", "false")).strip().lower() in ("1", "true", "yes", "on")
         if not enabled or not self._leadership_held:
             return 0
@@ -13443,203 +11885,6 @@ def selftest():
     def check(name, ok):
         checks.append((name, bool(ok)))
         print(("PASS " if ok else "FAIL ") + name)
-
-    # UAMI is descriptive and is intentionally kept outside the original
-    # tick-momentum planner's entry authorization path.
-    _uami_ticks = []
-    for _i in range(30):
-        _stamp = now() - 3.0 + _i * 0.1
-        _mid = 2600.0 + _i * 0.035 + (0.01 if _i % 3 else -0.005)
-        _uami_ticks.append({"ts": _stamp, "bid": _mid - 0.01, "ask": _mid + 0.01})
-    _uami_report = uami_market_profile(_uami_ticks)
-    check("UAMI central assessment exposes four horizons and five-regime vocabulary",
-          _uami_report.get("regime") in ("slow", "normal", "fast", "burst", "extra_fast")
-          and set(_uami_report.get("horizons", {})) == {"very_short", "short", "medium", "structure"})
-    check("UAMI central assessment remains descriptive and never authorizes entry or execution",
-          _uami_report.get("tick_momentum_primary") is True
-          and _uami_report.get("entry_authorization") is False
-          and _uami_report.get("execution_authorization") is False
-          and _uami_report.get("position_action_authorization") is False)
-    check("UAMI price shock is not misrepresented as scheduled economic news",
-          _uami_report.get("scheduled_news_status") == "UNAVAILABLE_NOT_CONFIRMED"
-          and _uami_report.get("news_impulse_kind") in ("none", "price_tick_shock_heuristic"))
-    _learn_entry={"deal_ticket":"1001","order_ticket":"501","position_id":"9001","symbol":"XAUUSD",
-        "magic":MAGIC,"type":0,"entry":0,"volume":0.10,"price":2000.0,"profit":0.0,
-        "commission":-0.10,"swap":0.0,"time":1000.0}
-    _learn_exit={"deal_ticket":"1002","order_ticket":"502","position_id":"9001","symbol":"XAUUSD",
-        "magic":MAGIC,"type":1,"entry":1,"volume":0.10,"price":2002.0,"profit":2.0,
-        "commission":-0.10,"swap":0.0,"time":1010.0}
-    _learn_round_trip=build_uami_closed_strategy_round_trip([_learn_entry,_learn_exit])
-    check("UAMI learning accepts only broker-confirmed exact-magic fully closed round trips",
-          _learn_round_trip is not None and abs(_learn_round_trip["net_profit"]-1.8)<1e-9
-          and _learn_round_trip["outcome"]==1 and _learn_round_trip["entry_side"]=="BUY")
-    check("UAMI learning excludes partial exits, reversals and foreign strategy magic",
-          build_uami_closed_strategy_round_trip([_learn_entry,dict(_learn_exit,volume=0.05)]) is None
-          and build_uami_closed_strategy_round_trip([_learn_entry,dict(_learn_exit,entry=2)]) is None
-          and build_uami_closed_strategy_round_trip([_learn_entry,dict(_learn_exit,magic=MAGIC+1)]) is None)
-    _learn_rows=[]
-    for _i in range(60):
-        _low=(_i%2)==0; _bucket_index=_i//2
-        _win=(_bucket_index%5)<4 if _low else (_bucket_index%5)==0
-        _learn_rows.append({"confidence_probability":0.2 if _low else 0.8,
-                            "outcome":1 if _win else 0,"exit_at":1000.0+_i})
-    _learn_eval=evaluate_uami_learning_rows(_learn_rows,"demo")
-    check("UAMI learning requires 60 matched closed trades and uses chronological two-fold Brier validation",
-          _learn_eval.get("status")=="VALIDATED" and len(_learn_eval.get("folds",[]))==2
-          and all(f.get("improved") for f in _learn_eval["folds"])
-          and _learn_eval.get("artifact",{}).get("advisory_only") is True)
-    check("UAMI learning refuses undersized datasets and keeps models non-authoritative",
-          evaluate_uami_learning_rows(_learn_rows[:59],"demo").get("status")=="INSUFFICIENT_DATA"
-          and _learn_eval.get("entry_authorization") is False
-          and _learn_eval.get("execution_authorization") is False
-          and _learn_eval.get("strategy_parameter_mutation") is False)
-    _uami_replay_ticks=[]
-    for _i in range(80):
-        _px=2000.0+_i*0.01+((0.02 if (_i//8)%2==0 else -0.02)*(_i%8))
-        _uami_replay_ticks.append({"tick_sequence":_i+1,"ts":1000.0+_i*0.1,"bid":_px,"ask":_px+0.02})
-    _uami_replay_a=replay_uami_market_profiles(_uami_replay_ticks,window=64)
-    _uami_replay_b=replay_uami_market_profiles(_uami_replay_ticks,window=64)
-    check("UAMI historical replay deterministically reproduces 64-tick regimes and full structural horizons",
-          len(_uami_replay_a)==80 and _uami_replay_a==_uami_replay_b
-          and _uami_replay_a[-1]["profile"]["horizons"]["structure"]["samples"]==24
-          and _uami_replay_a[-1]["entry_authorization"] is False)
-    _uami_replay_bad=[dict(x) for x in _uami_replay_ticks]; _uami_replay_bad[10]["tick_sequence"]+=1
-    _uami_replay_gap=False
-    try: replay_uami_market_profiles(_uami_replay_bad,window=64)
-    except ValueError: _uami_replay_gap=True
-    check("UAMI historical replay rejects tick sequence gaps and never sorts them away",_uami_replay_gap)
-    _connector_uami_fixture = dict(_uami_report, profile_window=64, strategy_window_unchanged=20,
-        regime_id=2, volatility_state="STABLE", market_instability=False,
-        spread_price=0.02, spread_expansion_ratio=1.0, tick_interval_irregularity=0.1)
-    _connector_uami_fixture["horizons"] = dict(_uami_report["horizons"])
-    _connector_uami_fixture["horizons"]["structure"] = dict(_uami_report["horizons"]["structure"], samples=24)
-    _connector_uami_validated = validate_connector_uami_perception(_connector_uami_fixture)
-    check("connector extended UAMI accepts full four-horizon descriptive perception",
-          _connector_uami_validated.get("profile_window") == 64
-          and _connector_uami_validated.get("horizons", {}).get("structure", {}).get("samples") == 24
-          and _connector_uami_validated.get("entry_authorization") is False)
-    _connector_uami_bad = dict(_connector_uami_fixture, entry_authorization=True)
-    _connector_uami_rejected = False
-    try: validate_connector_uami_perception(_connector_uami_bad)
-    except ValueError: _connector_uami_rejected = True
-    check("connector UAMI cannot claim entry or broker-action authority", _connector_uami_rejected)
-    class _UamiMarketObservationTx:
-        def __init__(self): self.rows=[]
-        def one(self,sql,args=()): return None
-        def exec(self,sql,args=()): self.rows.append((sql,args)); return 1
-    _uami_market_tx=_UamiMarketObservationTx()
-    _uami_market_message={"kind":"market_snapshot","account_id":"uami-a","worker_id":"uami-w",
-        "lease_id":"uami-l","payload":{"uami":_connector_uami_fixture,"symbol":"XAUUSD",
-        "observed_at":now(),"tick":{"bid":2600.0,"ask":2600.02},
-        "scheduled_news":{"status":"AVAILABLE","phase":"PRE_EVENT","max_impact":"high"}}}
-    _uami_market_saved=persist_uami_market_observation(_uami_market_tx,_uami_market_message,now_ts=now())
-    check("UAMI market telemetry persists exact lease-bound regime, quote, spread and news context",
-          _uami_market_saved.get("stored") is True and len(_uami_market_tx.rows)==2
-          and "uami_market_observations" in _uami_market_tx.rows[0][0]
-          and _uami_market_saved.get("entry_authorization") is False)
-    _news_norm = normalize_finnhub_economic_calendar({"economicCalendar":[
-        {"code":"US-CPI-1","event":"Consumer Price Index","country":"US","impact":"high","time":"2026-12-31 13:30:00"},
-        {"code":"US-CPI-1","event":"Consumer Price Index","country":"US","impact":"high","time":"2026-12-31 13:30:00"},
-        {"event":"bad row","country":"US","impact":"unknown","time":"bad"}]},
-        now_ts=1798710000.0, timezone_name="UTC")
-    check("PROPORTION 3 Finnhub calendar normalization deduplicates events and creates UTC times only with explicit UTC config",
-          _news_norm.get("status") == "AVAILABLE" and _news_norm.get("event_count") == 1
-          and isinstance(_news_norm["events"][0].get("event_time_utc"), float)
-          and _news_norm.get("entry_authorization") is False)
-    _news_no_tz = normalize_finnhub_economic_calendar({"economicCalendar":[
-        {"event":"CPI","country":"US","impact":"high","time":"2026-12-31 13:30:00"}]},
-        now_ts=1798710000.0, timezone_name="")
-    check("PROPORTION 3 calendar refuses to invent event timezone when provider time basis is not configured",
-          _news_no_tz.get("status") == "TIMEZONE_UNCONFIRMED"
-          and "event_time_utc" not in _news_no_tz["events"][0])
-    _news_ny = normalize_finnhub_economic_calendar({"economicCalendar":[
-        {"event":"US CPI","country":"US","impact":"high","time":"2026-12-31 08:30:00"}]},
-        now_ts=1798710000.0, timezone_name="America/New_York")
-    check("PROPORTION 3 calendar converts provider-local event time using an explicitly configured IANA timezone",
-          _news_ny.get("status") == "AVAILABLE" and _news_ny.get("timezone") == "UTC"
-          and _news_ny.get("provider_timezone") == "America/New_York"
-          and isinstance(_news_ny["events"][0].get("event_time_utc"), float))
-    _news_key_saved = os.environ.pop("FINNHUB_API_KEY", None)
-    try:
-        _news_missing_key = fetch_scheduled_economic_calendar(now_ts=1798710000.0, force_refresh=True)
-    finally:
-        if _news_key_saved is not None:
-            os.environ["FINNHUB_API_KEY"] = _news_key_saved
-    check("PROPORTION 3 missing Finnhub credentials report unavailable and never fabricate an empty calendar as confirmed",
-          _news_missing_key.get("status") == "UNAVAILABLE_NOT_CONFIGURED"
-          and _news_missing_key.get("entry_authorization") is False
-          and _news_missing_key.get("event_count") == 0)
-
-    _portfolio_now = now()
-    _portfolio_rows = [{
-        "account_id": "portfolio-a", "worker_id": "worker-a", "lease_id": "lease-a",
-        "lease_expires_at": _portfolio_now + 60,
-        "account_snapshot": {"account_id": "portfolio-a", "worker_id": "worker-a", "lease_id": "lease-a",
-                             "observed_at": _portfolio_now, "currency": "USD", "connected": True,
-                             "equity": 1000.0, "balance": 950.0, "margin_free": 800.0,
-                             "floating_profit": 50.0},
-        "position_snapshot": {"observed_at": _portfolio_now, "scope": "entire_mt5_account",
-                               "complete": True, "count": 2, "positions": [
-                                   {"symbol": "XAUUSD", "side": "BUY", "volume": 0.02, "profit": 5.0},
-                                   {"symbol": "XAUUSD", "side": "SELL", "volume": 0.01, "profit": -2.0}],
-                               "account_id": "portfolio-a", "worker_id": "worker-a", "lease_id": "lease-a"}
-    }, {
-        "account_id": "portfolio-b", "worker_id": "worker-b", "lease_id": "lease-b",
-        "lease_expires_at": _portfolio_now + 60,
-        "account_snapshot": {"account_id": "portfolio-b", "worker_id": "worker-b", "lease_id": "lease-b",
-                             "observed_at": _portfolio_now, "currency": "USD", "connected": True,
-                             "equity": 2000.0, "balance": 1900.0, "margin_free": 1500.0,
-                             "floating_profit": 100.0},
-        "position_snapshot": {"observed_at": _portfolio_now, "scope": "entire_mt5_account",
-                               "complete": True, "count": 1, "positions": [
-                                   {"symbol": "XAUUSD", "side": "BUY", "volume": 0.03, "profit": 8.0}],
-                               "account_id": "portfolio-b", "worker_id": "worker-b", "lease_id": "lease-b"}
-    }]
-    _portfolio_report = build_central_portfolio_summary(_portfolio_rows, now_ts=_portfolio_now)
-    check("Central portfolio aggregates fresh snapshots across distinct Windows workers",
-          _portfolio_report.get("status") == "complete"
-          and _portfolio_report.get("account_count") == 2
-          and _portfolio_report.get("total_open_positions") == 3
-          and _portfolio_report.get("currency_totals", {}).get("USD", {}).get("equity") == 3000.0)
-    check("Central portfolio preserves directional and symbol exposure totals",
-          _portfolio_report.get("buy_positions") == 2
-          and _portfolio_report.get("sell_positions") == 1
-          and _portfolio_report.get("symbol_exposure", {}).get("XAUUSD", {}).get("volume") == 0.06)
-    check("Central portfolio is observational and does not grant portfolio risk authority",
-          _portfolio_report.get("descriptive_only") is True
-          and _portfolio_report.get("entry_authorization") is False
-          and _portfolio_report.get("portfolio_risk_gate_enabled") is False)
-    _portfolio_stale = [dict(_portfolio_rows[0]), dict(_portfolio_rows[1])]
-    _portfolio_stale[1]["position_snapshot"] = None
-    _portfolio_stale_report = build_central_portfolio_summary(_portfolio_stale, now_ts=_portfolio_now)
-    check("Central portfolio marks incomplete cross-worker evidence as partial rather than assuming flat",
-          _portfolio_stale_report.get("status") == "partial"
-          and _portfolio_stale_report.get("unknown_accounts") == [
-              {"account_id": "portfolio-b", "reason": "required_snapshot_missing"}])
-    _portfolio_bad_late = [dict(_portfolio_rows[0]), dict(_portfolio_rows[1])]
-    _portfolio_bad_late[1] = dict(_portfolio_bad_late[1], position_snapshot=dict(_portfolio_bad_late[1]["position_snapshot"]))
-    _portfolio_bad_late[1]["position_snapshot"]["positions"] = [
-        {"symbol":"XAUUSD","side":"BUY","volume":0.03,"profit":8.0},
-        {"symbol":"XAUUSD","side":"INVALID","volume":0.01,"profit":1.0}]
-    _portfolio_bad_late[1]["position_snapshot"]["count"] = 2
-    _portfolio_atomic = build_central_portfolio_summary(_portfolio_bad_late, now_ts=_portfolio_now)
-    check("Central portfolio rejects an entire malformed account without partially adding its balances or positions",
-          _portfolio_atomic["status"] == "partial"
-          and _portfolio_atomic["total_open_positions"] == 2
-          and _portfolio_atomic["currency_totals"]["USD"]["equity"] == 1000.0
-          and _portfolio_atomic["unknown_accounts"][0]["reason"] == "position_record_1_side_invalid")
-    _portfolio_bad_identity = [dict(_portfolio_rows[0])]
-    _portfolio_bad_identity[0] = dict(_portfolio_bad_identity[0], account_snapshot=dict(_portfolio_bad_identity[0]["account_snapshot"]))
-    _portfolio_bad_identity[0]["account_snapshot"]["lease_id"] = "superseded-lease"
-    _portfolio_identity = build_central_portfolio_summary(_portfolio_bad_identity, now_ts=_portfolio_now)
-    check("Central portfolio rejects an account snapshot from a superseded lease",
-          _portfolio_identity["status"] == "unknown"
-          and _portfolio_identity["unknown_accounts"][0]["reason"] == "account_snapshot_lease_identity_mismatch")
-    _portfolio_unleased = build_central_portfolio_summary(_portfolio_rows + [{"account_id":"portfolio-c","lease_expires_at":_portfolio_now-1}], now_ts=_portfolio_now)
-    check("Central portfolio explicitly reports active user accounts without current leases instead of implying full coverage",
-          _portfolio_unleased["coverage"]["unleased_or_expired"] == 1
-          and _portfolio_unleased["coverage"]["all_user_accounts_currently_leased"] is False
-          and _portfolio_unleased["status"] == "complete")
     _audit_good = security_configuration_audit(os.environ)
     check("STEP 15 PART 4 valid test configuration passes security audit", _audit_good["status"] == "PASS")
     _audit_missing_central = dict(os.environ)
@@ -14066,54 +12311,6 @@ def selftest():
     except Exception:
         _valid_credential_config = False
     check("credential configuration accepts a canonical Fernet key", _valid_credential_config)
-    _saved_metaapi_flag = os.environ.get("METAAPI_BOT_DISPATCH_ENABLED")
-    os.environ["METAAPI_BOT_DISPATCH_ENABLED"] = "true"
-    _retired_metaapi_flag_rejected = False
-    try:
-        Config().validate()
-    except RuntimeError as _retired_provider_exc:
-        _retired_metaapi_flag_rejected = "MetaApi execution has been retired" in str(_retired_provider_exc)
-    finally:
-        if _saved_metaapi_flag is None:
-            os.environ.pop("METAAPI_BOT_DISPATCH_ENABLED", None)
-        else:
-            os.environ["METAAPI_BOT_DISPATCH_ENABLED"] = _saved_metaapi_flag
-    check("provider contract is connector-only and legacy MetaApi dispatch configuration fails closed",
-          EXECUTION_PROVIDER_IDS == frozenset({"connector"}) and
-          DEFAULT_EXECUTION_PROVIDER == "connector" and _retired_metaapi_flag_rejected)
-    _dispatch_retired = False
-    try:
-        Bot.__new__(Bot).dispatch_metaapi_action({}, {}, {})
-    except RuntimeError as _retired_dispatch_exc:
-        _dispatch_retired = "MetaApi execution provider has been retired" in str(_retired_dispatch_exc)
-    _shadow_retired = CentralShadowWorker.__new__(CentralShadowWorker)._dispatch_metaapi_actions() == 0
-    check("retired MetaApi dispatch entry points cannot submit actions", _dispatch_retired and _shadow_retired)
-    _provider_test_bot = Bot.__new__(Bot)
-    _provider_test_bot._provider_authority_lock = threading.Lock()
-    _provider_test_bot._provider_authority_cache = None
-    _provider_test_bot._provider_authority_cache_at = 0.0
-    _provider_test_bot.cfg = type("_ProviderTestConfig", (), {"web_api_base_url":"https://example.invalid"})()
-    class _ProviderAuthorityResponse:
-        status = 200
-        def __enter__(self): return self
-        def __exit__(self, *args): return False
-        def read(self, limit):
-            return json.dumps({"ok":True,"routing_allowed":True,"authority":{
-                "active_wave":1,"epoch":1,"selected_provider":"metaapi","state":"ACTIVE",
-                "execution_frozen":False,"entry_allowed":True,"freeze_revision":0,
-                "provider_revision":1}}).encode("utf-8")
-    _saved_urlopen = urllib.request.urlopen
-    _legacy_provider_authority_rejected = False
-    try:
-        urllib.request.urlopen = lambda *args, **kwargs: _ProviderAuthorityResponse()
-        try:
-            _provider_test_bot.read_shared_execution_authority(force=True)
-        except RuntimeError as _provider_authority_exc:
-            _legacy_provider_authority_rejected = "unavailable" in str(_provider_authority_exc).lower() or "blocked" in str(_provider_authority_exc).lower()
-    finally:
-        urllib.request.urlopen = _saved_urlopen
-    check("BOT rejects legacy MetaApi authority instead of selecting a fallback provider",
-          _legacy_provider_authority_rejected)
     _invalid_credential_keys_rejected = True
     for _invalid_credential_key in ("", "not-a-fernet-key", "x" * 44, _valid_credential_key[:-1], _valid_credential_key + " "):
         os.environ["CREDENTIAL_KEY"] = _invalid_credential_key
@@ -15007,13 +13204,6 @@ def selftest():
 
             return bot.dispatch(Request(env))
             return bot.dispatch(Request(env))
-
-        def issue_test_enrollment_token():
-            _status, _body = call("POST", "/api/v1/web/admin/enroll-tokens", "service", "admin", {"ttl_seconds": 600})
-            if _status != 201 or not isinstance(_body, dict) or not isinstance(_body.get("enrollment_token"), str):
-                raise RuntimeError("self-test could not issue a scoped owner enrollment token")
-            return _body["enrollment_token"]
-
         _missing_wave_status = 0
         try:
             call("POST", "/api/v1/web/users/sync", "service", "admin",
@@ -15287,63 +13477,18 @@ def selftest():
         _missing_enroll_status = 0
         try:
             call("POST", "/api/v1/workers/register", "computer-test", "worker",
-                 {"installation_id": "test-installation-missing-key-0001", "worker_token": "missing-key-worker-token-abcdefghijklmnopqrstuvwxyz1234567890",
-                  "machine_id": uuid.uuid4().hex, "hostname": "Untrusted PC", "version": VERSION, "capacity": 2})
+                 {"installation_id": "test-installation-missing-key-0001", "hostname": "Untrusted PC", "version": VERSION, "capacity": 2})
         except HttpError as exc:
             _missing_enroll_status = exc.status
         check("public connector registration rejects missing enrollment key", _missing_enroll_status == 403)
-        _bad_owner_token_ttl_status = 0
-        try:
-            call("POST", "/api/v1/web/admin/enroll-tokens", "service", "admin", {"ttl_seconds":"600"}, ip="198.51.100.51")
-        except HttpError as _bad_owner_ttl_error:
-            _bad_owner_token_ttl_status = _bad_owner_ttl_error.status
-        _extra_owner_token_field_status = 0
-        try:
-            call("POST", "/api/v1/web/admin/enroll-tokens", "service", "admin", {"ttl_seconds":600,"token":"caller-supplied"}, ip="198.51.100.52")
-        except HttpError as _extra_owner_field_error:
-            _extra_owner_token_field_status = _extra_owner_field_error.status
-        check("owner enrollment token issuer rejects coerced TTL values and caller-supplied credentials",
-              _bad_owner_token_ttl_status == 400 and _extra_owner_token_field_status == 400)
-        _registered_machine_id = uuid.uuid4().hex
-        _registered_enrollment_token = issue_test_enrollment_token()
-        _registered_worker_token = secrets.token_urlsafe(48)
         _reg_status, _registered_worker = call("POST", "/api/v1/workers/register", "computer-test", "worker",
-            {"installation_id": "test-installation-000000000001", "worker_token": _registered_worker_token,
-             "machine_id": _registered_machine_id, "hostname": "Test Windows PC", "version": VERSION, "capacity": 2,
-             "enrollment_key": _registered_enrollment_token})
-        with db.tx() as _enroll_tx:
-            _enroll_row = _enroll_tx.one("SELECT token_hash,used_at,used_by FROM worker_enrollment_tokens WHERE token_hash=?",
-                (worker_enrollment_token_hash(_registered_enrollment_token, cfg.worker_enroll_key),))
-        check("owner-issued enrollment token is HMAC-protected and atomically consumed by registration",
-              _reg_status == 201 and _enroll_row is not None and _enroll_row.get("used_at") is not None
-              and _enroll_row.get("used_by") == "test-installation-000000000001")
-        _replay_enroll_status = 0
-        try:
-            call("POST", "/api/v1/workers/register", "computer-test", "worker",
-                 {"installation_id":"test-installation-enrollment-replay-0001",
-                  "worker_token":secrets.token_urlsafe(48), "machine_id":uuid.uuid4().hex,
-                  "hostname":"Replay PC", "version":VERSION, "capacity":1,
-                  "enrollment_key":_registered_enrollment_token}, ip="198.51.100.49")
-        except HttpError as _replay_enroll_error:
-            _replay_enroll_status = _replay_enroll_error.status
-        check("single-use owner enrollment token cannot register a second installation",
-              _replay_enroll_status == 403)
-        _master_key_registration_status = 0
-        try:
-            call("POST", "/api/v1/workers/register", "computer-test", "worker",
-                 {"installation_id":"test-installation-master-key-rejected-01",
-                  "worker_token":secrets.token_urlsafe(48), "machine_id":uuid.uuid4().hex,
-                  "hostname":"Master Key Test", "version":VERSION, "capacity":1,
-                  "enrollment_key":cfg.worker_enroll_key}, ip="198.51.100.50")
-        except HttpError as _master_key_error:
-            _master_key_registration_status = _master_key_error.status
-        check("permanent WORKER_ENROLL_KEY is never accepted as a Windows registration credential",
-              _master_key_registration_status == 403)
+            {"installation_id": "test-installation-000000000001", "hostname": "Test Windows PC", "version": VERSION, "capacity": 2,
+             "enrollment_key": cfg.worker_enroll_key})
         # STEP 5 TASK 2: machine identity is validated, persisted, and immutable.
         _machine_test_id = uuid.uuid4().hex
         _machine_status, _machine_worker = call("POST", "/api/v1/workers/register", "computer-test", "worker",
             {"installation_id": "test-installation-machine-00001", "worker_token": "machine-test-token-abcdefghijklmnopqrstuvwxyz1234567890",
-             "enrollment_key": issue_test_enrollment_token(), "machine_id": _machine_test_id, "hostname": "Machine Test"}, ip="198.51.100.44")
+             "enrollment_key": cfg.worker_enroll_key, "machine_id": _machine_test_id, "hostname": "Machine Test"}, ip="198.51.100.44")
         with db.tx() as _machine_tx:
             _machine_row = _machine_tx.one("SELECT info FROM workers WHERE id=?", (_machine_worker.get("worker_id"),))
         check("STEP 5 TASK 2 registration persists opaque machine identity in worker metadata",
@@ -15361,8 +13506,8 @@ def selftest():
         try:
             call("POST", "/api/v1/workers/register", "computer-test", "worker",
                  {"installation_id": "test-installation-machine-duplicate-0001",
-                  "worker_token": secrets.token_urlsafe(48), "machine_id": _machine_test_id,
-                  "enrollment_key": issue_test_enrollment_token(), "hostname": "Cloned Machine"}, ip="198.51.100.46")
+                  "machine_id": _machine_test_id, "enrollment_key": cfg.worker_enroll_key,
+                  "hostname": "Cloned Machine"}, ip="198.51.100.46")
         except HttpError as exc:
             _duplicate_machine_status = exc.status
         check("STEP 5 TASK 9 a second installation cannot register the same active machine identity",
@@ -15380,8 +13525,8 @@ def selftest():
         _machine_invalid = 0
         try:
             call("POST", "/api/v1/workers/register", "computer-test", "worker",
-                 {"installation_id": "test-installation-machine-invalid", "worker_token": secrets.token_urlsafe(48),
-                  "machine_id": "not-a-machine-id", "enrollment_key": issue_test_enrollment_token()}, ip="198.51.100.45")
+                 {"installation_id": "test-installation-machine-invalid", "machine_id": "not-a-machine-id",
+                  "enrollment_key": cfg.worker_enroll_key}, ip="198.51.100.45")
         except HttpError as exc:
             _machine_invalid = exc.status
         check("STEP 5 TASK 2 registration rejects malformed machine identity", _machine_invalid == 400)
@@ -15437,7 +13582,7 @@ def selftest():
         # different token or enrollment key must never take over an installation.
         _retry_status, _retry_worker = call("POST", "/api/v1/workers/register", "computer-test", "worker",
             {"installation_id": "test-installation-000000000001", "worker_token": _registered_worker.get("worker_token"),
-             "machine_id": _registered_machine_id, "hostname": "Test Windows PC", "version": VERSION, "capacity": 2}, ip="198.51.100.41")
+             "hostname": "Test Windows PC", "version": VERSION, "capacity": 2}, ip="198.51.100.41")
         check("STEP 5 TASK 1 existing worker re-pairs without a new enrollment token and retains the same identity",
               _retry_status == 200 and _retry_worker.get("idempotent") is True and
               _retry_worker.get("worker_id") == _registered_worker.get("worker_id") and
@@ -15447,7 +13592,7 @@ def selftest():
             call("POST", "/api/v1/workers/register", "computer-test", "worker",
                  {"installation_id": "test-installation-000000000001",
                   "worker_token": "different-token-value-that-cannot-match-existing-registration",
-                  "machine_id": _registered_machine_id, "version": VERSION}, ip="198.51.100.42")
+                  "enrollment_key": cfg.worker_enroll_key, "version": VERSION}, ip="198.51.100.42")
         except HttpError as exc:
             _conflict_status = exc.status
         check("STEP 5 TASK 1 registration rejects a different token for an existing installation",
@@ -15625,8 +13770,7 @@ def selftest():
         # request and prevents the revoked installation from re-registering.
         _rev_reg_status, _rev_worker = call("POST", "/api/v1/workers/register", "computer-revoke-test", "worker",
             {"installation_id": "revocation-test-installation-000001", "hostname": "Revocation Test PC",
-             "worker_token": secrets.token_urlsafe(48), "machine_id": uuid.uuid4().hex,
-             "version": VERSION, "capacity": 1, "enrollment_key": issue_test_enrollment_token()})
+             "version": VERSION, "capacity": 1, "enrollment_key": cfg.worker_enroll_key})
         _rev_worker_id = _rev_worker.get("worker_id")
         _rev_worker_token = _rev_worker.get("worker_token")
         _revoked_admin = call("POST", "/api/v1/web/admin/workers/%s/revoke" % _rev_worker_id,
@@ -15644,7 +13788,7 @@ def selftest():
         try:
             call("POST", "/api/v1/workers/register", "computer-revoke-test", "worker",
                  {"installation_id": "revocation-test-installation-000001", "worker_token": _rev_worker_token,
-                  "machine_id": "0" * 32, "hostname": "Revocation Test PC", "version": VERSION})
+                  "enrollment_key": cfg.worker_enroll_key, "hostname": "Revocation Test PC", "version": VERSION})
         except HttpError as _rev_error:
             _revoked_rereg_status = _rev_error.status
         check("revoked installation cannot re-register using its previous identity", _revoked_rereg_status == 403)
@@ -15671,9 +13815,8 @@ def selftest():
         check("worker revocation records are visible in the administrator audit feed",
               any(x.get("action") == "worker_revoke" and x.get("target") == _rev_worker_id for x in _audit_page))
         _other_worker_status, _other_worker = call("POST", "/api/v1/workers/register", "computer-test-2", "worker",
-            {"installation_id": "test-installation-000000000002", "worker_token": secrets.token_urlsafe(48),
-             "machine_id": uuid.uuid4().hex, "hostname": "Other Windows PC", "version": VERSION,
-             "capacity": 2, "enrollment_key": issue_test_enrollment_token()})
+            {"installation_id": "test-installation-000000000002", "hostname": "Other Windows PC", "version": VERSION,
+             "capacity": 2, "enrollment_key": cfg.worker_enroll_key})
         _known_password = "credential-isolation-test-password"
         with db.tx() as tx:
             tx.exec("UPDATE accounts SET enc_password=? WHERE id=?",
@@ -18647,15 +16790,10 @@ def selftest():
         "price":2300.01,"candidate_volumes":[0.01]}}
     globals()["momentum_signal"] = lambda *_a, **_k: ("BUY", 0.8)
     globals()["compare_local_central_shadow"] = lambda *_a, **_k: "matched"
-    _old_global_risk_loader = load_global_portfolio_risk_decision
-    globals()["load_global_portfolio_risk_decision"] = lambda *_a, **_k: {
-        "state":"CLEAR", "entry_allowed":True, "reason":"test_fixture_clear",
-        "policy":{"policy_version":1}, "observed_at":_cycle_now}
     try:
         _cycle_result = _cycle_bot.run_central_entry_cycle(
             _cycle_tx, *_cycle_identity, now_ts=_cycle_now)
     finally:
-        globals()["load_global_portfolio_risk_decision"] = _old_global_risk_loader
         globals()["build_central_entry_plan"] = _old_plan
         globals()["build_central_margin_request_from_observation"] = _old_request_builder
         globals()["momentum_signal"] = _old_momentum
@@ -18665,9 +16803,6 @@ def selftest():
         and _cycle_result.get("broker_action_created") is True and len(_cycle_queued) == 1
         and _cycle_queued[0][0].get("strategy") == "tick_momentum"
         and _cycle_queued[0][0].get("momentum_signal_id"))
-    globals()["load_global_portfolio_risk_decision"] = lambda *_a, **_k: {
-        "state":"CLEAR", "entry_allowed":True, "reason":"test_fixture_clear",
-        "policy":{"policy_version":1}, "observed_at":_cycle_now}
     _cycle_blocked_bot = object.__new__(Bot)
     _cycle_blocked_bot._bridge_lease = _cycle_bot._bridge_lease
     _cycle_blocked_bot.entries_decision = _cycle_bot.entries_decision
@@ -18683,7 +16818,6 @@ def selftest():
         _cycle_tx,*_cycle_identity,now_ts=_cycle_now)
     check("STAGE 4 central entry planner pauses while user-directed CLOSE_ALL is in progress",
         _cycle_close_all_result.get("reason")=="account_close_all_in_progress" and len(_cycle_queued)==1)
-    globals()["load_global_portfolio_risk_decision"] = _old_global_risk_loader
     _central_guard_engine = object.__new__(AccountEngine)
     _central_guard_engine.central_execution_mode = True
     check("STAGE 2 local AccountEngine entry path is inert in central execution mode",
@@ -18920,88 +17054,6 @@ def selftest():
     _resource_worker_missing.pop("resource_gate")
     check("STAGE 5 central allocator rejects current-version workers missing resource admission evidence",
           safe_worker_capacity(_resource_worker_missing) == 0)
-
-
-    # PROPORTION 2: customer-wide portfolio governor. These tests are synthetic
-    # unit fixtures only; they do not represent broker performance or live accounts.
-    _risk_policy = {"policy_version": 1, "enabled": True,
-        "max_floating_loss_pct": 0.05, "max_drawdown_pct": 0.05,
-        "minimum_margin_level_pct": 200.0, "max_snapshot_age_seconds": 20.0,
-        "position_count_limit": None}
-    _risk_summary = {"status": "complete", "coverage": {"all_user_accounts_currently_leased": True},
-        "currency_totals": {"USD": {"equity": 1000.0, "balance": 1000.0,
-        "margin_free": 800.0, "floating_profit": -10.0}}}
-    _risk_clear = evaluate_global_portfolio_risk(_risk_summary, _risk_policy)
-    check("PROPORTION 2 global portfolio governor clears complete portfolio within limits",
-          _risk_clear.get("state") == "CLEAR" and _risk_clear.get("entry_allowed") is True)
-    _risk_loss = evaluate_global_portfolio_risk({**_risk_summary, "currency_totals": {"USD": {
-        "equity": 1000.0, "balance": 1000.0, "margin_free": 800.0, "floating_profit": -60.0}}}, _risk_policy)
-    check("PROPORTION 2 aggregate floating loss breach blocks new entries",
-          _risk_loss.get("state") == "BLOCKED" and _risk_loss.get("entry_allowed") is False
-          and "floating_loss_limit" in _risk_loss.get("reason", ""))
-    _risk_margin = evaluate_global_portfolio_risk({**_risk_summary, "currency_totals": {"USD": {
-        "equity": 1000.0, "balance": 1000.0, "margin_free": 400.0, "floating_profit": 0.0}}}, _risk_policy)
-    check("PROPORTION 2 aggregate margin floor breach blocks new entries",
-          _risk_margin.get("state") == "BLOCKED" and "margin_floor" in _risk_margin.get("reason", ""))
-    _risk_unknown = evaluate_global_portfolio_risk({**_risk_summary, "status": "partial"}, _risk_policy)
-    check("PROPORTION 2 incomplete cross-computer evidence fails closed",
-          _risk_unknown.get("state") == "UNKNOWN" and _risk_unknown.get("entry_allowed") is False)
-    _risk_multi = evaluate_global_portfolio_risk({**_risk_summary, "currency_totals": {
-        "USD": {"equity": 1000.0, "balance": 1000.0, "margin_free": 800.0, "floating_profit": 0.0},
-        "EUR": {"equity": 900.0, "balance": 900.0, "margin_free": 700.0, "floating_profit": 0.0}}}, _risk_policy)
-    check("PROPORTION 2 evaluates unlike account currencies separately without summing them",
-          _risk_multi.get("state") == "CLEAR" and set(_risk_multi.get("metrics_by_currency", {})) == {"USD", "EUR"})
-    _risk_bad = evaluate_global_portfolio_risk({**_risk_summary, "currency_totals": {
-        "USD": {"equity": float("nan"), "balance": 1000.0, "margin_free": 800.0, "floating_profit": 0.0}}}, _risk_policy)
-    check("PROPORTION 2 rejects non-finite aggregate financial evidence",
-          _risk_bad.get("state") == "UNKNOWN" and _risk_bad.get("entry_allowed") is False)
-
-
-    # Exercise the actual database loader across separate worker/lease identities.
-    _loader_now = time.time()
-    _loader_accounts = []
-    _loader_snapshots = []
-    for _i, (_aid, _wid, _lid, _floating) in enumerate((
-            ("risk-account-a", "risk-worker-a", "risk-lease-a", -10.0),
-            ("risk-account-b", "risk-worker-b", "risk-lease-b", -10.0))):
-        _loader_accounts.append({"account_id":_aid, "user_id":"risk-user", "mode":"live",
-            "desired_state":"RUNNING", "worker_id":_wid, "lease_id":_lid,
-            "lease_expires_at":_loader_now+120, "login":str(1000+_i), "server":"Broker-Live"})
-        _account_payload = {"account_id":_aid, "worker_id":_wid, "lease_id":_lid,
-            "observed_at":_loader_now, "equity":1000.0, "balance":1000.0,
-            "margin_free":800.0, "margin_level":500.0, "floating_profit":_floating,
-            "currency":"USD", "connected":True,
-            "broker_identity":{"verified":True,"login":str(1000+_i),"server":"Broker-Live",
-                "mode":"live","verified_at":_loader_now}}
-        _position_payload = {"account_id":_aid, "worker_id":_wid, "lease_id":_lid,
-            "observed_at":_loader_now, "scope":"entire_mt5_account", "complete":True,
-            "count":0, "positions":[]}
-        _loader_snapshots.extend([
-            {"kind":"account_snapshot","worker_id":_wid,"lease_id":_lid,
-             "payload":json.dumps(_account_payload)},
-            {"kind":"position_snapshot","worker_id":_wid,"lease_id":_lid,
-             "payload":json.dumps(_position_payload)}])
-    class _GlobalRiskLoaderTx:
-        def __init__(self, accounts, snapshots): self.accounts, self.snapshots = accounts, snapshots
-        def all(self, sql, params=()):
-            if "FROM accounts a LEFT JOIN leases" in sql: return [dict(x) for x in self.accounts]
-            if "FROM bridge_snapshots" in sql:
-                aid = params[0]
-                account = next(x for x in self.accounts if x["account_id"] == aid)
-                return [dict(x) for x in self.snapshots if x["worker_id"] == account["worker_id"] and x["lease_id"] == account["lease_id"]]
-            return []
-    _loader_tx = _GlobalRiskLoaderTx(_loader_accounts, _loader_snapshots)
-    _loaded_risk = load_global_portfolio_risk_decision(_loader_tx, "risk-user", "live", now_ts=_loader_now)
-    check("PROPORTION 2 database loader aggregates active accounts across two Windows workers",
-          _loaded_risk.get("state") == "CLEAR" and _loaded_risk.get("user_account_count") == 2)
-    _loader_snapshots[2]["payload"] = _loader_snapshots[2]["payload"].replace('"floating_profit": -10.0', '"floating_profit": -100.0')
-    _loaded_breach = load_global_portfolio_risk_decision(_loader_tx, "risk-user", "live", now_ts=_loader_now)
-    check("PROPORTION 2 database loader blocks all accounts when aggregate cross-computer loss breaches policy",
-          _loaded_breach.get("state") == "BLOCKED" and _loaded_breach.get("entry_allowed") is False)
-    _loader_snapshots.pop()
-    _loaded_missing = load_global_portfolio_risk_decision(_loader_tx, "risk-user", "live", now_ts=_loader_now)
-    check("PROPORTION 2 missing worker position evidence blocks portfolio entries as UNKNOWN",
-          _loaded_missing.get("state") == "UNKNOWN" and _loaded_missing.get("entry_allowed") is False)
 
     passed = sum(1 for _n, ok in checks if ok)
     print("RESULT: %d/%d passed" % (passed, len(checks)))
